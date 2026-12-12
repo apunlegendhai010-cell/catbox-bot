@@ -2,6 +2,25 @@
 (() => {
   'use strict';
 
+  // The edge runs on the Cloudflare free plan, whose daily request quota can be
+  // exhausted. When that happens the edge answers with a 429 HTML capacity page
+  // instead of the app's JSON/plain-text contract, and the UI would surface a
+  // parser error. Turn that one case into readable text; everything else is
+  // passed through untouched.
+  const rawFetch = window.fetch.bind(window);
+  const CAPACITY = 'The service is busy right now. Please try again in a couple of minutes.';
+  window.fetch = async (...args) => {
+    const response = await rawFetch(...args);
+    if (response.status === 429 && /text\/html/i.test(response.headers.get('content-type') || '')) {
+      return new Response(CAPACITY, {
+        status: 429,
+        statusText: 'Too Many Requests',
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      });
+    }
+    return response;
+  };
+
   const $ = (selector, root = document) => root.querySelector(selector);
   const app = $('#app');
 
