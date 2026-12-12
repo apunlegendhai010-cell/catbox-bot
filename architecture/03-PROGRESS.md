@@ -388,3 +388,30 @@ Remaining owner actions (no code change can lift them):
 3. `CLOUDFLARE_API_TOKEN` in this repo needs Workers Scripts: Edit +
    Workers Routes: Edit (the current token is Pages-scoped, so the deploy
    workflow fails with "No access to the specified service").
+
+### Decision: stay on the Cloudflare free tier
+
+No Workers Paid plan. The 405 fix (edge Worker) stays, and the free-tier
+limits are handled by removing Workers from the hot paths instead of paying:
+
+1. **Metadata DB without a Worker (biggest quota consumer).**
+   The hub reaches Supabase through `mewpocket-watchman…/supabase/<token>`
+   only because the zone's Bot Fight Mode challenges GitHub runner IPs
+   (`403 cf-mitigated: challenge`). Turning Bot Fight Mode off for the zone
+   makes `https://supabase.mew-pocket.de5.net` reachable from the runner, so
+   `SUPABASE_URL` can point there directly: zero Worker requests per query
+   instead of one per query.
+2. **Site without a Worker (optional, bullet-proof).**
+   `api.mew-pocket.de5.net` already serves the whole app from Express
+   (`/`, `/styles.css`, `/app.js`, page routes, `/api/config`, `/files/*`).
+   Adding `mew-pocket.de5.net` as a public hostname on the same Cloudflare
+   tunnel and deleting the Worker route makes the branded domain 100%
+   Worker-free: no request quota, no Functions, same-origin cookies. The
+   Worker stays in the repo as a fallback for the reverse arrangement.
+3. Keep Worker usage small: the edge Worker only runs for non-asset paths
+   (no `run_worker_first`, SPA fallback done in code), `cdn-rotation.js`
+   probes every 10 min, and the watchman cron is 1 request/min.
+
+Free-plan numbers for reference: Workers 100,000 requests/day (asset
+requests are not counted), Cloudflare Tunnel unlimited, Pages static
+unlimited.
