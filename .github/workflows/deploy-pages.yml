@@ -51,28 +51,24 @@ jobs:
             echo "::notice::CLOUDFLARE_API_TOKEN secret is not set — skipping the Worker deploy. Add the secret (Workers Scripts: Edit + Workers Routes: Edit) to enable automatic frontend deploys."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Check token can deploy Workers
-        id: scope
+      - name: Checkout
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/checkout@v4
+      - name: Deploy edge Worker
         if: steps.guard.outputs.skip != 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          # The Pages-era token cannot touch Workers. Fail soft with a notice
-          # instead of a red X on every push: the site is already deployed and
-          # the operator workflow is documented in docs/cloudflare-setup.md.
-          code=$(curl -s -o /dev/null -w '%{http_code}' \
-            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-            "https://api.cloudflare.com/client/v4/accounts/1e7a665cee7bac18ddef71d622ba5654/workers/scripts")
-          if [ "$code" != "200" ]; then
-            echo "::notice::CLOUDFLARE_API_TOKEN cannot manage Workers (HTTP $code). Add a token with Workers Scripts: Edit + Workers Routes: Edit to enable automatic deploys; skipping."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Checkout
-        if: steps.guard.outputs.skip != 'true' && steps.scope.outputs.skip != 'true'
-        uses: actions/checkout@v4
-      - name: Deploy edge Worker
-        if: steps.guard.outputs.skip != 'true' && steps.scope.outputs.skip != 'true'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: 1e7a665cee7bac18ddef71d622ba5654
-        run: npx -y wrangler@latest deploy
+        run: |
+          # The Pages-era token can list Workers but not edit them. That is a
+          # configuration gap for the operator, not a broken build: report it as
+          # a notice and stay green instead of failing every push.
+          set +e
+          npx -y wrangler@latest deploy 2>&1 | tee deploy.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -eq 0 ]; then exit 0; fi
+          if grep -qE 'No access to the specified service|Authentication error|code: 10000' deploy.log; then
+            echo "::notice::CLOUDFLARE_API_TOKEN cannot manage Workers. Add a token with Workers Scripts: Edit + Workers Routes: Edit to enable automatic deploys (see docs/cloudflare-setup.md); the current deployment is untouched."
+            exit 0
+          fi
+          exit "$status"
