@@ -520,3 +520,34 @@ When rotating, update BOTH places or the per-start IP refresh silently stops
   2. local `.env`  `CLOUDFLARE_FIREWALL_TOKEN=...`
 
 A rotated token needs Zone -> Firewall Services: Edit on mew-pocket.de5.net.
+
+### RESOLVED — branded host moved off Workers onto the hub tunnel
+
+The last piece that consumed the free Workers pool was the static site's own
+proxy. It is now served straight from the hub:
+
+1. tunnel `catbox-api` (`070c0a03…`) ingress gained
+   `mew-pocket.de5.net -> http://localhost:3000` (multiplexed with the existing
+   `api.mew-pocket.de5.net`).
+2. DNS `CNAME mew-pocket.de5.net` changed from `mew-pocket.pages.dev` to
+   `070c0a03-….cfargotunnel.com` (proxied).
+3. Worker route `mew-pocket.de5.net/*` **deleted** — with a route present the
+   request never reaches the origin, so the 429 would have persisted.
+4. `PUBLIC_BASE_URL` secret set to `https://mew-pocket.de5.net`, so upload
+   responses hand back branded file URLs.
+
+Verified (19:59 UTC) — `https://mew-pocket.de5.net`: `/` 200, `/app.js` 200
+(`application/javascript`, 96 200 B), `/api/config` 200, `/ops` 200,
+`/user/dologin.php` 401, upload → `https://mew-pocket.de5.net/files/3ydmf9.txt`,
+that URL → 200 (44 B, byte-identical), metadata row written with
+`bot_id=primary, message_id=1581400136649670778`.
+
+Consequence: **no Worker sits in any request path.** The Workers free pool is
+no longer a shared dependency, so the 00:00 UTC reset is irrelevant. The
+worker `mew-pocket` stays deployed but unrouted, purely as a rollback lever
+(see the rollback note in the temp folder: restore route + pages.dev CNAME).
+
+Trade-off accepted: the branded site now depends on the hub runner being up.
+The watchman already re-dispatches the hub within minutes of it dying (it did
+exactly that during this change), so the failure mode is a short 502 window,
+not a dead site.
