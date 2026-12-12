@@ -357,3 +357,34 @@ Fixes:
   no API proxy) and rechecks every 10 min instead of every 2.
 - `catbox-bot.yml`: the registry seed is best-effort with 3 retries and
   `continue-on-error`, so a Supabase 1027 can no longer stop the tunnel.
+
+### Root cause of the 405 (confirmed with a temporary runner probe)
+
+- Every Worker invocation on this account answers
+  `429 / Error 1027 "This website has been temporarily rate limited — the owner
+  has reached their plan limits"` (the page links the Workers request limit).
+  Static assets still serve, Worker/Functions code is refused. That is why the
+  Pages `_worker.js` never ran (edge 405) **and** why
+  `mewpocket-watchman.mewpocketbackend.workers.dev` (the hub's metadata relay)
+  answers 1027 — so every DB call fails and uploads end at
+  "Something went wrong storing that file" with 0 Discord requests.
+- The relay exists for a reason: from a GitHub runner,
+  `https://supabase.mew-pocket.de5.net` answers `403 cf-mitigated: challenge`
+  ("Just a moment…") because the zone has Bot Fight Mode on, so the hub cannot
+  reach Supabase directly. The proxy Worker is not challenged, hence
+  `SUPABASE_URL = https://mewpocket-watchman…/supabase/<token>`.
+- Services are otherwise healthy: hub tunnel up (`/api/config` 200), Supabase
+  stack up, the new edge Worker answers correctly in `wrangler dev`
+  (`POST /api/uploads` → 400 from Express, multipart upload reached the app).
+
+Remaining owner actions (no code change can lift them):
+1. Workers plan: upgrade to Workers Paid ($5/mo, 10M req/mo) or wait for the
+   free daily request quota to reset (00:00 UTC). This restores both the edge
+   proxy and the metadata relay.
+2. Optional quota saver: turn off Bot Fight Mode for the zone (or add a WAF
+   skip rule for `/rest/v1/*`), then set `SUPABASE_URL` to
+   `https://supabase.mew-pocket.de5.net` so DB traffic stops consuming Worker
+   requests through the relay.
+3. `CLOUDFLARE_API_TOKEN` in this repo needs Workers Scripts: Edit +
+   Workers Routes: Edit (the current token is Pages-scoped, so the deploy
+   workflow fails with "No access to the specified service").
