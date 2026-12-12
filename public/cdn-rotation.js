@@ -1,4 +1,4 @@
-/* Hybrid CDN rotation — steers each session between the Cloudflare Pages
+/* Hybrid CDN rotation — steers each session between the Cloudflare Worker
  * frontend edge and the Cloudflare API edge. Both origins serve the identical
  * UI and API, so steering at page-load time keeps every request same-origin
  * (sessions and cookies keep working) while still spreading traffic across
@@ -18,7 +18,10 @@
   'use strict';
 
   const ORIGINS = [
-    { id: 'pages', name: 'Cloudflare Pages', origin: 'https://mew-pocket.pages.dev' },
+    // The static site is served by the `mew-pocket` edge Worker (Workers
+    // Static Assets). The retired Pages project no longer proxies /api/*, so
+    // it must never be advertised as an equivalent origin.
+    { id: 'edge', name: 'Cloudflare Edge', origin: 'https://mew-pocket.de5.net' },
     { id: 'cloudflare', name: 'Cloudflare API', origin: 'https://api.mew-pocket.de5.net' },
   ];
 
@@ -30,7 +33,7 @@
   const TIMEOUT_MS = 2500;
   const SLOWER_BY_MS = 250;   // only move for a clear latency win
   const ROTATE_SHARE = 15;    // percent of new home-page sessions sent to the other edge
-  const RECHECK_MS = 120000;  // baseline background re-check interval
+  const RECHECK_MS = 600000;  // baseline background re-check interval
   const COOLDOWN_MS = 60000;  // skip an edge briefly after it fails
 
   const self = ORIGINS.find(o => o.origin === location.origin) || null;
@@ -163,9 +166,11 @@
     location.replace(target.origin + location.pathname + location.search + location.hash);
   }
 
-  // Explicit override: ?cdn=pages / ?cdn=cloudflare (handy for testing).
-  const forced = new URLSearchParams(location.search).get('cdn');
-  if (forced === 'pages' || forced === 'cloudflare') {
+  // Explicit override: ?cdn=edge / ?cdn=cloudflare (handy for testing).
+  // `?cdn=pages` is kept as an alias for the old Pages-era link.
+  const forcedParam = new URLSearchParams(location.search).get('cdn');
+  const forced = forcedParam === 'pages' ? 'edge' : forcedParam;
+  if (forced === 'edge' || forced === 'cloudflare') {
     const target = ORIGINS.find(o => o.id === forced);
     if (target) {
       state.chosen = target;

@@ -301,6 +301,12 @@ jobs:
 
       - name: Seed Discord bot registry
         shell: pwsh
+        # Best-effort only. Supabase sits behind Cloudflare, which intermittently
+        # answers the runner's egress IP with 1027 ("temporarily rate limited").
+        # A failed seed must never stop the control plane and its tunnel from
+        # starting: that took api.mew-pocket.de5.net down (Cloudflare 1033) and
+        # made every browser upload fail.
+        continue-on-error: true
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -318,13 +324,25 @@ jobs:
             }
           })
           $body = $rows | ConvertTo-Json -Compress -Depth 5 -AsArray
-          Invoke-RestMethod -Method Post -Uri "$env:SUPABASE_URL/rest/v1/discord_bots" `
-            -Headers @{
-              apikey = $env:SUPABASE_SERVICE_ROLE_KEY
-              Authorization = "Bearer $env:SUPABASE_SERVICE_ROLE_KEY"
-              Prefer = 'return=minimal,resolution=merge-duplicates'
-            } -ContentType 'application/json' -Body $body | Out-Null
-          Write-Host "Discord bot registry seeded with $($rows.Count) bots."
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-RestMethod -Method Post -Uri "$env:SUPABASE_URL/rest/v1/discord_bots" `
+                -Headers @{
+                  apikey = $env:SUPABASE_SERVICE_ROLE_KEY
+                  Authorization = "Bearer $env:SUPABASE_SERVICE_ROLE_KEY"
+                  Prefer = 'return=minimal,resolution=merge-duplicates'
+                } -ContentType 'application/json' -Body $body | Out-Null
+              Write-Host "Discord bot registry seeded with $($rows.Count) bots."
+              break
+            } catch {
+              Write-Warning "Registry seed attempt $attempt failed: $($_.Exception.Message)"
+              if ($attempt -eq 3) {
+                Write-Warning 'Continuing without seeding the registry; uploads do not depend on it.'
+                break
+              }
+              Start-Sleep -Seconds (10 * $attempt)
+            }
+          }
 
       - name: Install cloudflared
         shell: pwsh

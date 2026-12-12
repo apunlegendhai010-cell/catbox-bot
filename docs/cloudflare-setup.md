@@ -5,8 +5,9 @@ Everything below was set up and verified live. No user actions remain.
 ## Live services
 | Service | Resource | Status |
 |---|---|---|
-| Pages | `mew-pocket` | custom domain **`https://mew-pocket.de5.net` ACTIVE** + `mew-pocket.pages.dev` |
-| Pages ↔ GitHub | `deploy-pages.yml` in `catbox-bot` | auto-deploys `public/` on push (verified run 46943253455 ✓) |
+| Worker | `mew-pocket` | custom domain **`https://mew-pocket.de5.net` ACTIVE** (zone route `mew-pocket.de5.net/*`), serves `public/` as Workers Static Assets and proxies the backend routes |
+| Worker ↔ GitHub | `deploy-pages.yml` in `catbox-bot` | `wrangler deploy` on push (needs a token with Workers Scripts: Edit + Workers Routes: Edit) |
+| Pages | `mew-pocket` (retired) | no longer serves the domain: Pages deployments only serve static assets and never invoke `_worker.js`, so it answered `POST /api/uploads` with 405 |
 | Workers | `mewpocket-watchman`, `catbox-router` | router `/health` → `{"ok":true,"nodes":5}` |
 | KV | `WATCHMAN_STATE`, `CATBOX_QUOTA`, `catbox-supabase-backup` | backup verified restorable |
 | Zone | `mew-pocket.de5.net` | Always-HTTPS **on**, min TLS 1.2, Auto HTTPS Rewrites on, Brotli/HTTP2/HTTP3 on |

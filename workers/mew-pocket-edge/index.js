@@ -1,10 +1,15 @@
 /**
- * MewPocket frontend on Cloudflare Pages (advanced mode).
+ * MewPocket edge Worker (Cloudflare Workers Static Assets).
  *
- * This Worker fronts the static site in this directory and proxies the
- * backend routes to the API origin (the Express control plane behind its
- * Cloudflare tunnel), so the browser stays same-origin: session cookies,
- * the admin console and the upload endpoints all work without CORS.
+ * This Worker fronts the static site in `public/` (uploaded as Worker assets
+ * with the `ASSETS` binding) and proxies the backend routes to the API origin
+ * (the Express control plane behind its Cloudflare tunnel), so the browser
+ * stays same-origin: session cookies, the admin console and the upload
+ * endpoints all work without CORS.
+ *
+ * Deployed with `wrangler deploy` (see wrangler.jsonc). It replaced the
+ * Cloudflare Pages advanced-mode `_worker.js`, because Pages now serves
+ * deployments as static assets only and never invoked the Functions bundle.
  *
  * Zero-downtime behaviour: backend blips (session handoffs, tunnel restarts)
  * are retried once, then answered with a stale cached /api/config when we
@@ -101,12 +106,16 @@ function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 function isRetryable(status) { return status >= 500; }
 
 async function proxyWithResilience(request, url) {
-  const init = buildProxyInit(request, url);
+  const hasBody = !['GET', 'HEAD'].includes(request.method);
+  // The body stream can only be consumed once, so keep a clone for the retry.
+  const retryCopy = hasBody ? request.clone() : null;
+
   for (let attempt = 0; attempt <= PROXY_RETRIES; attempt++) {
     if (attempt > 0) await sleep(RETRY_DELAY_MS);
+    const attemptRequest = attempt === 0 ? request : retryCopy;
     let response;
     try {
-      response = await fetch(upstreamUrl(url), init);
+      response = await fetch(upstreamUrl(url), buildProxyInit(attemptRequest, url));
     } catch {
       continue; // network error: retry, then degrade
     }
@@ -168,6 +177,18 @@ export default {
       return env.ASSETS.fetch(new URL('/index.html', url.origin));
     }
 
-    return env.ASSETS.fetch(request);
+    const asset = await env.ASSETS.fetch(request);
+    if (asset.status !== 404 || !['GET', 'HEAD'].includes(request.method)) return asset;
+
+    // SPA fallback: unknown browser routes render the app shell, exactly like
+    // the Pages project did. This lives here rather than in `not_found_handling`
+    // so that plain asset requests are served straight from the asset layer
+    // and never spend Workers request quota.
+    const shell = await env.ASSETS.fetch(new URL('/index.html', url.origin));
+    if (shell.status !== 200) return asset;
+    return new Response(request.method === 'HEAD' ? null : shell.body, {
+      status: asset.status,
+      headers: shell.headers,
+    });
   },
 };

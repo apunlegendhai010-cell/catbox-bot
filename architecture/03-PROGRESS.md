@@ -323,3 +323,37 @@ the actual `claim_upload_job()` concurrency behaviour cannot be validated offlin
   (verified live: /.env and /wp-admin -> 403).
 - GitHub had a major Actions/Webhooks outage 16:26-19:00 UTC; push-triggered
   runs were delayed during it (recovered by ~19:26 UTC).
+
+## 2026-12-12 — POST /api/uploads 405: Pages Functions never ran
+
+Symptom: the browser called `POST https://mew-pocket.de5.net/api/uploads` and
+got `405 Method Not Allowed` from static asset serving (no CORS/CSP headers of
+the API), i.e. the request never reached the Express control plane.
+
+Findings:
+- `api.mew-pocket.de5.net` answered **530 / 1033** (tunnel not connected): the
+  `Catbox Bot` workflow died every ~10 min in the best-effort "Seed Discord bot
+  registry" step with Cloudflare `error code: 1027` from Supabase, so the
+  control plane and its tunnel never started.
+- The Pages project served `public/` fine but its `_worker.js` (advanced mode)
+  was **never invoked**: every non-asset path (including `/api/*`) returned
+  `index.html`, and `POST` to any path returned 405. Reproduced with two fresh
+  probe Pages projects (advanced mode and file-based `functions/`), so it is not
+  this repo's worker code. `wrangler pages dev public` runs the same worker
+  correctly locally (`/workercheck` → `worker-ok`, `/api/config` → 503).
+- Any Worker invocation on this account now answers 1027/429 "the owner has
+  reached their plan limits" (Cloudflare Workers dashboard link). Static assets
+  are still served, Functions are skipped — that is the 405.
+
+Fixes:
+- Frontend now deploys as the Worker `mew-pocket` (`wrangler.jsonc` +
+  `workers/mew-pocket-edge/index.js`) with `public/` as Workers Static Assets.
+  The zone route `mew-pocket.de5.net/*` (zone `ed36aec5…`) replaces the Pages
+  custom domain, which was removed. The worker keeps the same routing, retries
+  with a cloned request body, and does the SPA fallback itself so plain asset
+  requests never spend Worker quota.
+- `public/_worker.js` deleted; `deploy-pages.yml` now runs `wrangler deploy`.
+- `public/cdn-rotation.js` no longer advertises `mew-pocket.pages.dev` (it has
+  no API proxy) and rechecks every 10 min instead of every 2.
+- `catbox-bot.yml`: the registry seed is best-effort with 3 retries and
+  `continue-on-error`, so a Supabase 1027 can no longer stop the tunnel.

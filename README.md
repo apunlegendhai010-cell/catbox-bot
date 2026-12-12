@@ -110,9 +110,9 @@ Prevention and HTTP Headers cheat sheets):
   enforce it), and an optional IP/CIDR allow-list via `ADMIN_ALLOWED_IPS`
   (set `TRUST_PROXY=1` behind Cloudflare Pages/Cloudflare).
 
-The Cloudflare Pages worker (`public/_worker.js`) proxies `/admin` to the API
-origin so the admin cookie is
-same-origin. Session tokens are excluded from the public metrics endpoint, and
+The edge Worker (`workers/mew-pocket-edge/index.js`, deployed with
+`wrangler deploy` and serving `public/` as Workers Static Assets) proxies
+`/admin` to the API origin so the admin cookie is same-origin. Session tokens are excluded from the public metrics endpoint, and
 password hashes are stripped from all admin responses.
 
 The regular and temporary upload pages cycle their corner artwork every 10 seconds
