@@ -551,3 +551,23 @@ Trade-off accepted: the branded site now depends on the hub runner being up.
 The watchman already re-dispatches the hub within minutes of it dying (it did
 exactly that during this change), so the failure mode is a short 502 window,
 not a dead site.
+
+### Cleanup — Worker estate reduced to the watchdog
+
+- **Deleted** `mew-pocket` (the frontend Worker): unrouted since the branded
+  host moved to the tunnel, so it was dead weight. `mewpocketbackend.
+  workers.dev` now answers 404, which confirms it is gone.
+- **Deleted** `catbox-router`: orphan from the earlier multi-spoke design — no
+  zone route, no cron, and no runtime reference anywhere (the Node hop does
+  that routing in `src/nodeRouting.js`; only a source comment mentioned it).
+- **Kept** `mewpocket-watchman`: it is not just the DB relay, it is the uptime
+  net. A `* * * * *` cron probes the API and Supabase tunnels and re-dispatches
+  the workflows when one is down (it did exactly that while the branded host
+  was being moved). ~1 440 invocations/day out of 100 000, and it is the only
+  Worker left.
+- `deploy-pages.yml` is now **workflow_dispatch only**, so a push can never
+  silently put a metered Worker back in front of the site. The Worker source
+  stays in the repo as the rollback lever.
+
+Verified after cleanup: `/` 200, `/api/config` 200, an existing `/files/…` 200,
+and a fresh upload → `https://mew-pocket.de5.net/files/jsljik.txt` → 200.
