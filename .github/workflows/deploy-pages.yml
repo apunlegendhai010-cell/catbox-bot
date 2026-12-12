@@ -1,4 +1,11 @@
-# Deploy the MewPocket frontend Worker to Cloudflare.
+# EMERGENCY-ONLY: redeploy the MewPocket frontend Worker to Cloudflare.
+#
+# As of 2026-12-12 this Worker is NOT in the request path. `mew-pocket.de5.net`
+# is served straight from the hub through the `catbox-api` tunnel, because every
+# Worker invocation draws on the free 100k/day pool and that pool ran dry twice,
+# taking the site down with 429s for hours. The script is kept in the repo as a
+# rollback lever: this workflow (manual dispatch only) plus re-adding the zone
+# route brings the Worker back.
 #
 # The site is a single Worker (`mew-pocket`) that serves `public/` as Workers
 # Static Assets and proxies the backend routes to the API origin. It replaced
@@ -25,14 +32,9 @@
 name: Deploy frontend Worker to Cloudflare
 
 on:
+  # Manual only. A push must not silently put a metered Worker back in front of
+  # the site - see the note at the top of this file.
   workflow_dispatch:
-  push:
-    branches: [master]
-    paths:
-      - 'public/**'
-      - 'workers/mew-pocket-edge/**'
-      - 'wrangler.jsonc'
-      - '.github/workflows/deploy-pages.yml'
 
 concurrency:
   group: deploy-edge
