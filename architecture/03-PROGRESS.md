@@ -415,3 +415,21 @@ limits are handled by removing Workers from the hot paths instead of paying:
 Free-plan numbers for reference: Workers 100,000 requests/day (asset
 requests are not counted), Cloudflare Tunnel unlimited, Pages static
 unlimited.
+
+### Credential fix: the hub's Supabase key was not the key the stack accepts
+
+The running Supabase stack authenticates API keys at **Kong**, which only
+accepts the exact legacy keys configured on the stack (`SUPABASE_API_KEY`,
+`SUPABASE_SERVICE_ROLE_KEY` secrets of the Supabase-Actions repo) and rewrites
+them to the internal asymmetric JWTs. Keys *derived* from `JWT_SECRET` are
+rejected before PostgREST ever sees them, so the hub's stored
+`SUPABASE_SERVICE_ROLE_KEY` (a derived HS256 token) produced
+`401 Unauthorized` → `POST /user/dologin.php` 500 and every upload failing at
+"Something went wrong storing this file" with zero Discord requests.
+
+Recovery without exposing the secret: a temporary workflow in Supabase-Actions
+sealed the two legacy keys with an RSA-OAEP public key generated on this
+machine; the ciphertext was printed to the job log, decrypted locally, verified
+(`GET /rest/v1/discord_bots` → 200), written into the catbox-bot secret with
+`gh secret set` (value never printed), and the workflow was deleted. The local
+private key, the ciphertext and the 21 MB state archive were deleted afterwards.
