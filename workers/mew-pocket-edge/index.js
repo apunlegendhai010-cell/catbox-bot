@@ -157,9 +157,15 @@ async function proxyWithResilience(request, url) {
 // caching must never delay or break the response.
 function cacheConfig(request, response) {
   try {
-    const clone = response.clone();
-    clone.headers.set('Cache-Control', `public, max-age=${CACHE_TTL_SECONDS}`);
-    ctxWaitFor(caches.default.put(request, clone));
+    // A fetched Response's headers are immutable, so build a new Response for
+    // the cache entry (mutating clone.headers throws and silently disabled the
+    // cache entirely).
+    const headers = new Headers(response.headers);
+    headers.set('Cache-Control', `public, max-age=${CACHE_TTL_SECONDS}`);
+    headers.delete('Set-Cookie');
+    headers.delete('Vary');
+    const cacheable = new Response(response.clone().body, { status: 200, headers });
+    ctxWaitFor(caches.default.put(request, cacheable));
   } catch { /* non-fatal */ }
 }
 
@@ -170,6 +176,18 @@ export default {
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
     if (isProxyPath(path)) {
+      // /api/config is public, identical for everyone and already cached for
+      // 60 s. Answer it from the edge cache when fresh: on the free plan every
+      // proxied request costs a Worker request *and* a metadata-DB query, and
+      // the app asks for this on every page load.
+      if (request.method === 'GET' && CACHEABLE_EXACT.has(url.pathname)) {
+        const hit = await caches.default.match(request).catch(() => null);
+        if (hit) {
+          const headers = new Headers(hit.headers);
+          headers.set('X-MewPocket-Cache', 'hit');
+          return new Response(hit.body, { status: hit.status, headers });
+        }
+      }
       // Return the upstream response untouched: Set-Cookie, CSP, Range and
       // Cache-Control headers all belong to the backend that produced them.
       return proxyWithResilience(request, url);
