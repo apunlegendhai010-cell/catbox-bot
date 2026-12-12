@@ -1,0 +1,49 @@
+# TEMPORARY diagnostic — deleted as soon as it has answered its question.
+# It never prints a credential: only status codes, the (public) JWT payload and
+# short response snippets that contain no key material.
+name: diag-db
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe Supabase from the runner
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          node - <<'EOF'
+          const url = process.env.SUPABASE_URL;
+          const key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+          const parts = key.split('.');
+          const b64 = s => Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString();
+          console.log('SUPABASE_URL host:', new URL(url).host);
+          console.log('key length:', key.length, 'segments:', parts.length);
+          if (parts.length === 3) {
+            try {
+              console.log('key header:', b64(parts[0]));
+              console.log('key payload:', b64(parts[1]));
+            } catch (e) { console.log('key decode failed'); }
+          }
+          async function hit(label, headers, path = '/rest/v1/discord_bots?select=bot_id&limit=1') {
+            try {
+              const res = await fetch(url.replace(/\/$/, '') + path, { headers });
+              const body = await res.text();
+              console.log(`\n[${label}] status=${res.status} cf-mitigated=${res.headers.get('cf-mitigated')} ct=${res.headers.get('content-type')}`);
+              console.log(`[${label}] body: ${body.slice(0, 300).replace(/\s+/g, ' ')}`);
+            } catch (e) {
+              console.log(`\n[${label}] fetch failed: ${e.message}`);
+            }
+          }
+          await hit('service key', { apikey: key, authorization: 'Bearer ' + key });
+          await hit('bogus key', { apikey: 'not-a-key', authorization: 'Bearer not-a-key' });
+          await hit('no key', {});
+          const cfg = await fetch(url.replace(/\/$/, '') + '/auth/v1/health', { headers: { apikey: key } })
+            .then(r => `status=${r.status} ct=${r.headers.get('content-type')}`).catch(e => 'failed: ' + e.message);
+          console.log('\n[auth health]', cfg);
+          EOF
