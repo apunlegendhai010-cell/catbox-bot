@@ -462,3 +462,21 @@ Edit** (plus Zone:Read) or three clicks in the dashboard are required.
 Relay rarity: any other free relay (a Worker) shares the same 100k/day pool, and
 a `trycloudflare` quick tunnel on the Supabase runner can only take effect at the
 next session boundary (≈5 h), i.e. after the daily quota has already reset.
+
+### Implemented: self-registering IP Access rule (robust to runner IP churn)
+
+`catbox-bot.yml` gained a gated step that keeps exactly one Cloudflare
+**IP Access rule** ("Allow", notes `catbox-runner`) pointed at the current
+runner's egress IP, because hosted runners get a new address every job:
+
+- needs SECRET `CLOUDFLARE_FIREWALL_TOKEN` (Zone → Firewall Services: Edit,
+  Zone: Read) and VARIABLE `CLOUDFLARE_ZONE_ID` (`ed36aec5…`);
+- if either is missing the step prints a notice and exits 0 — nothing changes;
+- it looks the rule up by notes, PATCHes it when present, POSTs it otherwise,
+  and always exits 0 so a permission error can never block the control plane.
+
+With the rule in place, Bot Fight Mode cannot trigger for that address
+(documented), the next step's probe of `supabase.mew-pocket.de5.net` returns
+200, and the hub selects the direct metadata origin: no Worker, no relay, no
+100k/day quota in the DB path. Validated locally: bash syntax, the skip path,
+and the failure path (bogus token → warning, exit 0).

@@ -147,6 +147,48 @@ jobs:
         shell: pwsh
         run: Write-Warning 'TAILSCALE_AUTH_KEY is not set - RDP access is disabled. Add the secret to enable it.'
 
+      - name: Allow this runner through the zone (optional, free-tier path)
+        # Bot Fight Mode cannot be skipped by WAF rules, but Cloudflare documents
+        # that it cannot trigger when an IP Access rule matches the request.
+        # Runners get a fresh egress IP every job, so keep a single "Allow" rule
+        # in sync with the current address; the next step then probes the direct
+        # metadata origin and finds it reachable (no Worker in the DB path).
+        # Skipped entirely unless a token with Zone → Firewall Services: Edit is
+        # configured as CLOUDFLARE_FIREWALL_TOKEN (+ CLOUDFLARE_ZONE_ID variable).
+        shell: bash
+        continue-on-error: true
+        env:
+          CF_FW_TOKEN: ${{ secrets.CLOUDFLARE_FIREWALL_TOKEN }}
+          CF_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+        run: |
+          set -u
+          if [ -z "${CF_FW_TOKEN:-}" ] || [ -z "${CF_ZONE_ID:-}" ]; then
+            echo "::notice::CLOUDFLARE_FIREWALL_TOKEN / CLOUDFLARE_ZONE_ID not configured - skipping the IP Access rule, the metadata relay stays in use."
+            exit 0
+          fi
+          IP=$(curl -fsS --max-time 10 https://api.ipify.org || true)
+          if [ -z "${IP:-}" ]; then
+            echo "::warning::Could not determine this runner's egress IP; leaving the firewall rules untouched."
+            exit 0
+          fi
+          NOTE='catbox-runner'
+          API="https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/firewall/access_rules/rules"
+          RULE_ID=$(curl -fsS --max-time 20 -H "Authorization: Bearer ${CF_FW_TOKEN}" "${API}?notes=${NOTE}&per_page=50" \
+            | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s);const r=(j.result||[]).find(x=>x.notes==='catbox-runner');if(r)process.stdout.write(r.id)}catch(e){}})")
+          BODY="{\"mode\":\"whitelist\",\"configuration\":{\"target\":\"ip\",\"value\":\"${IP}\"},\"notes\":\"${NOTE}\"}"
+          OK=0
+          if [ -n "${RULE_ID:-}" ]; then
+            if curl -fsS -X PATCH --max-time 20 -H "Authorization: Bearer ${CF_FW_TOKEN}" -H 'Content-Type: application/json' --data "${BODY}" "${API}/${RULE_ID}" >/dev/null; then
+              OK=1; echo "::notice::IP Access rule ${RULE_ID} updated to ${IP} (Bot Fight Mode exempt for this runner)."
+            fi
+          elif curl -fsS -X POST --max-time 20 -H "Authorization: Bearer ${CF_FW_TOKEN}" -H 'Content-Type: application/json' --data "${BODY}" "${API}" >/dev/null; then
+            OK=1; echo "::notice::IP Access rule created for ${IP} (Bot Fight Mode exempt for this runner)."
+          fi
+          if [ "${OK}" -ne 1 ]; then
+            echo '::warning::Could not write the IP Access rule (the token needs Zone -> Firewall Services: Edit). The metadata relay stays in use.'
+          fi
+          exit 0
+
       - name: Write runtime configuration
         shell: pwsh
         env:
