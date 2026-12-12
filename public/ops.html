@@ -35,7 +35,7 @@
     <div class="card"><div class="label">Staged on disk</div><div class="value" id="disk">—</div><canvas id="diskChart"></canvas></div>
     <div class="card"><div class="label">Upload queue</div><div class="value" id="queue">—</div></div>
     <div class="card"><div class="label">Journal backlog</div><div class="value" id="journal">—</div></div>
-    <div class="card"><div class="label">Hybrid CDN rotation</div><div class="value" id="cdn-status" style="font-size:14px;line-height:1.7">Probing edges…</div></div>
+    <div class="card"><div class="label">Edge</div><div class="value" id="cdn-status" style="font-size:14px;line-height:1.7">Single origin — Cloudflare edge Worker</div></div>
   </div>
 
   <div class="card" style="margin-top:12px">
@@ -48,7 +48,6 @@
   <footer id="foot">Waiting for /api/metrics…</footer>
   </main>
 
-  <script src="/cdn-rotation.js?v=mewpocket-hybrid-1" defer></script>
   <script>
     const history = { rate: [], disk: [] };
     const el = id => document.getElementById(id);
