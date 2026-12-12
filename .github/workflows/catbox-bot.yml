@@ -185,6 +185,30 @@ jobs:
           )
           $botsJson = $fleet | ConvertTo-Json -Compress -Depth 5
 
+          # Prefer the direct metadata origin when this runner can reach it.
+          # The relay Worker (`mewpocket-watchman…/supabase/<token>`) shares the
+          # Cloudflare free-plan request pool with the public site, so keeping
+          # DB traffic on it can starve the edge (429 for every /api/* call).
+          # The direct origin is only reachable when the zone does not challenge
+          # datacenter IPs; otherwise keep the configured URL (the relay).
+          $relayUrl = $env:SUPABASE_URL
+          $directUrl = 'https://supabase.mew-pocket.de5.net'
+          if ($env:SUPABASE_SERVICE_ROLE_KEY -and $relayUrl -and ($relayUrl.TrimEnd('/') -ne $directUrl)) {
+            try {
+              $probe = Invoke-WebRequest -Uri "$directUrl/rest/v1/discord_bots?select=bot_id&limit=1" `
+                -Headers @{ apikey = $env:SUPABASE_SERVICE_ROLE_KEY } `
+                -UseBasicParsing -TimeoutSec 8 -SkipHttpErrorCheck
+              if ([int]$probe.StatusCode -eq 200) {
+                $env:SUPABASE_URL = $directUrl
+                Write-Host 'Metadata DB: direct origin selected (no Worker in the path).'
+              } else {
+                Write-Host "Metadata DB: keeping the relay (direct origin answered HTTP $([int]$probe.StatusCode))."
+              }
+            } catch {
+              Write-Host "Metadata DB: keeping the relay (direct origin unreachable: $($_.Exception.Message))."
+            }
+          }
+
           @"
           PORT=3000
           PUBLIC_BASE_URL=$env:PUBLIC_BASE_URL
@@ -206,6 +230,9 @@ jobs:
           # The app reads process.env directly, so export the fleet to later
           # steps (including the long-running control plane) via GITHUB_ENV.
           "DISCORD_BOTS=$botsJson" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # Export the metadata URL chosen above: the control-plane step takes
+          # SUPABASE_URL from here, not from the raw secret.
+          "SUPABASE_URL=$env:SUPABASE_URL" | Out-File -FilePath $env:GITHUB_ENV -Append
           # Node fetch from a runner is challenged by the Supabase zone even
           # through the relay (verified); curl passes. The adapter falls back
           # to fetch if no curl binary exists on the host.
@@ -215,7 +242,6 @@ jobs:
       - name: Require durable metadata config
         shell: pwsh
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_BOT_2_TOKEN: ${{ secrets.DISCORD_BOT_2_TOKEN }}
@@ -242,7 +268,6 @@ jobs:
       - name: Apply metadata schema
         shell: pwsh
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
           $sql = Get-Content -Raw -Path 'infra/supabase/schema.sql'
@@ -359,7 +384,8 @@ jobs:
           PUBLIC_BASE_URL: ${{ secrets.PUBLIC_BASE_URL }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          # SUPABASE_URL intentionally absent: the control plane uses the origin
+          # chosen by "Write runtime configuration" (direct when reachable).
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           NODE_UPLOAD_SECRET: ${{ secrets.NODE_UPLOAD_SECRET }}
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
