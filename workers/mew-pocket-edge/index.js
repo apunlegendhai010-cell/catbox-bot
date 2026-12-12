@@ -101,9 +101,12 @@ function buildProxyInit(request, url) {
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
-// Cloudflare tunnel errors arrive as 52x/53x; any 5xx means the backend
-// session is down or flapping and is worth one retry.
-function isRetryable(status) { return status >= 500; }
+// Only Cloudflare tunnel failures are worth retrying: 52x/53x are generated
+// by the edge itself when the tunnel has no connector (1033 -> 530) or the
+// origin cannot be reached. Application 5xx responses (for example the
+// upload endpoint's "Something went wrong storing that file.") must reach the
+// client unchanged instead of being retried and masked by a 503.
+function isRetryable(status) { return status >= 520 && status <= 539; }
 
 async function proxyWithResilience(request, url) {
   const hasBody = !['GET', 'HEAD'].includes(request.method);
