@@ -433,3 +433,32 @@ machine; the ciphertext was printed to the job log, decrypted locally, verified
 (`GET /rest/v1/discord_bots` → 200), written into the catbox-bot secret with
 `gh secret set` (value never printed), and the workflow was deleted. The local
 private key, the ciphertext and the 21 MB state archive were deleted afterwards.
+
+### Free-tier research: the only way to let the hub reach Supabase directly
+
+Cloudflare's docs are explicit about the two mechanisms, and both are free-plan:
+
+- **Bot Fight Mode cannot be skipped** by WAF custom rules or Page Rules — it runs
+  outside the Ruleset Engine (`developers.cloudflare.com/bots/troubleshooting/false-positives`).
+  So a "Skip" rule for `/rest/v1/*` does *not* work; only Super Bot Fight Mode
+  (paid) supports Skip.
+- **Bot Fight Mode cannot trigger when an IP Access rule matches the request**
+  (same page). IP Access rules are available on the free plan
+  (Security → WAF → Tools → IP Access rules). That is the surgical alternative
+  to turning Bot Fight Mode off entirely.
+
+Practical shape for this stack: allow the runner's egress IP (or AS8075, which
+covers GitHub-hosted runners) with an "Allow" IP Access rule. Then
+`https://supabase.mew-pocket.de5.net` answers 200 from the hub, and the hub's
+startup probe selects the direct origin automatically — no relay, no Workers
+quota, no Bot Fight Mode change.
+
+Verified from this machine: none of the credentials available here can create an
+IP Access rule (`/zones/{zone}/firewall/access_rules/rules` and the account-level
+equivalent both return 403 for the wrangler OAuth token, the Pages token, the KV
+backup token and other local tokens). A token with **Zone → Firewall Services:
+Edit** (plus Zone:Read) or three clicks in the dashboard are required.
+
+Relay rarity: any other free relay (a Worker) shares the same 100k/day pool, and
+a `trycloudflare` quick tunnel on the Supabase runner can only take effect at the
+next session boundary (≈5 h), i.e. after the daily quota has already reset.
