@@ -236,18 +236,28 @@ jobs:
           $relayUrl = $env:SUPABASE_URL
           $directUrl = 'https://supabase.mew-pocket.de5.net'
           if ($env:SUPABASE_SERVICE_ROLE_KEY -and $relayUrl -and ($relayUrl.TrimEnd('/') -ne $directUrl)) {
-            try {
-              $probe = Invoke-WebRequest -Uri "$directUrl/rest/v1/discord_bots?select=bot_id&limit=1" `
-                -Headers @{ apikey = $env:SUPABASE_SERVICE_ROLE_KEY } `
-                -UseBasicParsing -TimeoutSec 8 -SkipHttpErrorCheck
-              if ([int]$probe.StatusCode -eq 200) {
-                $env:SUPABASE_URL = $directUrl
-                Write-Host 'Metadata DB: direct origin selected (no Worker in the path).'
-              } else {
-                Write-Host "Metadata DB: keeping the relay (direct origin answered HTTP $([int]$probe.StatusCode))."
+            # The IP Access rule above may need a few seconds to propagate at the
+            # edge, so retry for up to ~45 s before falling back to the relay.
+            $code = 0
+            for ($attempt = 1; $attempt -le 9; $attempt++) {
+              try {
+                $probe = Invoke-WebRequest -Uri "$directUrl/rest/v1/discord_bots?select=bot_id&limit=1" `
+                  -Headers @{ apikey = $env:SUPABASE_SERVICE_ROLE_KEY } `
+                  -UseBasicParsing -TimeoutSec 10 -SkipHttpErrorCheck
+                $code = [int]$probe.StatusCode
+                if ($code -eq 200) { break }
+              } catch {
+                $code = 0
               }
-            } catch {
-              Write-Host "Metadata DB: keeping the relay (direct origin unreachable: $($_.Exception.Message))."
+              if ($attempt -lt 9) { Start-Sleep -Seconds 5 }
+            }
+            if ($code -eq 200) {
+              $env:SUPABASE_URL = $directUrl
+              Write-Host "Metadata DB: direct origin selected (no Worker in the path, attempt $attempt)."
+            } elseif ($code -eq 403) {
+              Write-Host 'Metadata DB: keeping the relay (direct origin is challenged - add the firewall token/rule).'
+            } else {
+              Write-Host "Metadata DB: keeping the relay (direct origin answered HTTP $code)."
             }
           }
 
