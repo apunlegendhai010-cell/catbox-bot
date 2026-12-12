@@ -480,3 +480,38 @@ With the rule in place, Bot Fight Mode cannot trigger for that address
 200, and the hub selects the direct metadata origin: no Worker, no relay, no
 100k/day quota in the DB path. Validated locally: bash syntax, the skip path,
 and the failure path (bogus token → warning, exit 0).
+
+### RESOLVED — free-tier DB path + uploads verified end to end
+
+Zone-scoped token (`cfat_…`) in hand: it can read/write the zone firewall,
+settings, DNS and tunnels. Actions taken:
+
+1. `CLOUDFLARE_FIREWALL_TOKEN` written to the local `.env` **and** set as a
+   repo secret; `CLOUDFLARE_ZONE_ID` set as a repo variable.
+2. The hub start-up step now registers an IP Access rule for its own egress
+   IP (verified: rule `catbox-runner` created and PATCHed automatically).
+3. Added **ASN AS8075 → Allow** (notes `github-hosted-runners`). Hosted
+   runners rotate addresses every job, so a single static IP rule can never
+   be current; an ASN rule is. Bot Fight Mode cannot challenge a matching
+   address, so the runner reaches `supabase.mew-pocket.de5.net` directly.
+4. The start-up probe now retries for ~45 s while the edge propagates.
+
+Verified (19:07 UTC):
+- `POST /user/dologin.php` → **401** "Wrong username or password." (real DB
+  read, no relay in the path).
+- `POST /user/api.php` (anonymous, `reqtype=fileupload`) → returned
+  `https://api.mew-pocket.de5.net/files/5kg3jf.txt`.
+- That URL → **200**, 107 B, byte-identical.
+- Supabase row written: `name=5kg3jf.txt, original_name=e2e.txt,
+  bot_id=primary, uploaded_at=1797102475073` — so Discord stored the bytes
+  and the metadata landed in Postgres, both quota-free.
+
+Remaining: `mew-pocket.de5.net` still answers **429** until the Workers free
+pool resets at 00:00 UTC (05:30 IST), after which the same upload path works
+on the branded domain too. Optional follow-up: point the branded host at the
+existing tunnel (DNS + tunnel access is now available) to drop Workers out of
+the request path entirely.
+
+Security: the token was shared in chat, so it should be rotated once the rule
+is in place — nothing else depends on it except the optional per-start IP
+rule refresh.
