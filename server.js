@@ -179,7 +179,19 @@ if (!config.nodeMode) {
 }
 
 // Browser experience and static assets.
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, 'public'), {
+  setHeaders(res, filePath) {
+    const name = path.basename(filePath).toLowerCase();
+    // The SPA shell and its entry scripts must revalidate so bugfix deploys
+    // take effect immediately (a stale cached app.js caused misleading errors).
+    if (name === 'index.html' || name === 'app.js' || name === 'upload-queue.js' || name === 'batch-ui.js') {
+      res.setHeader('Cache-Control', 'no-cache');
+      return;
+    }
+    // Hashed/versioned static assets can be cached longer.
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+  },
+}));
 
 // Operator console and its API. Registered before the generic catch-all so
 // /admin resolves to the console instead of the public SPA shell. There is one
