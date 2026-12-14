@@ -48,20 +48,36 @@
     return signal;
   }
   // Attach HTTP status / Retry-After so the queue can tell a 429 from a 413.
+  const SERVER_UNREACHABLE_MESSAGE = 'Can\'t reach the server right now. Check your connection and try again in a moment.';
+  const SERVER_UNAVAILABLE_MESSAGE = 'The server is temporarily unavailable. Please wait a moment and try again.';
+  const UNEXPECTED_RESPONSE_MESSAGE = 'The server returned an unexpected response. Please try again.';
   function friendlyServerMessage(message, response) {
     const status = response && typeof response === 'object' ? Number(response.status) : Number(response);
     const text = String(message == null ? '' : message).trim();
     const lower = text.toLowerCase();
     const looksHtml = /^<!doctype\b/i.test(text) || /^<html\b/i.test(text) || /<html[\s>]/i.test(lower) || /<body[\s>]/i.test(lower);
     const isCloudflare = /cloudflare|error 1033|tunnel error|argo tunnel|cdn-cgi|ray id|origin is unreachable|web server is down/i.test(lower);
-    if (status === 530 || status === 521 || status === 522 || status === 523 || status === 524 || status === 502 || status === 503 || status === 504 || isCloudflare || (looksHtml && (Number.isFinite(status) ? status >= 500 || status === 0 : true))) {
-      return 'Server is down. Please wait for it and try again.';
+    if (isCloudflare || status === 530 || status === 521 || status === 522 || status === 523 || status === 524) {
+      return SERVER_UNAVAILABLE_MESSAGE;
     }
-    if (looksHtml && text.length > 120) return 'Server is down. Please wait for it and try again.';
+    if (looksHtml) {
+      // An HTML/error-page body means we did not get the plain-text/JSON contract.
+      return SERVER_UNAVAILABLE_MESSAGE;
+    }
+    if (status === 502 || status === 503 || status === 504) {
+      // Preserve a meaningful plain-text message from our own edge/server.
+      return text || SERVER_UNAVAILABLE_MESSAGE;
+    }
     return text;
   }
   function isNetworkFailure(error) {
-    return !!error && !error.status && /failed to fetch|networkerror|load failed|network request failed|fetch failed/i.test(String(error.message || error));
+    return !!error && !error.status && /failed to fetch|networkerror|load failed|network request failed|fetch failed|aborted|timeout|econn|enotfound|eai_again/i.test(String(error.message || error || ''));
+  }
+  function messageForError(error, fallback) {
+    if (isNetworkFailure(error)) return SERVER_UNREACHABLE_MESSAGE;
+    const msg = friendlyServerMessage(error && error.message, error);
+    if (msg) return msg;
+    return fallback || SERVER_UNAVAILABLE_MESSAGE;
   }
   function uploadError(message, response) {
     const raw = message == null ? '' : message;
@@ -163,7 +179,7 @@
           signal: withDeadline(signal, 15_000),
         });
       } catch {
-        throw new Error('Server is down. Please wait for it and try again.');
+        throw new Error(SERVER_UNREACHABLE_MESSAGE);
       }
       if (!probe.ok) {
         const body = (await probe.text().catch(() => '')).trim();
@@ -200,7 +216,7 @@
           advanced = true;
         } catch (error) {
           if (signal.aborted || !retryableStatus(error.status)) throw error;
-          if (attempt === 2) { if (isNetworkFailure(error)) throw new Error('Server is down. Please wait for it and try again.'); const em = friendlyServerMessage(error && error.message) || (error && error.message) || 'The upload stalled. Check your connection and try again.'; throw new Error(em); }
+          if (attempt === 2) { if (isNetworkFailure(error)) throw new Error(SERVER_UNREACHABLE_MESSAGE); const em = friendlyServerMessage(error && error.message) || (error && error.message) || 'The upload stalled. Check your connection and try again.'; throw new Error(em); }
           await sleep(Math.max(400 * 2 ** attempt, Number(error.retryAfterMs) || 0));
         }
       }
@@ -214,7 +230,7 @@
         signal: withDeadline(signal, 15_000),
       });
     } catch {
-      throw new Error('Server is down. Please wait for it and try again.');
+      throw new Error(SERVER_UNREACHABLE_MESSAGE);
     }
     if (done.status !== 202) throw uploadError((await done.text()).trim() || 'Could not finish the upload.', done);
     onProgress?.(session.size, session.size);
@@ -536,7 +552,7 @@
         location.assign('/user/login.php');
       } catch (error) {
         button.disabled = false;
-        toast(isNetworkFailure(error) ? 'Server is down. Please wait for it and try again.' : (friendlyServerMessage(error && error.message) || 'Could not sign out. Please try again.'), 'error');
+        toast(messageForError(error, 'Could not sign out. Please try again.'), 'error');
       }
     };
   }
@@ -550,7 +566,7 @@
       throw new Error(friendlyServerMessage(body, response) || 'Could not load your files. Please try again.');
     }
     let data;
-    try { data = await response.json(); } catch { throw new Error('Server is down. Please wait for it and try again.'); }
+    try { data = await response.json(); } catch { throw new Error(UNEXPECTED_RESPONSE_MESSAGE); }
     if (data.user?.role === 'admin') {
       const nav = document.querySelector('.account-nav');
       if (nav && !nav.querySelector('[data-admin-link]')) {
@@ -611,11 +627,11 @@
             $('#file-count').textContent = data.files.length;
             renderFileList(data.files); applySearch();
             toast('File deleted. Its link no longer works.');
-          } catch { toast('Server is down. Please wait for it and try again.', 'error'); }
+          } catch (error) { toast(messageForError(error, 'The file could not be deleted. Try again.'), 'error'); }
           finally { if (remove.isConnected) remove.disabled = false; }
         }
       };
-    } catch (error) { if (error.message !== 'Please sign in.') { const msg = isNetworkFailure(error) ? 'Server is down. Please wait for it and try again.' : (friendlyServerMessage(error.message) || error.message); $('#file-list').innerHTML = `<div class="empty-state"><h3>We couldn't load your files.</h3><p>${esc(msg)} Your files have not been changed.</p><button class="button button-quiet" type="button" data-retry>Try again</button></div>`; $('#file-list [data-retry]')?.addEventListener('click', () => location.reload()); } }
+    } catch (error) { if (error.message !== 'Please sign in.') { const msg = messageForError(error, 'Could not load your files. Please try again.'); $('#file-list').innerHTML = `<div class="empty-state"><h3>We couldn't load your files.</h3><p>${esc(msg)} Your files have not been changed.</p><button class="button button-quiet" type="button" data-retry>Try again</button></div>`; $('#file-list [data-retry]')?.addEventListener('click', () => location.reload()); } }
   }
   function initLibraryUpload(data, applySearch) {
     const panel = $('#library-upload-panel');
@@ -790,7 +806,7 @@
         const s = q.stats;
         status.textContent = `Finished ${s.done} of ${s.total} files${s.failed ? ` · ${s.failed} failed` : ''}. Added to My files.`;
         status.dataset.kind = s.failed ? 'error' : 'success';
-      }).catch(err => { status.textContent = (isNetworkFailure(err) ? 'Server is down. Please wait for it and try again.' : (friendlyServerMessage(err && err.message) || err.message)) || 'The batch could not be uploaded.'; status.dataset.kind = 'error'; })
+      }).catch(err => { status.textContent = messageForError(err, 'The batch could not be uploaded.'); status.dataset.kind = 'error'; })
         .finally(() => {
           request = null;
           input.disabled = false;
@@ -864,9 +880,9 @@
           // Keep the frontend origin: /a/:short is served by this app and fetches
           // album data through the same-origin API rewrite.
           location.assign(new URL(result, location.origin).pathname);
-        } catch { $('#album-error').textContent = 'Server is down. Please wait for it and try again.'; form.dataset.submitting = 'false'; button.disabled = false; button.innerHTML = `Create album ${icon('arrow', true)}`; }
+        } catch (err) { $('#album-error').textContent = messageForError(err, 'The album could not be created. Check your details and try again.'); form.dataset.submitting = 'false'; button.disabled = false; button.innerHTML = `Create album ${icon('arrow', true)}`; }
       };
-    } catch (error) { if (error.message !== 'Please sign in.') { const msg = isNetworkFailure(error) ? 'Server is down. Please wait for it and try again.' : (friendlyServerMessage(error.message) || error.message); $('#album-grid').innerHTML = `<div class="empty-state"><h3>We couldn't load your albums.</h3><p>${esc(msg)} Your albums have not been changed.</p><button class="button button-quiet" type="button" data-retry>Try again</button></div>`; $('#album-grid [data-retry]')?.addEventListener('click', () => location.reload()); } }
+    } catch (error) { if (error.message !== 'Please sign in.') { const msg = messageForError(error, 'Could not load your albums. Please try again.'); $('#album-grid').innerHTML = `<div class="empty-state"><h3>We couldn't load your albums.</h3><p>${esc(msg)} Your albums have not been changed.</p><button class="button button-quiet" type="button" data-retry>Try again</button></div>`; $('#album-grid [data-retry]')?.addEventListener('click', () => location.reload()); } }
   }
   function getCookie(name) { return document.cookie.split('; ').find(cookie => cookie.startsWith(`${name}=`))?.split('=').slice(1).join('=') || ''; }
 
@@ -888,7 +904,7 @@
         response = await fetch(statusUrl, { cache: 'no-store', signal: probeSignal });
       } catch {
         if (signal?.aborted) throw new Error('Upload cancelled.');
-        if (++failures >= 5) throw new Error('Server is down. Please wait for it and try again.');
+        if (++failures >= 5) throw new Error(SERVER_UNREACHABLE_MESSAGE);
         continue;
       }
       if (response.status === 404) throw new Error('We lost track of this upload. Please upload the file again.');
@@ -902,7 +918,7 @@
       let job;
       try { job = await response.json(); }
       catch {
-        if (++failures >= 5) throw new Error('Server is down. Please wait for it and try again.');
+        if (++failures >= 5) throw new Error(UNEXPECTED_RESPONSE_MESSAGE);
         continue;
       }
       failures = 0;
@@ -1022,7 +1038,7 @@
       }).then(q => {
         const s = q.stats;
         setStatus(`Finished ${s.done} of ${s.total} files${s.failed ? ` · ${s.failed} failed` : ''}.`, s.failed ? 'error' : 'success');
-      }).catch(err => setStatus((isNetworkFailure(err) ? 'Server is down. Please wait for it and try again.' : (friendlyServerMessage(err && err.message) || err.message)) || 'The batch could not be uploaded.', 'error'))
+      }).catch(err => setStatus(messageForError(err, 'The batch could not be uploaded.'), 'error'))
         .finally(() => { uploadBusy = false; input.disabled = false; input.value = ''; dropzone?.classList.remove('is-uploading'); dropzone?.removeAttribute('aria-busy'); result.querySelector('[data-cancel-upload]')?.remove(); });
     }
 
@@ -1071,7 +1087,7 @@
           showLink(url);
         } catch (error) {
           if (progress) progress.hidden = true;
-          const msg = controller.signal.aborted ? 'Upload cancelled.' : (isNetworkFailure(error) ? 'Server is down. Please wait for it and try again.' : (friendlyServerMessage(error && error.message) || error.message || 'The upload could not be completed.'));
+          const msg = controller.signal.aborted ? 'Upload cancelled.' : messageForError(error, 'The upload could not be completed.');
           setStatus(msg, 'error');
         } finally {
           finish();
@@ -1113,7 +1129,7 @@
         const output = (await response.text()).trim();
         if (response.status === 202) {
           let job;
-          try { job = JSON.parse(output); } catch { setStatus('Server is down. Please wait for it and try again.', 'error'); return; }
+          try { job = JSON.parse(output); } catch { setStatus(UNEXPECTED_RESPONSE_MESSAGE, 'error'); return; }
           setStatus('Queued for upload…');
           const url = await pollJob(job.status_url, state => setStatus(state === 'uploading' ? 'Uploading to storage…' : 'Queued for upload…'));
           setStatus(isLitterbox ? 'Upload complete. This file will expire as selected.' : 'Upload complete.', 'success');
@@ -1122,7 +1138,7 @@
         }
         if (!response.ok) { setStatus(friendlyServerMessage(output, response) || 'Could not fetch that URL.', 'error'); return; }
         setStatus(isLitterbox ? 'Upload complete. This file will expire as selected.' : 'Upload complete.', 'success'); showLink(output);
-      } catch { setStatus('Server is down. Please wait for it and try again.', 'error'); }
+      } catch (err) { setStatus(messageForError(err, 'Could not fetch that URL.'), 'error'); }
       finally { uploadBusy = false; button.disabled = false; }
     });
   }
@@ -1140,7 +1156,7 @@
         if (!response.ok) { error.textContent = friendlyServerMessage(message, response) || 'That request could not be completed. Please try again.'; return; }
         if (mode === 'forgot') { error.style.color = 'var(--color-green)'; error.textContent = message; button.disabled = false; button.innerHTML = previous; return; }
         location.assign('/user/index.php');
-      } catch { error.textContent = 'Server is down. Please wait for it and try again.'; }
+      } catch (err) { error.textContent = messageForError(err, 'That request could not be completed. Please try again.'); }
       finally { form.dataset.submitting = 'false'; if (button.disabled) { button.disabled = false; button.innerHTML = previous; } }
     });
   }
@@ -1166,7 +1182,7 @@
         const response = await fetch('/do_contact.php', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(new FormData(form)) });
         const message = await response.text(); status.textContent = response.ok ? message : (friendlyServerMessage(message, response) || message); status.dataset.kind = response.ok ? 'success' : 'error'; status.setAttribute('role', response.ok ? 'status' : 'alert');
         if (response.ok) { form.reset(); try { window.turnstile && window.turnstile.reset(); } catch { /* widget already fresh */ } }
-      } catch { status.textContent = 'Server is down. Please wait for it and try again.'; status.dataset.kind = 'error'; status.setAttribute('role', 'alert'); }
+      } catch (err) { status.textContent = messageForError(err, 'Could not save your message. Please try again.'); status.dataset.kind = 'error'; status.setAttribute('role', 'alert'); }
       finally { form.dataset.submitting = 'false'; button.disabled = false; }
     });
   }
@@ -1175,11 +1191,11 @@
     try {
       const response = await fetch(`/api/albums/${encodeURIComponent(short)}`);
       if (!response.ok) { const body = (await response.text()).trim(); throw new Error(response.status === 404 ? 'This album may have moved, or the link might be mistyped.' : (friendlyServerMessage(body, response) || 'This album may have moved, or the link might be mistyped.')); }
-      let data; try { data = await response.json(); } catch { throw new Error('Server is down. Please wait for it and try again.'); }
+      let data; try { data = await response.json(); } catch { throw new Error(UNEXPECTED_RESPONSE_MESSAGE); }
       document.title = `${data.album.title} · MewPocket`;
       app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div></section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file"><a href="${esc(file.url)}" target="_blank" rel="noopener">${file.mime.startsWith('image/') ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a></article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
       syncRenderedTheme();
-    } catch (error) { const msg = isNetworkFailure(error) ? 'Server is down. Please wait for it and try again.' : (friendlyServerMessage(error && error.message) || error.message); app.innerHTML = `${header()}<main id="main" class="wrap page-404"><span class="eyebrow">NOT FOUND</span><h1>This album is taking a break.</h1><p class="muted">${esc(msg)}</p><a class="button button-primary" href="/">Back to the upload page ${icon('arrow', true)}</a></main>${footer()}`; syncRenderedTheme(); }
+    } catch (error) { const msg = messageForError(error, 'This album may have moved, or the link might be mistyped.'); app.innerHTML = `${header()}<main id="main" class="wrap page-404"><span class="eyebrow">NOT FOUND</span><h1>This album is taking a break.</h1><p class="muted">${esc(msg)}</p><a class="button button-primary" href="/">Back to the upload page ${icon('arrow', true)}</a></main>${footer()}`; syncRenderedTheme(); }
   }
 
   function syncRenderedTheme() {
