@@ -607,7 +607,9 @@ async function handleHubUpload(req, res, localHandler) {
 function localApiUpload(req, res) {
   api.handleApi(req, res).catch(err => {
     console.error('api error:', err);
-    if (!res.headersSent) res.status(500).type('text/plain').send('Internal server error.');
+    if (res.headersSent) return;
+    if (isDbUnavailable(err)) return res.status(503).type('text/plain; charset=utf-8').send('Service temporarily unavailable. Please try again in a moment.');
+    res.status(500).type('text/plain; charset=utf-8').send('Something went wrong. Please try again.');
   });
 }
 
@@ -631,7 +633,13 @@ async function serveFile(req, res) {
   if (!row.cdn_url) {
     return res.status(503).type('text/plain').send('This file is still being uploaded. Try again shortly.');
   }
-  const signedUrl = await getStorage().resolve(row);
+  let signedUrl;
+  try {
+    signedUrl = await getStorage().resolve(row);
+  } catch (err) {
+    console.error('file resolve failed:', err);
+    return res.status(503).type('text/plain').send('This file is temporarily unavailable. Please try again.');
+  }
   const target = signedUrl.startsWith('/') ? publicUrl(req, signedUrl) : signedUrl;
   res.setHeader('X-Content-Type-Options', 'nosniff');
 
@@ -762,7 +770,9 @@ app.post('/do_contact.php', contactThrottle, asyncRoute(async (req, res) => {
 function localLitterboxUpload(req, res) {
   litterboxUpload(req, res).catch(err => {
     console.error('litterbox error:', err);
-    if (!res.headersSent) res.status(500).type('text/plain').send('Internal server error.');
+    if (res.headersSent) return;
+    if (isDbUnavailable(err)) return res.status(503).type('text/plain; charset=utf-8').send('Service temporarily unavailable. Please try again in a moment.');
+    res.status(500).type('text/plain; charset=utf-8').send('Something went wrong. Please try again.');
   });
 }
 
@@ -828,10 +838,18 @@ function notFound(req, res) {
 app.use(notFound);
 
 // Any rejected async route/session middleware lands here instead of hanging.
+function isDbUnavailable(err) {
+  const msg = String((err && (err.message || err)) || '').toLowerCase();
+  return /fetch failed|econn|enotfound|eai_again|timeout|network|socket|supabase|postgrest|cloudflare|530|521|522|523|524/.test(msg)
+    || [502,503,504].includes(Number(err && err.status));
+}
 app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   console.error('request failed:', err);
   if (res.headersSent) return next(err);
-  res.status(500).type('text/plain; charset=utf-8').send('Internal server error.');
+  if (isDbUnavailable(err)) {
+    return res.status(503).type('text/plain; charset=utf-8').send('Service temporarily unavailable. Please try again in a moment.');
+  }
+  res.status(500).type('text/plain; charset=utf-8').send('Something went wrong. Please try again.');
 });
 
 fs.mkdirSync(config.tmpDir, { recursive: true });
