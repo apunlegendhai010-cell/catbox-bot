@@ -853,6 +853,29 @@
     const m = Math.floor(s / 60);
     return `${m}:${String(s % 60).padStart(2, '0')}`;
   }
+  // Fit each album card's media box to the media's real aspect ratio
+  // (clamped so extreme portraits/ultrawides stay row-friendly), instead of
+  // forcing everything into a 16:9 letterbox.
+  function fitCardMedia(root) {
+    (root || document).querySelectorAll('.album-file').forEach(card => {
+      const media = card.querySelector('video, img');
+      if (!media) return;
+      const apply = () => {
+        const w = media.tagName === 'VIDEO' ? media.videoWidth : media.naturalWidth;
+        const h = media.tagName === 'VIDEO' ? media.videoHeight : media.naturalHeight;
+        if (!w || !h) return;
+        const ratio = Math.min(21 / 9, Math.max(0.75, w / h));
+        media.style.aspectRatio = `${ratio}`;
+        const wrap = media.closest('.plyr');
+        if (wrap) wrap.style.aspectRatio = `${ratio}`;
+      };
+      if (media.tagName === 'VIDEO') {
+        if (media.readyState >= 1) apply();
+        else media.addEventListener('loadedmetadata', apply, { once: true });
+      } else if (media.complete && media.naturalWidth) apply();
+      else media.addEventListener('load', apply, { once: true });
+    });
+  }
   // Enhance album videos with Plyr (vendored in /vendor). The native
   // controls stay in the markup, so a blocked/failed script still plays.
   function initVideoPlayers(root) {
@@ -860,8 +883,11 @@
     (root || document).querySelectorAll('video.plyr-player:not([data-plyr])').forEach(video => {
       video.dataset.plyr = '1';
       try {
+        const compact = Boolean(video.closest('.album-file'));
         new window.Plyr(video, {
-          controls: ['play-large', 'restart', 'play', 'progress', 'current-time', 'duration', 'mute', 'volume', 'settings', 'pip', 'airplay', 'fullscreen'],
+          controls: compact
+            ? ['play-large', 'play', 'progress', 'current-time', 'duration', 'mute', 'volume', 'settings', 'fullscreen']
+            : ['play-large', 'restart', 'play', 'progress', 'current-time', 'duration', 'mute', 'volume', 'settings', 'pip', 'airplay', 'fullscreen'],
           speed: { selected: 1, options: [0.5, 0.75, 1, 1.25, 1.5, 2] },
           keyboard: { global: false },
           tooltips: { controls: true, seek: true },
@@ -1607,6 +1633,7 @@
       app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div></section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file">${mediaKind(file) === 'video' ? `${Array.isArray(file.renditions) && file.renditions.length > 1 ? `<video class="album-image plyr-player" controls playsinline preload="metadata">${file.renditions.map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="album-image plyr-player" src="${esc(file.url)}" controls playsinline preload="metadata"></video>`}<p class="album-caption"><a href="${esc(file.url)}" target="_blank" rel="noopener">${esc(file.originalName)}</a><span class="album-duration" data-duration hidden></span></p>` : `<a href="${esc(file.url)}" target="_blank" rel="noopener">${mediaKind(file) === 'image' ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a>`}</article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
       syncRenderedTheme();
       initVideoPlayers(app);
+      fitCardMedia(app);
       document.querySelectorAll('.album-file video').forEach(video => {
         const badge = video.closest('.album-file')?.querySelector('[data-duration]');
         if (!badge) return;
