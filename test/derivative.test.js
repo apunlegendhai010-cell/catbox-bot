@@ -8,6 +8,7 @@ const {
   moovBeforeMdat, hasFfmpeg, MP4_PLAN_MIN_BYTES, deriveOnce,
   canEnqueue, maxPending,
 } = require('../src/derivative');
+const { ladderHeightsFor } = require('../src/compressPlan');
 
 const MB = 1024 * 1024;
 
@@ -114,8 +115,9 @@ test('video ffmpeg args produce a universal, faststart H.264 MP4', () => {
   const args = buildFfmpegArgs('video', 'in.mov', 'out.mp4');
   const line = args.join(' ');
   assert.ok(args.includes('libx264'));
-  // veryfast (not ultrafast): keeps CABAC/deblocking/B-frames for quality.
-  assert.ok(args.includes('veryfast'));
+  // medium, not veryfast: measured at matched VMAF, veryfast cost 6-55% more
+  // bytes, and superfast roughly doubled the file.
+  assert.ok(args.includes('medium'));
   assert.ok(args.includes('20'));
   assert.ok(args.includes('high'));
   // The four things that make an MP4 play "everywhere" rather than merely decode.
@@ -123,10 +125,11 @@ test('video ffmpeg args produce a universal, faststart H.264 MP4', () => {
   assert.equal(args[args.indexOf('-pix_fmt') + 1], 'yuv420p', '8-bit 4:2:0: 4:2:2/10-bit fail in Firefox and Safari');
   assert.ok(args.includes('+faststart'));
   assert.ok(args.includes('-sn') && args.includes('-dn'), 'no subtitle/data tracks from a Matroska source');
-  // Stereo AAC 48 kHz: surround and Opus do not travel into MP4 usefully.
-  assert.equal(args[args.indexOf('-ac') + 1], '2');
+  // AAC 48 kHz, and never more bits than the source spent.
   assert.equal(args[args.indexOf('-ar') + 1], '48000');
   assert.equal(args[args.indexOf('-c:a') + 1], 'aac');
+  assert.equal(args[args.indexOf('-b:a') + 1], '128k');
+  assert.equal(args.includes('-ac'), false, 'mono/unknown channel counts are left alone');
   // Both dimensions forced even, or yuv420p 4:2:0 fails on odd-sized sources.
   assert.ok(line.includes("trunc(min(3840,iw)/2)*2"), line);
   assert.ok(line.includes("trunc(min(2160,ih)/2)*2"), line);
@@ -142,6 +145,20 @@ test('a remux keeps the bitstream but still gets MP4 compatibility flags', () =>
   assert.equal(args[args.indexOf('-tag:v') + 1], 'avc1');
   assert.ok(args.includes('+faststart'));
   assert.ok(args.includes('-sn'));
+});
+
+test('a multichannel source is downmixed, a stereo one is not', () => {
+  const surround = buildFfmpegArgs('video', 'in.mkv', 'out.mp4', { audio: { bitrateKbps: 128, channels: 2 } });
+  assert.equal(surround[surround.indexOf('-ac') + 1], '2');
+  const voice = buildFfmpegArgs('video', 'in.mkv', 'out.mp4', { audio: { bitrateKbps: 48, channels: null } });
+  assert.equal(voice.includes('-ac'), false);
+  assert.equal(voice[voice.indexOf('-b:a') + 1], '48k', 'a 48k voice track is not inflated to 128k');
+});
+
+test('a planned bitrate ceiling is applied to the primary encode', () => {
+  const args = buildFfmpegArgs('video', 'in.mkv', 'out.mp4', { maxrateKbps: 4200 });
+  assert.equal(args[args.indexOf('-maxrate') + 1], '4200k');
+  assert.equal(args[args.indexOf('-bufsize') + 1], '8400k');
 });
 
 test('a high frame-rate source is capped at 60 and keeps a 2 second GOP', () => {
@@ -182,7 +199,6 @@ test('every ladder rung is bounded, stereo and MP4-tagged', () => {
   assert.ok(line.includes('-maxrate 2800k'), 'a 720p rung is capped near 2.8 Mbit/s');
   assert.ok(line.includes('-maxrate 900k'), 'a 360p rung is capped near 0.9 Mbit/s');
   assert.ok(line.includes('-bufsize 5600k'));
-  assert.ok(line.includes('-ac 2'));
   assert.ok(line.includes('-tag:v avc1'));
   assert.ok(line.includes('-pix_fmt yuv420p'));
   assert.ok(line.includes('-sn'));
@@ -192,12 +208,18 @@ test('every ladder rung is bounded, stereo and MP4-tagged', () => {
   assert.ok(copy.join(' ').includes('-c:a copy'));
 });
 
-test('ladder heights stay below the source height', () => {
-  assert.deepEqual(ladderHeights(2160), [360, 720, 1080, 1440]);
-  assert.deepEqual(ladderHeights(1080), [360, 720]);
-  assert.deepEqual(ladderHeights(720), [360]);
+test('the ladder stays below the source and is capped at two rungs', () => {
+  assert.deepEqual(ladderHeights(2160), [1080, 1440]);
+  assert.deepEqual(ladderHeights(1080), [480, 720]);
+  assert.deepEqual(ladderHeights(720), [], 'no rungs at or below 720p');
   assert.deepEqual(ladderHeights(480), []);
   assert.deepEqual(ladderHeights(null), []);
+  // No second copy of a small or short clip: nothing a slow link cannot stream.
+  assert.deepEqual(ladderHeightsFor({ height: 2160, size: 10 * 1024 * 1024, durationSeconds: 600 }), []);
+  assert.deepEqual(ladderHeightsFor({ height: 2160, size: 40 * 1024 * 1024, durationSeconds: 10 }), []);
+  assert.deepEqual(ladderHeightsFor({ height: 2160, size: 200 * 1024 * 1024, durationSeconds: 600 }), [1080, 1440]);
+  // An enormous file earns rungs whatever its duration.
+  assert.deepEqual(ladderHeightsFor({ height: 2160, size: 900 * 1024 * 1024, durationSeconds: 10 }), [1080, 1440]);
 });
 
 test('rendition keys carry their height', () => {
@@ -304,7 +326,7 @@ test('a faststart MP4 above the skip threshold is still laddered', { skip: !hasF
   }
 });
 
-test('a non-faststart MP4 is remuxed to faststart and laddered (real ffmpeg)', { skip: !hasFfmpeg() }, async () => {
+test('a non-faststart MP4 is remuxed to faststart (real ffmpeg)', { skip: !hasFfmpeg() }, async () => {
   const http = require('node:http');
   const fs = require('node:fs');
   const os = require('node:os');
@@ -388,12 +410,10 @@ test('a non-faststart MP4 is remuxed to faststart and laddered (real ffmpeg)', {
     assert.ok(primary && primary.length > 0, 'the derivative must be uploaded');
     assert.equal(moovBeforeMdat(primary.subarray(0, 65536)), true, 'the derivative must be faststart');
 
-    // The ladder exists for the heights below the source.
+    // A tiny clip earns no ladder: a second copy would be storage for nothing.
     const heights = (result.renditions || []).map(r => r.height);
-    assert.ok(heights.includes(720), 'the source height is a rendition');
-    assert.ok(heights.includes(360), 'a 720p source gets a 360p rendition');
-    assert.ok(objects.has('src.preview.360p.mp4'), 'the ladder object is uploaded');
-    assert.equal(moovBeforeMdat(objects.get('src.preview.360p.mp4').subarray(0, 65536)), true);
+    assert.equal(heights.length, 1, 'only the primary derivative is written');
+    assert.equal(result.mode, 'remux', 'the video bitstream is copied, not re-encoded');
   } finally {
     server.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -526,6 +546,68 @@ test('a VP9 WebM is re-encoded into a faststart H.264 MP4 (real ffmpeg)', { skip
     const streams = probed.streams || [];
     const video = streams.find(s => s.codec_type === 'video');
     assert.equal(video.codec_name, 'h264', 'MP4 must carry H.264 for universal playback');
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a HEIC object is converted to JPEG and uploaded under its own key (real ffmpeg)', { skip: !hasFfmpeg() }, async () => {
+  const http = require('node:http');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { spawn } = require('node:child_process');
+
+  const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catbox-heic-'));
+  // ffmpeg sniffs the bytes, so a PNG stands in for a HEIC container here.
+  await new Promise((resolve, reject) => {
+    const child = spawn(ffmpeg, ['-y', '-f', 'lavfi', '-i', 'testsrc2=size=64x64', '-frames:v', '1', path.join(dir, 'photo.png')], { stdio: 'ignore' });
+    child.on('error', reject);
+    child.on('close', code => (code === 0 ? resolve() : reject(new Error('ffmpeg failed'))));
+  });
+  const original = fs.readFileSync(path.join(dir, 'photo.png'));
+
+  const objects = new Map();
+  const parts = new Map();
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const key = url.searchParams.get('key');
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => { parts.set(`${key}#${url.searchParams.get('part')}`, Buffer.concat(chunks)); res.writeHead(200, { etag: '"p"' }); res.end(); });
+      return;
+    }
+    const body = objects.get(key);
+    if (!body) { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(body.length) });
+    res.end(body);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  objects.set('photo.heic', original);
+  const account = {
+    visibility: 'public',
+    publicUrl: key => `${base}/get?key=${encodeURIComponent(key)}`,
+    createMultipart: async () => ({ uploadId: '1' }),
+    presignPart: (key, uploadId, number) => `${base}/put?key=${encodeURIComponent(key)}&part=${number}`,
+    complete: async (key, uploadId, uploaded) => {
+      objects.set(key, Buffer.concat(uploaded.sort((a, b) => a.number - b.number).map(p => parts.get(`${key}#${p.number}`))));
+    },
+  };
+
+  try {
+    const plan = derivativePlan({ mime: 'image/heic', originalName: 'photo.heic', size: original.length });
+    const result = await deriveOnce({ account, key: 'photo.heic', name: 'photo.heic', plan, size: original.length });
+    assert.equal(result.previewKey, 'photo.jpg');
+    assert.equal(result.previewMime, 'image/jpeg');
+    assert.equal(result.mode, 'image');
+    const jpeg = objects.get('photo.jpg');
+    assert.ok(jpeg && jpeg.length > 0);
+    assert.equal(jpeg[0], 0xff, 'JPEG magic');
+    assert.equal(jpeg[1], 0xd8, 'JPEG magic');
   } finally {
     server.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -23,6 +23,9 @@ const fsp = fs.promises;
 const os = require('os');
 const path = require('path');
 const { config } = require('./config');
+const {
+  planCompression, acceptResult, ladderHeightsFor, bitrateForHeight,
+} = require('./compressPlan');
 
 const MINUTE = 60 * 1000;
 
@@ -92,13 +95,11 @@ function previewKeyFor(key, plan) {
     : next;
 }
 
-// Additional ladder renditions below the source height. The primary
-// derivative already covers the source height; these give the player its
-// quality selector. Sources at/below 480p get no ladder (nothing to gain).
-function ladderHeights(sourceHeight) {
-  const src = Number(sourceHeight) || 0;
-  if (src <= 480) return [];
-  return [360, 720, 1080, 1440, 2160].filter(h => h < src);
+// Additional ladder renditions below the source height, gated by the
+// compression policy: no rungs for short or small sources, and at most two,
+// so the ladder cannot multiply storage for a clip that already streams fine.
+function ladderHeights(sourceHeight, size, durationSeconds) {
+  return ladderHeightsFor({ height: sourceHeight, size: size === undefined ? Infinity : size, durationSeconds });
 }
 
 function renditionKeyFor(primaryKey, height) {
@@ -111,7 +112,8 @@ function renditionKeyFor(primaryKey, height) {
 const RUNG_MAX_KBPS = { 360: 900, 480: 1400, 720: 2800, 1080: 5500, 1440: 9000, 2160: 18000 };
 
 // One ffmpeg invocation, one decode, N scaled encodes (split filter).
-function buildLadderArgs(input, outputs, { copyAudio = false, tonemap = false, fps } = {}) {
+function buildLadderArgs(input, outputs, opts = {}) {
+  const { copyAudio = false, tonemap = false, fps } = opts;
   const splits = outputs.map((_, i) => `[f${i}]`).join('');
   const prefix = tonemap ? 'tonemap=tonemap=mobius:desat=0,' : '';
   const filters = outputs
@@ -120,15 +122,20 @@ function buildLadderArgs(input, outputs, { copyAudio = false, tonemap = false, f
   const args = ['-y', '-i', input, '-filter_complex', `[0:v]split=${outputs.length}${splits};${filters}`];
   outputs.forEach((out, i) => {
     const crf = out.height <= 480 ? '22' : out.height <= 720 ? '20' : '19';
-    const preset = out.height < 720 ? 'superfast' : 'veryfast';
+    // medium for rungs too: superfast roughly doubles the size of the rung it
+    // produces, and a rung exists to be small.
+    const preset = 'medium';
     args.push('-map', `[v${i}]`, '-map', '0:a:0?', '-c:v', 'libx264', '-preset', preset, '-crf', crf, '-profile:v', 'high');
     // CRF alone lets a noisy source produce a 1080p rung bigger than its 4K
     // parent. A ceiling per rung keeps the ladder meaningful on slow links.
-    const cap = RUNG_MAX_KBPS[out.height];
+    const cap = bitrateForHeight(out.height);
     if (cap) args.push('-maxrate', `${cap}k`, '-bufsize', `${cap * 2}k`);
     appendGop(args, fps);
     if (copyAudio) args.push('-c:a', 'copy');
-    else args.push('-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '128k');
+    else {
+      args.push('-c:a', 'aac', '-ar', '48000', '-b:a', `${(opts.audio && opts.audio.bitrateKbps) || 96}k`);
+      if (opts.audio && opts.audio.channels) args.push('-ac', String(opts.audio.channels));
+    }
     if (tonemap) args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv');
     args.push('-tag:v', 'avc1', '-pix_fmt', 'yuv420p', '-sn', '-dn', '-movflags', '+faststart', out.path);
   });
@@ -139,7 +146,7 @@ const HW_ENCODERS = ['h264_nvenc', 'h264_qsv', 'h264_amf'];
 
 function buildFfmpegArgs(kind, input, output, {
   encoder = 'libx264', hwaccel = false, copyAudio = false,
-  preset = 'veryfast', crf = '20', tonemap = false, fps,
+  preset = 'medium', crf = '20', tonemap = false, fps, maxrateKbps = null, audio = null,
 } = {}) {
   if (kind === 'image') return ['-y', '-i', input, '-q:v', '3', output];
   const args = [];
@@ -157,6 +164,7 @@ function buildFfmpegArgs(kind, input, output, {
     // width or height, and ffmpeg fails hard when it happens.
     chain.push("scale='trunc(min(3840,iw)/2)*2':'trunc(min(2160,ih)/2)*2':flags=lanczos", 'setsar=1', 'format=yuv420p');
     args.push('-vf', chain.join(','), '-c:v', 'libx264', '-preset', preset, '-crf', crf, '-profile:v', 'high');
+    if (maxrateKbps) args.push('-maxrate', `${maxrateKbps}k`, '-bufsize', `${maxrateKbps * 2}k`);
     appendGop(args, fps);
   } else {
     args.push('-vf', "scale='trunc(min(3840,iw)/2)*2':'trunc(min(2160,ih)/2)*2':flags=lanczos,setsar=1,format=yuv420p");
@@ -169,14 +177,16 @@ function buildFfmpegArgs(kind, input, output, {
     } else {
       args.push('-c:v', 'libx264', '-preset', preset, '-crf', crf, '-profile:v', 'high');
     }
+    if (maxrateKbps) args.push('-maxrate', `${maxrateKbps}k`, '-bufsize', `${maxrateKbps * 2}k`);
     appendGop(args, fps);
   }
   if (copyAudio) args.push('-c:a', 'copy');
   else {
-    // AAC-LC, stereo, 48 kHz: the audio half of "plays everywhere". Surround
-    // Opus/AC-3/Vorbis/DTS cannot be carried into MP4 usefully, and a 5.1 AAC
-    // track plays on desktop but fails on some TVs and phones.
-    args.push('-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '160k');
+    // AAC-LC 48 kHz: the audio half of "plays everywhere". The bitrate never
+    // exceeds what the source already spent (a 64k voice track re-encoded at
+    // 160k is 2.5x the bytes for nothing), and mono stays mono.
+    args.push('-c:a', 'aac', '-ar', '48000', '-b:a', `${(audio && audio.bitrateKbps) || 128}k`);
+    if (audio && audio.channels) args.push('-ac', String(audio.channels));
   }
   if (tonemap && encoder === 'libx264') {
     args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv');
@@ -255,7 +265,7 @@ function probeMedia(input) {
   return new Promise(resolve => {
     const child = spawn(ffprobePath(), [
       '-v', 'error',
-      '-show_entries', 'stream=codec_type,codec_name,width,height,avg_frame_rate,color_space,color_transfer,color_primaries:format=duration',
+      '-show_entries', 'stream=codec_type,codec_name,width,height,avg_frame_rate,bit_rate,channels,profile,pix_fmt,color_space,color_transfer,color_primaries:format=duration,bit_rate',
       '-of', 'json', input,
     ], { stdio: ['ignore', 'pipe', 'ignore'] });
     const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(null); }, 60 * 1000);
@@ -270,6 +280,8 @@ function probeMedia(input) {
           type: s.codec_type, codec: s.codec_name, width: s.width, height: s.height,
           frameRate: s.avg_frame_rate, colorSpace: s.color_space,
           colorTransfer: s.color_transfer, colorPrimaries: s.color_primaries,
+          bitRate: Number(s.bit_rate) || null, channels: Number(s.channels) || null,
+          profile: s.profile || null, pixFmt: s.pix_fmt || null,
         }));
         const video = streams.find(s => s.type === 'video');
         let fps = null;
@@ -281,8 +293,14 @@ function probeMedia(input) {
         const space = video && video.colorSpace ? String(video.colorSpace) : '';
         const isHdr = ['smpte2084', 'arib-std-b67', 'bt2020_10', 'bt2020_12'].includes(transfer)
           || space === 'bt2020nc' || space === 'bt2020c';
+        const audioStream = streams.find(s => s.type === 'audio');
         resolve({
           videoCodec: video ? video.codec : null,
+          videoBitrate: video && video.bitRate ? video.bitRate : null,
+          profile: video ? video.profile : null,
+          pixFmt: video ? video.pixFmt : null,
+          audioBitrate: audioStream && audioStream.bitRate ? audioStream.bitRate : null,
+          channels: audioStream && audioStream.channels ? audioStream.channels : null,
           width: video ? video.width : null,
           height: video ? video.height : null,
           fps,
@@ -332,17 +350,20 @@ function attemptBudgetMs(sizeBytes, msPerMb, minMs, maxMs) {
   return Math.max(minMs, Math.min(maxMs, Math.round(mb * msPerMb)));
 }
 
-// Fast conversion strategy, in order:
-//   1. H.264 source -> stream-copy the video (remux), transcode audio only
-//      when it is not already AAC/MP3. Seconds, lossless video.
-//   2. Hardware encode (NVENC/QSV/AMF) when the ffmpeg build offers it and
-//      the machine has the GPU; failure falls through automatically.
-//   3. Software libx264 veryfast (superfast above 1080p; 4K kept).
-async function transcodeVideo(input, output, sizeBytes, probe) {
+// Conversion strategy, in order:
+//   1. 'remux' from the planner (H.264 that only sits in the wrong container)
+//      -> stream-copy the video, transcode audio only if the MP4 cannot carry
+//      it. Seconds, lossless, and the result is not bigger than the source.
+//   2. Hardware encode (NVENC/QSV/AMF) when the build offers it; failure falls
+//      through automatically.
+//   3. Software libx264 at the planner's CRF/preset with a bitrate ceiling, so
+//      the output can never be larger than the source had room for.
+async function transcodeVideo(input, output, sizeBytes, probe, decision) {
   const meta = probe || await probeMedia(input).catch(() => null);
+  const plan = decision || planCompression({ probe: meta, size: sizeBytes, container: 'other' });
   const copyAudio = Boolean(meta && meta.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
-  if (meta && meta.videoCodec === 'h264') {
-    const args = buildFfmpegArgs('video', input, output, { encoder: 'remux', copyAudio });
+  if (plan.mode === 'remux') {
+    const args = buildFfmpegArgs('video', input, output, { encoder: 'remux', copyAudio, audio: plan.audio });
     await runFfmpegArgs(args, attemptBudgetMs(sizeBytes, 600, 2 * MINUTE, 15 * MINUTE));
     return 'remux';
   }
@@ -351,7 +372,10 @@ async function transcodeVideo(input, output, sizeBytes, probe) {
   if (preferred !== 'libx264') {
     attempts.push({
       label: preferred,
-      args: buildFfmpegArgs('video', input, output, { encoder: preferred, hwaccel: true, copyAudio, fps: meta && meta.fps }),
+      args: buildFfmpegArgs('video', input, output, {
+        encoder: preferred, hwaccel: true, copyAudio, audio: plan.audio,
+        maxrateKbps: plan.maxrateKbps, fps: meta && meta.fps,
+      }),
       timeoutMs: attemptBudgetMs(sizeBytes, 2000, 5 * MINUTE, 30 * MINUTE),
     });
   }
@@ -360,12 +384,13 @@ async function transcodeVideo(input, output, sizeBytes, probe) {
     args: buildFfmpegArgs('video', input, output, {
       encoder: 'libx264',
       copyAudio,
-      // Quality over raw speed on the software path: veryfast keeps CABAC,
-      // deblocking and 8x8 transforms that ultrafast discards. Sources
-      // above 1080p drop one notch to bound encode time.
-      preset: meta && meta.height > 1080 ? 'superfast' : 'veryfast',
-      crf: '20',
-      tonemap: Boolean(meta && meta.isHdr),
+      audio: plan.audio,
+      // medium, not veryfast: at matched quality the fast preset needed 6-55%
+      // more bytes, and small sources get slow outright.
+      preset: plan.preset,
+      crf: String(plan.crf),
+      maxrateKbps: plan.maxrateKbps,
+      tonemap: plan.tonemap,
       fps: meta && meta.fps,
     }),
     timeoutMs: attemptBudgetMs(sizeBytes, 9000, 5 * MINUTE, 60 * MINUTE),
@@ -465,15 +490,16 @@ async function uploadFile(account, key, mime, localPath) {
 // Encode the below-source ladder renditions in one decode pass and upload
 // them next to the primary derivative. Best-effort: callers keep the primary
 // even if the ladder fails.
-async function buildAdditionalRenditions({ account, job, input, inputBytes, probe, previewKey, dir }) {
-  const heights = ladderHeights(probe && probe.height);
-  if (!heights.length) return [];
+async function buildAdditionalRenditions({ account, job, input, inputBytes, probe, previewKey, dir, heights, decision }) {
+  const rungs = heights || ladderHeights(probe && probe.height);
+  if (!rungs.length) return [];
   if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
   const copyAudio = Boolean(probe && probe.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
-  const outputs = heights.map(h => ({ height: h, path: path.join(dir, `out-${h}.mp4`) }));
+  const outputs = rungs.map(h => ({ height: h, path: path.join(dir, `out-${h}.mp4`) }));
   await runFfmpegArgs(
     buildLadderArgs(input, outputs, {
       copyAudio,
+      audio: decision && decision.audio,
       tonemap: Boolean(probe && probe.isHdr),
       fps: probe && probe.fps,
     }),
@@ -553,67 +579,100 @@ async function deriveOnce(job) {
     return { skip: true, reason: 'too-large-to-convert' };
   }
   const previewKey = previewKeyFor(key, plan);
+  // A playable MP4 under the skip threshold needs no work at all. Answer that
+  // from the first 64 KiB instead of downloading the whole object to find out.
+  let faststart = null;
+  if (plan.container === 'mp4') {
+    const head = await readSourceHead(account, key).catch(() => null);
+    faststart = head ? moovBeforeMdat(head) : null;
+    const sourceSize = Number(job.size) || 0;
+    if (faststart === true && sourceSize > 0 && sourceSize <= FASTSTART_SKIP_BYTES) {
+      return { skip: true, reason: 'already-streamable' };
+    }
+  }
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'catbox-deriv-'));
   try {
-    // Decide before paying for a download. A faststart MP4 of moderate size is
-    // already what a player wants: no remux, no ladder, no bandwidth.
-    let faststart = null;
-    if (plan.container === 'mp4') {
-      const head = await readSourceHead(account, key).catch(() => null);
-      faststart = head ? moovBeforeMdat(head) : null;
-      const sourceSize = Number(job.size) || 0;
-      if (faststart === true && sourceSize > 0 && sourceSize <= FASTSTART_SKIP_BYTES) {
-        return { skip: true, reason: 'already-streamable' };
-      }
-    }
-
     const input = path.join(dir, plan.kind === 'video' ? 'source.mov' : 'source.heic');
     const output = path.join(dir, `out.${plan.previewExt}`);
     await download(account, key, input);
     const { size: inputBytes } = await fsp.stat(input);
     if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
-    let mode;
-    let probe = null;
-    if (plan.kind === 'video' && faststart === true) {
-      // Already streamable, just large: build the ladder and keep the original
-      // bytes. A remux here would duplicate a multi-hundred-megabyte object for
-      // no player-visible gain.
-      probe = await probeMedia(input).catch(() => null);
+
+    if (plan.kind !== 'video') {
+      await runFfmpegArgs(buildFfmpegArgs('image', input, output), attemptBudgetMs(inputBytes, 2000, 2 * MINUTE, 10 * MINUTE));
+      const previewSize = await uploadFile(account, previewKey, plan.previewMime, output);
+      const renditions = [{ height: null, key: previewKey, mime: plan.previewMime, size: previewSize, url: account.publicUrl(previewKey) }];
+      console.log(`[derivative] ${job.name || key} via image`);
+      return { previewKey, previewMime: plan.previewMime, previewUrl: account.publicUrl(previewKey), previewSize, renditions, mode: 'image' };
+    }
+
+    // One probe decides everything: remux, encode, or nothing at all.
+    const probe = await probeMedia(input).catch(() => null);
+    const decision = planCompression({
+      probe,
+      size: inputBytes,
+      container: plan.container,
+      durationSeconds: probe && probe.duration,
+    });
+    if ((!probe || !probe.videoCodec) && faststart === true) {
+      // Playable already and unanalysable: converting blind could only make it
+      // worse. Leave it exactly as uploaded.
+      return { skip: true, reason: 'already-streamable' };
+    }
+    if (decision.mode === 'skip' && plan.container === 'mp4' && faststart !== true) {
+      // The bitstream is fine but the index sits at the end: remux moves it for
+      // a few seconds of CPU and changes no pixel.
+      decision.mode = 'remux';
+      decision.reason = 'faststart';
+    }
+    if (decision.mode === 'skip') {
+      // Nothing to convert. A big playable file may still deserve its lower
+      // rungs; anything else needs no work at all.
+      if (!decision.ladder.length) {
+        return { skip: true, reason: decision.reason };
+      }
       let renditions = [];
       try {
-        renditions = await buildAdditionalRenditions({ account, job, input, inputBytes, probe, previewKey, dir });
+        renditions = await buildAdditionalRenditions({
+          account, job, input, inputBytes, probe, previewKey, dir, heights: decision.ladder, decision,
+        });
       } catch (err) {
         console.warn(`[derivative] ladder for ${job.name || key} failed: ${err.message}`);
       }
-      if (!renditions.length) return { skip: true, reason: 'already-streamable' };
+      if (!renditions.length) return { skip: true, reason: decision.reason };
       renditions.sort((a, b) => (b.height || 0) - (a.height || 0));
       const total = renditions.reduce((sum, r) => sum + (Number(r.size) || 0), 0);
-      return {
-        previewKey: null,
-        previewMime: null,
-        previewUrl: null,
-        previewSize: total,
-        renditions,
-        mode: 'ladder-only',
-      };
+      return { previewKey: null, previewMime: null, previewUrl: null, previewSize: total, renditions, mode: 'ladder-only' };
     }
-    if (plan.kind === 'video') {
-      probe = await probeMedia(input).catch(() => null);
-      mode = await transcodeVideo(input, output, inputBytes, probe);
-    } else {
-      await runFfmpegArgs(buildFfmpegArgs('image', input, output), attemptBudgetMs(inputBytes, 2000, 2 * MINUTE, 10 * MINUTE));
-      mode = 'image';
+
+    const mode = await transcodeVideo(input, output, inputBytes, probe, decision);
+    const outputBytes = (await fsp.stat(output)).size;
+
+    // Never replace something that already works with something that is not
+    // smaller. In every normal path the source is unplayable (that is why we
+    // are here), so this only fires if the policy ever gets it wrong.
+    const verdict = acceptResult({
+      sourceBytes: inputBytes,
+      outputBytes,
+      sourcePlayable: decision.playable,
+      remuxed: mode === 'remux',
+    });
+    if (!verdict.accept) {
+      console.warn(`[derivative] ${job.name || key} produced no gain (${verdict.reason}: ${outputBytes} vs ${inputBytes} bytes), keeping the original`);
+      return { skip: true, reason: verdict.reason };
     }
-    if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
+
     const primarySize = await uploadFile(account, previewKey, plan.previewMime, output);
     const renditions = [{
       height: probe && probe.height ? probe.height : null,
       key: previewKey, mime: plan.previewMime, size: primarySize, url: account.publicUrl(previewKey),
     }];
     let totalSize = primarySize;
-    if (plan.kind === 'video') {
+    if (decision.ladder.length) {
       try {
-        for (const rendition of await buildAdditionalRenditions({ account, job, input, inputBytes, probe, previewKey, dir })) {
+        for (const rendition of await buildAdditionalRenditions({
+          account, job, input, inputBytes, probe, previewKey, dir, heights: decision.ladder, decision,
+        })) {
           renditions.push(rendition);
           totalSize += rendition.size;
         }
@@ -622,7 +681,7 @@ async function deriveOnce(job) {
       }
     }
     renditions.sort((a, b) => (b.height || 0) - (a.height || 0));
-    console.log(`[derivative] ${job.name || key} via ${mode} (${renditions.length} rendition(s))`);
+    console.log(`[derivative] ${job.name || key} via ${mode} (${decision.reason}, crf ${decision.crf || '-'}, ${renditions.length} rendition(s), ${Math.round(outputBytes / 1024)} KiB)`);
     return { previewKey, previewMime: plan.previewMime, previewUrl: account.publicUrl(previewKey), previewSize: totalSize, renditions, mode };
   } finally {
     await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});

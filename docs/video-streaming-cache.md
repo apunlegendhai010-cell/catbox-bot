@@ -193,6 +193,10 @@ converted `.mp4` becomes `clip.preview.mp4` so the original is never overwritten
 `Content-Type` is taken from the preview (`video/mp4`) rather than the uploaded
 extension — Safari refuses a file whose declared type contradicts its contents.
 
+**The size decisions live elsewhere.** Which files get converted at all, at what
+CRF and with what bitrate ceiling, is the compression policy: see
+[compression-policy.md](compression-policy.md).
+
 **Bounded work.** `DERIVATIVE_MAX_SOURCE_BYTES` (1.5 GiB) is the point where a
 conversion would cost more than it is worth; above it the original is served
 unchanged, which still plays in Chrome and VLC. The queue is capped by
