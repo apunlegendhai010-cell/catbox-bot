@@ -110,16 +110,48 @@ test('oversize originals are not planned', () => {
   assert.equal(derivativePlan({ mime: 'video/quicktime', originalName: 'huge.mov', size: 0 }), null);
 });
 
-test('video ffmpeg args produce a faststart H.264 MP4 preserving up to 4K', () => {
+test('video ffmpeg args produce a universal, faststart H.264 MP4', () => {
   const args = buildFfmpegArgs('video', 'in.mov', 'out.mp4');
+  const line = args.join(' ');
   assert.ok(args.includes('libx264'));
   // veryfast (not ultrafast): keeps CABAC/deblocking/B-frames for quality.
   assert.ok(args.includes('veryfast'));
   assert.ok(args.includes('20'));
   assert.ok(args.includes('high'));
+  // The four things that make an MP4 play "everywhere" rather than merely decode.
+  assert.equal(args[args.indexOf('-tag:v') + 1], 'avc1');
+  assert.equal(args[args.indexOf('-pix_fmt') + 1], 'yuv420p', '8-bit 4:2:0: 4:2:2/10-bit fail in Firefox and Safari');
   assert.ok(args.includes('+faststart'));
-  assert.ok(args.join(' ').includes("scale='min(3840,iw)':-2:flags=lanczos"));
+  assert.ok(args.includes('-sn') && args.includes('-dn'), 'no subtitle/data tracks from a Matroska source');
+  // Stereo AAC 48 kHz: surround and Opus do not travel into MP4 usefully.
+  assert.equal(args[args.indexOf('-ac') + 1], '2');
+  assert.equal(args[args.indexOf('-ar') + 1], '48000');
+  assert.equal(args[args.indexOf('-c:a') + 1], 'aac');
+  // Both dimensions forced even, or yuv420p 4:2:0 fails on odd-sized sources.
+  assert.ok(line.includes("trunc(min(3840,iw)/2)*2"), line);
+  assert.ok(line.includes("trunc(min(2160,ih)/2)*2"), line);
   assert.equal(args[args.length - 1], 'out.mp4');
+});
+
+test('a remux keeps the bitstream but still gets MP4 compatibility flags', () => {
+  const args = buildFfmpegArgs('video', 'in.mkv', 'out.mp4', { encoder: 'remux', copyAudio: true });
+  assert.equal(args[args.indexOf('-c:v') + 1], 'copy');
+  assert.equal(args[args.indexOf('-c:a') + 1], 'copy');
+  // -pix_fmt is meaningless on a copy and makes ffmpeg warn.
+  assert.equal(args.includes('-pix_fmt'), false);
+  assert.equal(args[args.indexOf('-tag:v') + 1], 'avc1');
+  assert.ok(args.includes('+faststart'));
+  assert.ok(args.includes('-sn'));
+});
+
+test('a high frame-rate source is capped at 60 and keeps a 2 second GOP', () => {
+  const args = buildFfmpegArgs('video', 'in.mov', 'out.mp4', { fps: 120 });
+  assert.equal(args[args.indexOf('-r') + 1], '60');
+  assert.equal(args[args.indexOf('-g') + 1], '120');
+  // A normal source is left alone.
+  const normal = buildFfmpegArgs('video', 'in.mov', 'out.mp4', { fps: 30 });
+  assert.equal(normal.includes('-r'), false);
+  assert.equal(normal[normal.indexOf('-g') + 1], '60');
 });
 
 test('tonemap option converts HDR to SDR bt709', () => {
@@ -141,6 +173,23 @@ test('hardware encoder args are available', () => {
   const args = buildFfmpegArgs('video', 'in.mov', 'out.mp4', { encoder: 'h264_nvenc', hwaccel: true });
   assert.ok(args.includes('h264_nvenc'));
   assert.ok(args.includes('-hwaccel'));
+});
+
+test('every ladder rung is bounded, stereo and MP4-tagged', () => {
+  const outputs = [{ height: 720, path: 'out-720.mp4' }, { height: 360, path: 'out-360.mp4' }];
+  const args = buildLadderArgs('in.mkv', outputs, { copyAudio: false, fps: 30 });
+  const line = args.join(' ');
+  assert.ok(line.includes('-maxrate 2800k'), 'a 720p rung is capped near 2.8 Mbit/s');
+  assert.ok(line.includes('-maxrate 900k'), 'a 360p rung is capped near 0.9 Mbit/s');
+  assert.ok(line.includes('-bufsize 5600k'));
+  assert.ok(line.includes('-ac 2'));
+  assert.ok(line.includes('-tag:v avc1'));
+  assert.ok(line.includes('-pix_fmt yuv420p'));
+  assert.ok(line.includes('-sn'));
+  assert.equal((line.match(/\+faststart/g) || []).length, 2, 'each rung is faststart');
+  // Audio is copied when the source codec already fits MP4.
+  const copy = buildLadderArgs('in.mp4', outputs, { copyAudio: true });
+  assert.ok(copy.join(' ').includes('-c:a copy'));
 });
 
 test('ladder heights stay below the source height', () => {
@@ -367,5 +416,117 @@ test('the derivative queue admits work up to its cap and explains the cap', () =
   } finally {
     if (saved === undefined) delete process.env.DERIVATIVE_QUEUE_MAX;
     else process.env.DERIVATIVE_QUEUE_MAX = saved;
+  }
+});
+
+test('container/codec coverage: everything a browser cannot rely on becomes MP4', () => {
+  for (const name of ['clip.mkv', 'clip.avi', 'clip.wmv', 'clip.flv', 'clip.mpg', 'clip.ts', 'clip.m2ts', 'clip.3gp', 'clip.ogv', 'clip.webm', 'clip.divx']) {
+    const plan = derivativePlan({ mime: 'application/octet-stream', originalName: name, size: 3 * MB });
+    assert.ok(plan, `${name} must be converted`);
+    assert.equal(plan.kind, 'video');
+    assert.equal(plan.container, 'other');
+    assert.equal(plan.previewMime, 'video/mp4');
+    // A small non-playable file still needs the work: no size floor here.
+    assert.equal(previewKeyFor(`f/ab/cd/abc.${name.split('.').pop()}`, plan).endsWith('.mp4'), true);
+  }
+  // Images and unknown binaries are untouched.
+  assert.equal(derivativePlan({ mime: 'image/png', originalName: 'a.png', size: 3 * MB }), null);
+  assert.equal(derivativePlan({ mime: 'application/zip', originalName: 'a.zip', size: 3 * MB }), null);
+});
+
+test('a VP8 WebM is re-encoded into a faststart H.264 MP4 (real ffmpeg)', { skip: !hasFfmpeg() }, async () => {
+  const http = require('node:http');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { spawn } = require('node:child_process');
+
+  const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
+  const ffprobe = ffmpeg.replace(/ffmpeg(\.exe)?$/i, m => (m.toLowerCase().includes('.exe') ? 'ffprobe.exe' : 'ffprobe'));
+  const run = (bin, args) => new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', d => { out += d; });
+    child.on('error', reject);
+    child.on('close', code => (code === 0 ? resolve(out) : reject(new Error(`${bin} exited ${code}`))));
+  });
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catbox-webm-'));
+  const sourcePath = path.join(dir, 'source.webm');
+  await run(ffmpeg, [
+    '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=15:duration=1',
+    '-c:v', 'libvpx', '-b:v', '300k', sourcePath,
+  ]);
+  const original = fs.readFileSync(sourcePath);
+  assert.equal(derivativePlan({ mime: 'video/webm', originalName: 'clip.webm', size: original.length }).container, 'other');
+
+  const objects = new Map();
+  const parts = new Map();
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const key = url.searchParams.get('key');
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        parts.set(`${key}#${url.searchParams.get('part')}`, Buffer.concat(chunks));
+        res.writeHead(200, { etag: `"p${url.searchParams.get('part')}"` });
+        res.end();
+      });
+      return;
+    }
+    const body = objects.get(key);
+    if (!body) { res.writeHead(404); return res.end(); }
+    const match = /bytes=(\d+)-(\d*)/.exec(req.headers.range || '');
+    if (!match) {
+      res.writeHead(200, { 'content-type': 'video/webm', 'content-length': String(body.length) });
+      return res.end(body);
+    }
+    const start = Number(match[1]);
+    const end = match[2] ? Math.min(Number(match[2]), body.length - 1) : body.length - 1;
+    res.writeHead(206, {
+      'content-type': 'video/webm',
+      'content-range': `bytes ${start}-${end}/${body.length}`,
+      'content-length': String(end - start + 1),
+    });
+    return res.end(body.subarray(start, end + 1));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  objects.set('clip.webm', original);
+
+  const account = {
+    visibility: 'public',
+    publicUrl: key => `${base}/get?key=${encodeURIComponent(key)}`,
+    createMultipart: async () => ({ uploadId: '1' }),
+    presignPart: (key, uploadId, number) => `${base}/put?key=${encodeURIComponent(key)}&part=${number}`,
+    complete: async (key, uploadId, uploaded) => {
+      objects.set(key, Buffer.concat(uploaded.sort((a, b) => a.number - b.number).map(p => parts.get(`${key}#${p.number}`))));
+    },
+  };
+
+  try {
+    const plan = derivativePlan({ mime: 'video/webm', originalName: 'clip.webm', size: original.length });
+    const result = await deriveOnce({ account, key: 'clip.webm', name: 'clip.webm', plan, size: original.length });
+    // A non-MP4 source gets a real .mp4 name; a .mp4 source gets .preview.mp4
+    // so the user's bytes are never overwritten.
+    assert.equal(result.previewKey, 'clip.mp4');
+    const output = objects.get('clip.mp4');
+    assert.ok(output && output.length > 0);
+    assert.equal(moovBeforeMdat(output.subarray(0, 65536)), true, 'the MP4 must be faststart');
+
+    // Probe the bytes we would actually serve.
+    const outPath = path.join(dir, 'out.mp4');
+    fs.writeFileSync(outPath, output);
+    const probed = JSON.parse(await run(ffprobe, [
+      '-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'json', outPath,
+    ]));
+    const streams = probed.streams || [];
+    const video = streams.find(s => s.codec_type === 'video');
+    assert.equal(video.codec_name, 'h264', 'MP4 must carry H.264 for universal playback');
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

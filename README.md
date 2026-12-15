@@ -46,7 +46,8 @@ Optional environment variables:
 | `EDGE_WARM`          | `on`                 | Warm the edge cache right after an upload (`off` disables) |
 | `EDGE_WARM_BYTES`    | `2mb`                | Bytes primed per warmed media URL                         |
 | `EDGE_WARM_QUEUE_MAX` | `32`                | Warm-up requests allowed to wait; the rest are dropped     |
-| `DERIVATIVE_QUEUE_MAX` | `24`               | Pending MP4 jobs before new ones are skipped (never drops .mov/HEIC) |
+| `DERIVATIVE_QUEUE_MAX` | `24`               | Pending MP4 jobs before new ones are skipped (never drops a file that cannot play as uploaded) |
+| `DERIVATIVE_MAX_SOURCE_BYTES` | `1610612736` | Largest source worth converting (1.5 GiB); above it the original is served |
 | `NODE_UPLOAD_SECRET` | unset                | Shared secret for `/internal/files` and node `/upload`    |
 | `ADMIN_TOKEN`        | unset                | Enables token exchange for the `/admin` operator console  |
 | `ADMIN_ALLOWED_ORIGINS` | Pages + API origins | Comma-separated HTTPS origins allowed to mutate admin state |

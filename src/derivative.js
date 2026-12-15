@@ -34,9 +34,22 @@ const MINUTE = 60 * 1000;
 // cannot buffer).
 const MP4_PLAN_MIN_BYTES = 8 * 1024 * 1024;
 
+// Containers/codecs that must be normalised to MP4 before they are served.
+// Sources: MDN "Web video codec guide" — H.264 in MP4 is the only combination
+// every browser, phone and desktop player decodes; VP9/AV1 are conditional
+// (Safari needs hardware or 17.4+) and HEVC/MPEG-2/VC-1 are not web formats.
+const NOT_PLAYABLE_VIDEO = /^(mkv|avi|wmv|asf|flv|f4v|mpg|mpeg|mpe|m2v|ts|mts|m2ts|vob|ogv|webm|3gp|3g2|divx|rmvb?)$/;
+
 // Above this size a faststart MP4 is still laddered: it is probably long or
 // high-bitrate, and that is exactly the file that stalls on a phone.
 const FASTSTART_SKIP_BYTES = 120 * 1024 * 1024;
+
+// A conversion is only worth doing while it finishes in minutes. Above this the
+// runner would spend an hour decoding and the queue behind it would stall, so
+// the original is served instead (it still plays in Chrome and in VLC).
+const MAX_CONVERT_BYTES = Number(process.env.DERIVATIVE_MAX_SOURCE_BYTES) > 0
+  ? Number(process.env.DERIVATIVE_MAX_SOURCE_BYTES)
+  : 1536 * 1024 * 1024;
 
 function derivativePlan({ mime, originalName, size, expiresAt } = {}) {
   if (!config.large.derivativesEnabled) return null;
@@ -52,6 +65,15 @@ function derivativePlan({ mime, originalName, size, expiresAt } = {}) {
   if (ext === 'mp4' || ext === 'm4v' || type === 'video/mp4' || type === 'video/x-m4v') {
     if (size < MP4_PLAN_MIN_BYTES) return null;
     return { kind: 'video', container: 'mp4', previewMime: 'video/mp4', previewExt: 'mp4' };
+  }
+  // Everything the browser cannot be relied on to decode becomes MP4/H.264:
+  // Matroska, AVI, WMV/ASF, FLV, MPEG program/transport streams, 3GP, Ogg and
+  // WebM (VP8/VP9/AV1 play in modern browsers but not in QuickTime, Windows
+  // Media Player or older Safari — MP4 is the only format that plays
+  // everywhere, which is what this service promises).
+  // No size floor here: a 3 MiB .mkv does not play at all, unlike a small MP4.
+  if (NOT_PLAYABLE_VIDEO.test(ext) || NOT_PLAYABLE_VIDEO.test(type)) {
+    return { kind: 'video', container: 'other', previewMime: 'video/mp4', previewExt: 'mp4' };
   }
   if (ext === 'heic' || ext === 'heif' || type.includes('heic') || type.includes('heif')) {
     return { kind: 'image', previewMime: 'image/jpeg', previewExt: 'jpg' };
@@ -83,6 +105,11 @@ function renditionKeyFor(primaryKey, height) {
   return String(primaryKey).replace(/\.mp4$/i, `.${height}p.mp4`);
 }
 
+// Video bitrate ceiling per ladder rung (kbit/s). Chosen to match what the
+// rung can actually show, so a slow connection streams a small file instead of
+// a large one scaled down.
+const RUNG_MAX_KBPS = { 360: 900, 480: 1400, 720: 2800, 1080: 5500, 1440: 9000, 2160: 18000 };
+
 // One ffmpeg invocation, one decode, N scaled encodes (split filter).
 function buildLadderArgs(input, outputs, { copyAudio = false, tonemap = false, fps } = {}) {
   const splits = outputs.map((_, i) => `[f${i}]`).join('');
@@ -94,12 +121,16 @@ function buildLadderArgs(input, outputs, { copyAudio = false, tonemap = false, f
   outputs.forEach((out, i) => {
     const crf = out.height <= 480 ? '22' : out.height <= 720 ? '20' : '19';
     const preset = out.height < 720 ? 'superfast' : 'veryfast';
-    args.push('-map', `[v${i}]`, '-map', '0:a?', '-c:v', 'libx264', '-preset', preset, '-crf', crf, '-profile:v', 'high');
-    if (fps) args.push('-g', String(Math.max(1, Math.round(fps * 2))));
+    args.push('-map', `[v${i}]`, '-map', '0:a:0?', '-c:v', 'libx264', '-preset', preset, '-crf', crf, '-profile:v', 'high');
+    // CRF alone lets a noisy source produce a 1080p rung bigger than its 4K
+    // parent. A ceiling per rung keeps the ladder meaningful on slow links.
+    const cap = RUNG_MAX_KBPS[out.height];
+    if (cap) args.push('-maxrate', `${cap}k`, '-bufsize', `${cap * 2}k`);
+    appendGop(args, fps);
     if (copyAudio) args.push('-c:a', 'copy');
-    else args.push('-c:a', 'aac', '-b:a', '128k', '-ar', '48000');
+    else args.push('-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '128k');
     if (tonemap) args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv');
-    args.push('-movflags', '+faststart', out.path);
+    args.push('-tag:v', 'avc1', '-pix_fmt', 'yuv420p', '-sn', '-dn', '-movflags', '+faststart', out.path);
   });
   return args;
 }
@@ -122,11 +153,13 @@ function buildFfmpegArgs(kind, input, output, {
     // Profile + CABAC (both lost under ultrafast) for quality/compat.
     const chain = [];
     if (tonemap) chain.push('tonemap=tonemap=mobius:desat=0');
-    chain.push("scale='min(3840,iw)':-2:flags=lanczos", 'setsar=1', 'format=yuv420p');
+    // Both dimensions must end up even: yuv420p 4:2:0 cannot store an odd
+    // width or height, and ffmpeg fails hard when it happens.
+    chain.push("scale='trunc(min(3840,iw)/2)*2':'trunc(min(2160,ih)/2)*2':flags=lanczos", 'setsar=1', 'format=yuv420p');
     args.push('-vf', chain.join(','), '-c:v', 'libx264', '-preset', preset, '-crf', crf, '-profile:v', 'high');
-    if (fps) args.push('-g', String(Math.max(1, Math.round(fps * 2))));
+    appendGop(args, fps);
   } else {
-    args.push('-vf', "scale='min(3840,iw)':-2:flags=lanczos,setsar=1");
+    args.push('-vf', "scale='trunc(min(3840,iw)/2)*2':'trunc(min(2160,ih)/2)*2':flags=lanczos,setsar=1,format=yuv420p");
     if (encoder === 'h264_nvenc') {
       args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '19', '-profile:v', 'high', '-pix_fmt', 'yuv420p');
     } else if (encoder === 'h264_qsv') {
@@ -136,15 +169,48 @@ function buildFfmpegArgs(kind, input, output, {
     } else {
       args.push('-c:v', 'libx264', '-preset', preset, '-crf', crf, '-profile:v', 'high');
     }
-    if (fps) args.push('-g', String(Math.max(1, Math.round(fps * 2))));
+    appendGop(args, fps);
   }
   if (copyAudio) args.push('-c:a', 'copy');
-  else args.push('-c:a', 'aac', '-b:a', '160k', '-ar', '48000');
+  else {
+    // AAC-LC, stereo, 48 kHz: the audio half of "plays everywhere". Surround
+    // Opus/AC-3/Vorbis/DTS cannot be carried into MP4 usefully, and a 5.1 AAC
+    // track plays on desktop but fails on some TVs and phones.
+    args.push('-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '160k');
+  }
   if (tonemap && encoder === 'libx264') {
     args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv');
   }
-  args.push('-movflags', '+faststart', output);
+  appendMp4Tail(args, output);
   return args;
+}
+
+// Everything an MP4 needs to be a *universal* file rather than merely valid:
+//   avc1    - the sample entry QuickTime/Windows expect for H.264
+//   yuv420p - 8-bit 4:2:0; 4:2:2 / 10-bit / 4:4:4 fail in Firefox and Safari
+//   +faststart - index before media data, so playback starts immediately
+//   -sn -dn - no subtitle/data tracks (MP4 subtitle tracks confuse players and
+//             often come from a Matroska source)
+// A 2 second GOP keeps seeking snappy (the edge chunk cache hands the player
+// 4 MiB pieces; a long GOP makes every seek a decode from the last keyframe).
+function appendGop(args, fps) {
+  const sourceFps = Number(fps);
+  if (!Number.isFinite(sourceFps) || sourceFps <= 0) return;
+  const target = Math.min(60, sourceFps);
+  if (sourceFps > 60) args.push('-r', String(target));
+  args.push('-g', String(Math.max(1, Math.round(target * 2))));
+}
+
+function appendMp4Tail(args, output) {
+  if (!args.includes('-tag:v')) args.push('-tag:v', 'avc1');
+  const copyingVideo = args.includes('copy') && args.includes('-c:v');
+  if (!copyingVideo) args.push('-pix_fmt', 'yuv420p');
+  args.push(
+    '-sn', '-dn',
+    '-max_muxing_queue_size', '1024',
+    '-movflags', '+faststart',
+    output,
+  );
 }
 
 function ffprobePath() {
@@ -482,6 +548,10 @@ async function deriveOnce(job) {
     err.code = 'NO_FFMPEG';
     throw err;
   }
+  if (plan.container === 'other' && Number(job.size) > MAX_CONVERT_BYTES) {
+    // Refuse up front, before spending an hour of CPU on it.
+    return { skip: true, reason: 'too-large-to-convert' };
+  }
   const previewKey = previewKeyFor(key, plan);
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'catbox-deriv-'));
   try {
@@ -598,7 +668,7 @@ async function pump() {
         if (result && result.skip) {
           // Terminal, not retryable: without this the boot-time sweep would
           // re-queue the same already-fine file on every session forever.
-          console.log(`[derivative] ${job.name || job.key} needs no work (${result.reason})`);
+          console.log(`[derivative] ${job.name || job.key} left as uploaded (${result.reason})`);
           if (job.onSkip) await job.onSkip(result);
         } else if (job.onReady) {
           await job.onReady(result);

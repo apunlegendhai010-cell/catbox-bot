@@ -150,6 +150,55 @@ Details that matter:
   size), so a phone does not open with 1440p while a desktop does not degrade to
   360p. The quality menu still lists everything.
 
+## What a converted video actually is
+
+One target, chosen because it is the only combination that plays everywhere:
+**MP4 container, H.264 High profile, 8-bit 4:2:0 (`yuv420p`), AAC-LC stereo
+48 kHz, `+faststart`, `avc1` sample entry, 2 second GOP.**
+
+That is not a preference, it is the compatibility floor. Per MDN's
+[Web video codec guide](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Formats/Video_codecs)
+and the [browser support table](https://encode.wiki/reference/video-codec-support):
+H.264 in MP4 is decoded by every browser, phone and desktop player; VP9 needs
+Safari 14.1+/iOS 17.4+ and is absent from QuickTime and Windows Media Player;
+AV1 in Safari only works on devices with a hardware AV1 decoder; HEVC support is
+"inconsistent" outside Safari; and 4:2:2, 4:4:4 or 10-bit variants of *any* of
+them fail in Firefox and Safari. So the encoder emits none of those.
+
+| decision | why |
+|---|---|
+| `-tag:v avc1` | QuickTime and Windows key off the sample entry name; `avc3` confuses them |
+| `-pix_fmt yuv420p` | 4:2:2 / 4:4:4 / 10-bit are silent-failure territory in Firefox and Safari |
+| even width *and* height | `yuv420p` cannot store an odd dimension; an odd-sized phone clip made ffmpeg fail outright |
+| `-ac 2 -ar 48000 -c:a aac` | Opus/AC-3/DTS/Vorbis do not travel into MP4 usefully, and 5.1 AAC fails on some TVs and phones |
+| `-sn -dn` | Matroska subtitle/data tracks imported into MP4 confuse players |
+| `-g fps*2`, `-r 60` max | a 2 second GOP makes every seek a short decode; 120 fps clips double the bitrate for nothing |
+| `-maxrate/-bufsize` per rung | CRF alone let a noisy source produce a 1080p rung larger than its 4K parent |
+| `+faststart` | the index goes before the media data, so playback starts before the download ends |
+
+**What gets converted.** Anything a browser cannot be relied on to decode:
+`.mkv .avi .wmv .asf .flv .f4v .mpg .mpeg .ts .mts .m2ts .vob .ogv .webm .3gp
+.3g2 .divx .rm .rmvb .mov`, plus `.heic` to JPEG. No size floor for those — a
+3 MiB `.mkv` does not play at all, unlike a small `.mp4`. An `.mp4` only gets
+work above 8 MiB, and only when its index sits at the end (or, if the source is
+already streamable, only a ladder down to lower resolutions).
+
+**The cheap paths are kept.** If the video stream is already H.264 the bytes are
+copied, not re-encoded (`.mkv` H.264 → MP4 in seconds, no quality loss); a
+faststart MP4 under 120 MiB is left completely alone; an already-streamable
+large MP4 gets only the lower rungs, never a duplicate full-size object.
+
+**Names and types follow the bytes.** A converted `.webm` becomes `clip.mp4`; a
+converted `.mp4` becomes `clip.preview.mp4` so the original is never overwritten.
+`Content-Type` is taken from the preview (`video/mp4`) rather than the uploaded
+extension — Safari refuses a file whose declared type contradicts its contents.
+
+**Bounded work.** `DERIVATIVE_MAX_SOURCE_BYTES` (1.5 GiB) is the point where a
+conversion would cost more than it is worth; above it the original is served
+unchanged, which still plays in Chrome and VLC. The queue is capped by
+`DERIVATIVE_QUEUE_MAX`, and only work on an already-playable MP4 is ever dropped
+under pressure — a file that cannot play as uploaded is never dropped.
+
 ## The bucket side takes care of itself
 
 You should not have to reason about Hugging Face namespaces, tokens or quota.

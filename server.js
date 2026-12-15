@@ -860,12 +860,18 @@ async function serveFile(req, res) {
   }
   const target = resolved.url.startsWith('/') ? publicUrl(req, resolved.url) : resolved.url;
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  // The bytes decide the type, not the name the user uploaded. A .mkv/.webm
+  // served from its MP4 preview must not claim video/x-matroska: Safari refuses
+  // to play a file whose type contradicts its contents.
+  const servingPreview = req.query.original !== '1'
+    && row.preview_status === 'ready' && row.preview_key;
+  const servedMime = (servingPreview && row.preview_mime) ? row.preview_mime : row.mime;
 
   if (row && row.storage === 'hf') {
     if (resolved.headers) {
       // Private bucket in proxy mode: stream with a header-signed GET so the
       // gateway never issues a reusable download URL. Never cache the bytes.
-      return proxyBytes(target, req, res, row.mime, row.expires_at, resolved.headers, 'private, no-store');
+      return proxyBytes(target, req, res, servedMime, row.expires_at, resolved.headers, 'private, no-store');
     }
     // Public objects (or private presigned redirects) are served by the bucket
     // CDN. Streaming gigabytes through this origin would defeat a
@@ -879,7 +885,7 @@ async function serveFile(req, res) {
     res.setHeader('Cache-Control', 'private, no-store');
     return res.redirect(302, target);
   }
-  return proxyBytes(target, req, res, row.mime, row.expires_at);
+  return proxyBytes(target, req, res, servedMime, row.expires_at);
 }
 
 // Immutable content can be cached for a year. Temporary files get a cache
