@@ -846,6 +846,23 @@
     if (kind === 'video') return `<video class="previewimg" src="${url}" preload="metadata"${controls ? ' controls' : ' muted playsinline'}></video>`;
     return '';
   }
+  // Enhance album videos with Plyr (vendored in /vendor). The native
+  // controls stay in the markup, so a blocked/failed script still plays.
+  function initVideoPlayers(root) {
+    if (!window.Plyr) return;
+    (root || document).querySelectorAll('video.plyr-player:not([data-plyr])').forEach(video => {
+      video.dataset.plyr = '1';
+      try {
+        new window.Plyr(video, {
+          controls: ['play-large', 'restart', 'play', 'progress', 'current-time', 'duration', 'mute', 'volume', 'settings', 'pip', 'airplay', 'fullscreen'],
+          speed: { selected: 1, options: [0.5, 0.75, 1, 1.25, 1.5, 2] },
+          keyboard: { global: false },
+          tooltips: { controls: true, seek: true },
+          invertTime: false,
+        });
+      } catch { /* keep native controls */ }
+    });
+  }
   function embedHint(file) {
     const name = String((file && (file.name || file.originalName)) || '').toLowerCase();
     return /\.(mov|heic|heif)$/.test(name)
@@ -1535,8 +1552,9 @@
       if (!response.ok) { const body = (await response.text()).trim(); throw new Error(response.status === 404 ? 'This album may have moved, or the link might be mistyped.' : (friendlyServerMessage(body, response) || 'This album may have moved, or the link might be mistyped.')); }
       let data; try { data = await response.json(); } catch { throw new Error(UNEXPECTED_RESPONSE_MESSAGE); }
       document.title = `${data.album.title} · MewPocket`;
-      app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div></section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file">${mediaKind(file) === 'video' ? `<video class="album-image" src="${esc(file.url)}" controls playsinline preload="metadata"></video><p><a href="${esc(file.url)}" target="_blank" rel="noopener">${esc(file.originalName)}</a></p>` : `<a href="${esc(file.url)}" target="_blank" rel="noopener">${mediaKind(file) === 'image' ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a>`}</article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
+      app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div></section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file">${mediaKind(file) === 'video' ? `<video class="album-image plyr-player" src="${esc(file.url)}" controls playsinline preload="metadata"></video><p><a href="${esc(file.url)}" target="_blank" rel="noopener">${esc(file.originalName)}</a></p>` : `<a href="${esc(file.url)}" target="_blank" rel="noopener">${mediaKind(file) === 'image' ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a>`}</article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
       syncRenderedTheme();
+      initVideoPlayers(app);
     } catch (error) { const msg = messageForError(error, 'This album may have moved, or the link might be mistyped.'); app.innerHTML = `${header()}<main id="main" class="wrap page-404"><span class="eyebrow">NOT FOUND</span><h1>This album is taking a break.</h1><p class="muted">${esc(msg)}</p><a class="button button-primary" href="/">Back to the upload page ${icon('arrow', true)}</a></main>${footer()}`; syncRenderedTheme(); }
   }
 

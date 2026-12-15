@@ -50,6 +50,15 @@ video.album-image {
 	background: #000;
 }
 
+.plyr {
+	--plyr-color-main: var(--primary);
+}
+
+.album-file .plyr {
+	border-radius: 12px;
+	overflow: hidden;
+}
+
 
 
 
