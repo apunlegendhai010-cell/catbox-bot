@@ -405,6 +405,9 @@ app.get('/api/metrics', asyncRoute(async (req, res) => {
       queued: derivative.queueDepth(),
       max: derivative.maxPending(),
       dropped: derivative.droppedCount(),
+      // The worker pool: how many encodes run at once, how many may, and the
+      // thread budget each one gets.
+      ...derivative.poolState(),
       // Bytes not spent because a duplicate original was removed after a
       // lossless remux, and how many files that was.
       storageEconomy: hfUpload.storageEconomy ? hfUpload.storageEconomy() : null,

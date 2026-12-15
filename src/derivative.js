@@ -315,9 +315,20 @@ function probeMedia(input) {
   });
 }
 
+// Every ffmpeg invocation gets an explicit thread budget. Without it each one
+// takes -threads 0 (all cores), and the moment two encodes overlap they fight
+// for the same cores and finish slower than one running alone.
+function withThreadBudget(args) {
+  const list = Array.isArray(args) ? args.slice() : [];
+  if (!list.length) return list;
+  const threads = String(threadsPerJob());
+  const output = list.pop();
+  return [...list, '-threads', threads, '-filter_threads', threads, output];
+}
+
 function runFfmpegArgs(args, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const child = spawn(config.large.ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(config.large.ffmpegPath, withThreadBudget(args), { stdio: ['ignore', 'ignore', 'pipe'] });
     let tail = '';
     let settled = false;
     const timer = setTimeout(() => {
@@ -703,10 +714,19 @@ async function deriveOnce(job) {
   }
 }
 
-// Sequential queue: transcoding is CPU-heavy and the runner is also the web
-// server, so derivatives run one at a time in the background.
-const queue = [];
-let pumping = false;
+// Bounded worker pool. The queue used to be strictly sequential: one upload at
+// a time meant a second video waited for the first to finish, and a 700 MB
+// transcode is not a minute. A fixed pool of processes is the established
+// answer (pool_size x threads_per_ffmpeg <= cores), and it is what keeps
+// throughput up without the thrashing that unbounded parallelism causes:
+// every ffmpeg defaults to -threads 0, so N of them each claim every core.
+const mustQueue = [];   // will not play unless converted: always first
+const optQueue = [];    // already plays as delivered: a ladder or faststart
+const inFlight = new Set();
+let activeJobs = 0;
+let peakActive = 0;
+let completedJobs = 0;
+let failedJobs = 0;
 
 // A burst of bulk uploads must not turn into a multi-day encode backlog. Each
 // MP4 job costs a download plus an ffmpeg pass, and this queue is sequential:
@@ -728,49 +748,103 @@ function canEnqueue(pending, max) {
 }
 
 function queueDepth() {
-  return queue.length;
+  return mustQueue.length + optQueue.length;
 }
 
-async function pump() {
-  if (pumping) return;
-  pumping = true;
+// How many ffmpeg processes may run at once. Default follows the core budget:
+// a GitHub runner has 4 vCPU, so two encodes with two threads each keeps the
+// machine fully used and responsive enough to keep serving HTTP.
+function encodingSlots() {
+  const configured = Number(process.env.DERIVATIVE_CONCURRENCY);
+  if (Number.isFinite(configured) && configured >= 1) return Math.min(8, Math.floor(configured));
+  const cores = os.cpus().length || 2;
+  return Math.max(1, Math.min(3, Math.floor(cores / 2)));
+}
+
+// Threads handed to each ffmpeg. x264 threading scales sublinearly and slightly
+// hurts quality, so more processes with fewer threads each beats one process
+// with every core - same wall clock, better output.
+function threadsPerJob() {
+  const configured = Number(process.env.DERIVATIVE_THREADS);
+  if (Number.isFinite(configured) && configured >= 1) return Math.min(32, Math.floor(configured));
+  const cores = os.cpus().length || 2;
+  return Math.max(1, Math.floor(cores / encodingSlots()));
+}
+
+// A 1 GiB source plus its output does not fit next to a nearly-full machine.
+// Starting another encode it cannot hold is worse than waiting a slot for it.
+function hasMemoryHeadroom() {
   try {
-    while (queue.length) {
-      const job = queue.shift();
-      try {
-        const result = await deriveOnce(job);
-        if (result && result.skip) {
-          // Terminal, not retryable: without this the boot-time sweep would
-          // re-queue the same already-fine file on every session forever.
-          console.log(`[derivative] ${job.name || job.key} left as uploaded (${result.reason})`);
-          if (job.onSkip) await job.onSkip(result);
-        } else if (job.onReady) {
-          await job.onReady(result);
-        }
-      } catch (err) {
-        // Missing ffmpeg is an environment gap, not a file failure: leave the
-        // row pending so a later session (with ffmpeg) retries it.
-        if (err.code !== 'NO_FFMPEG') {
-          console.warn(`[derivative] ${job.name || job.key} failed: ${err.message}`);
-          try { if (job.onFail) await job.onFail(err); } catch { /* best-effort */ }
-        } else {
-          console.warn(`[derivative] skipped, ffmpeg unavailable: ${job.name || job.key}`);
-        }
-      }
+    const free = os.freemem();
+    return !Number.isFinite(free) || free > 1200 * 1024 * 1024;
+  } catch {
+    return true;
+  }
+}
+
+function jobKey(job) {
+  return String((job && (job.name || job.key)) || '');
+}
+
+// Test seam: the pool's scheduling rules (slots, priority, dedupe) are worth
+// testing without four real transcodes, so the worker function is swappable.
+let deriveRunner = job => deriveOnce(job);
+
+async function runJob(job) {
+  try {
+    const result = await deriveRunner(job);
+    if (result && result.skip) {
+      // Terminal, not retryable: without this the boot-time sweep would
+      // re-queue the same already-fine file on every session forever.
+      console.log(`[derivative] ${job.name || job.key} left as uploaded (${result.reason})`);
+      if (job.onSkip) await job.onSkip(result);
+      completedJobs += 1;
+    } else if (job.onReady) {
+      await job.onReady(result);
+      completedJobs += 1;
     }
-  } finally {
-    pumping = false;
+  } catch (err) {
+    failedJobs += 1;
+    // Missing ffmpeg is an environment gap, not a file failure: leave the row
+    // pending so a later session (with ffmpeg) retries it.
+    if (err.code !== 'NO_FFMPEG') {
+      console.warn(`[derivative] ${job.name || job.key} failed: ${err.message}`);
+      try { if (job.onFail) await job.onFail(err); } catch { /* best-effort */ }
+    } else {
+      console.warn(`[derivative] skipped, ffmpeg unavailable: ${job.name || job.key}`);
+    }
+  }
+}
+
+function pump() {
+  while ((mustQueue.length || optQueue.length) && activeJobs < encodingSlots() && hasMemoryHeadroom()) {
+    // Convert-what-cannot-play first: an optional ladder on a file that already
+    // streams must never delay a video the viewer cannot open at all.
+    const job = mustQueue.length ? mustQueue.shift() : optQueue.shift();
+    const key = jobKey(job);
+    if (key && inFlight.has(key)) continue;
+    if (key) inFlight.add(key);
+    activeJobs += 1;
+    peakActive = Math.max(peakActive, activeJobs);
+    void runJob(job).finally(() => {
+      activeJobs -= 1;
+      if (key) inFlight.delete(key);
+      pump();
+    });
   }
 }
 
 function enqueueDerive(job) {
   const droppable = Boolean(job && job.plan && job.plan.container === 'mp4');
-  if (droppable && !canEnqueue(queue.length, maxPending())) {
+  const key = jobKey(job);
+  // The boot sweep can race a live upload of the same file: one object, one job.
+  if (key && inFlight.has(key)) return true;
+  if (droppable && !canEnqueue(queueDepth(), maxPending())) {
     droppedForCapacity += 1;
     // Only noisy on the first drop, then every 25th: a burst would otherwise
     // write a thousand identical lines.
     if (droppedForCapacity === 1 || droppedForCapacity % 25 === 0) {
-      console.warn(`[derivative] queue full (${queue.length}/${maxPending()}), skipping MP4 work for ${job.name || job.key} (${droppedForCapacity} dropped)`);
+      console.warn(`[derivative] queue full (${queueDepth()}/${maxPending()}), skipping MP4 work for ${job.name || job.key} (${droppedForCapacity} dropped)`);
     }
     // Terminal, so the boot-time sweep does not retry it: the original bytes
     // are already playable, there is just no ladder for this file.
@@ -781,8 +855,11 @@ function enqueueDerive(job) {
     }
     return false;
   }
-  queue.push(job);
-  void pump();
+  // Unplayable work jumps the line: it is the difference between a file that
+  // opens and one that does not.
+  if (droppable) optQueue.push(job);
+  else mustQueue.push(job);
+  pump();
   return true;
 }
 
@@ -794,4 +871,25 @@ module.exports = {
   deriveOnce,
   // Queue visibility for /api/metrics and for the capacity rules' tests.
   queueDepth, maxPending, canEnqueue, droppedCount: () => droppedForCapacity,
+  // Pool visibility: how many encodes are running, how many may run, and how
+  // many threads each one is allowed.
+  encodingSlots, threadsPerJob,
+  // Test-only hooks: swap the worker and reset the counters between cases.
+  __setRunner(fn) { deriveRunner = typeof fn === 'function' ? fn : (job => deriveOnce(job)); },
+  __resetPool() {
+    mustQueue.length = 0; optQueue.length = 0; inFlight.clear();
+    activeJobs = 0; peakActive = 0; completedJobs = 0; failedJobs = 0;
+    droppedForCapacity = 0;
+  },
+  poolState: () => ({
+    queued: queueDepth(),
+    mustQueue: mustQueue.length,
+    optQueue: optQueue.length,
+    active: activeJobs,
+    peak: peakActive,
+    concurrency: encodingSlots(),
+    threadsPerJob: threadsPerJob(),
+    completed: completedJobs,
+    failed: failedJobs,
+  }),
 };

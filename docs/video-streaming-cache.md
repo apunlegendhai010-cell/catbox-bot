@@ -197,6 +197,37 @@ extension — Safari refuses a file whose declared type contradicts its contents
 CRF and with what bitrate ceiling, is the compression policy: see
 [compression-policy.md](compression-policy.md).
 
+**Several at once, bounded.** The queue used to be strictly sequential, so with
+two videos uploaded together the second waited for the first to finish. It is a
+fixed worker pool now, and the rule that keeps it from thrashing is
+`slots x threads_per_ffmpeg <= cores`: every ffmpeg defaults to `-threads 0`
+(all cores), so two of them fighting for the same cores finish slower than one
+running alone. Defaults: `slots = max(1, min(3, cores / 2))`,
+`threads = cores / slots`. On the 12-core development machine that is 3 x 4, on
+a 4-vCPU GitHub runner 2 x 2. Both are settable with `DERIVATIVE_CONCURRENCY`
+and `DERIVATIVE_THREADS`; every ffmpeg invocation gets `-threads` and
+`-filter_threads` injected before its output path, so the budget always holds.
+
+Measured on the 12-core box, two 20 s 1080p sources at `-preset medium -crf 21`,
+4 threads each: **16 s sequential, 10 s in parallel** — 1.6x throughput from the
+second job.
+
+Three scheduling rules on top of the slots:
+
+- **Priority.** Work that makes a file playable at all goes first; an optional
+  ladder (or a faststart remux) on an already-playable MP4 waits. A viewer
+  staring at a file that will not open must never queue behind a file that
+  already streams.
+- **Dedupe.** One object, one job. The boot sweep re-queues rows left `pending`
+  by a session that ended mid-encode, and it can race a live upload of the same
+  file; a name already queued or running is refused.
+- **Memory headroom.** A new job only starts if at least ~1.2 GiB is free: a
+  1 GiB source plus its output does not fit next to a nearly-full machine, and
+  starting an encode it cannot hold is worse than waiting a slot for it.
+
+`/api/metrics` reports the pool as `derivative.queued`, `mustQueue`, `optQueue`,
+`active`, `peak`, `concurrency`, `threadsPerJob`, `completed`, `failed`.
+
 **Bounded work.** `DERIVATIVE_MAX_SOURCE_BYTES` (1.5 GiB) is the point where a
 conversion would cost more than it is worth; above it the original is served
 unchanged, which still plays in Chrome and VLC. The planning ceiling
