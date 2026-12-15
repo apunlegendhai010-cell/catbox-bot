@@ -500,28 +500,63 @@ async function download(account, key, dest) {
   await finished;
 }
 
-async function uploadFile(account, key, mime, localPath) {
+async function uploadFile(account, key, mime, localPath, { onProgress } = {}) {
   const { size } = await fsp.stat(localPath);
   if (!size) throw new Error('derivative output is empty');
   const uploadId = await account.createMultipart(key, { mime });
   const partSize = config.large.partSize;
+  const total = Math.max(1, Math.ceil(size / partSize));
+  // Several parts in flight: a 700 MB conversion used to go up one part at a
+  // time, which is what turned the last stage into ten silent minutes.
+  const lanes = Math.max(1, Math.min(6, Number(config.large.partConcurrency) || 4));
   const parts = [];
   const handle = await fsp.open(localPath, 'r');
+  let failed = null;
+  let finished = 0;
   try {
-    for (let offset = 0, number = 1; offset < size; offset += partSize, number++) {
+    const uploadPart = async number => {
+      const offset = (number - 1) * partSize;
       const len = Math.min(partSize, size - offset);
       const buf = Buffer.alloc(len);
       await handle.read(buf, 0, len, offset);
-      const url = account.presignPart(key, uploadId, number);
-      const res = await fetch(url, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: buf,
-        signal: AbortSignal.timeout(10 * MINUTE),
-      });
-      if (res.status !== 200) throw new Error(`derivative part ${number} failed (${res.status})`);
-      parts.push({ number, etag: res.headers.get('etag') });
-    }
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const url = account.presignPart(key, uploadId, number);
+        const res = await fetch(url, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: buf,
+          signal: AbortSignal.timeout(10 * MINUTE),
+        });
+        if (res.status === 200) {
+          finished += 1;
+          if (typeof onProgress === 'function') onProgress((finished / total) * 100);
+          return { number, etag: res.headers.get('etag') };
+        }
+        // A presigned part URL can expire mid-upload on a slow link; a fresh
+        // signature and one retry is cheaper than restarting the whole file.
+        if (res.status >= 400 && res.status < 500 && attempt === 2) {
+          throw new Error(`derivative part ${number} failed (${res.status})`);
+        }
+      }
+      throw new Error(`derivative part ${number} failed`);
+    };
+
+    let next = 1;
+    const worker = async () => {
+      for (;;) {
+        if (failed) return;
+        const number = next++;
+        if (number > total) return;
+        try {
+          parts.push(await uploadPart(number));
+        } catch (err) {
+          failed = err;
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(lanes, total) }, worker));
+    if (failed) throw failed;
   } finally {
     await handle.close();
   }
@@ -529,34 +564,24 @@ async function uploadFile(account, key, mime, localPath) {
   return size;
 }
 
-// Encode the below-source ladder renditions in one decode pass and upload
-// them next to the primary derivative. Best-effort: callers keep the primary
-// even if the ladder fails.
-async function buildAdditionalRenditions({ account, job, input, inputBytes, probe, previewKey, dir, heights, decision }) {
-  const rungs = heights || ladderHeights(probe && probe.height);
-  if (!rungs.length) return [];
-  if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
-  const copyAudio = Boolean(probe && probe.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
-  const outputs = rungs.map(h => ({ height: h, path: path.join(dir, `out-${h}.mp4`) }));
-  await runFfmpegArgs(
-    buildLadderArgs(input, outputs, {
-      copyAudio,
-      audio: decision && decision.audio,
-      tonemap: Boolean(probe && probe.isHdr),
-      fps: probe && probe.fps,
-    }),
-    attemptBudgetMs(inputBytes, 10000, 5 * MINUTE, 60 * MINUTE),
-  );
-  const uploaded = [];
-  for (const out of outputs) {
-    const key = renditionKeyFor(previewKey, out.height);
-    const size = await uploadFile(account, key, 'video/mp4', out.path);
-    uploaded.push({ height: out.height, key, mime: 'video/mp4', size, url: account.publicUrl(key) });
+// Does the derivative object already exist? A session can die between
+// `complete` and the row update, which leaves a perfectly good preview in the
+// bucket that nobody knows about - and the next session happily re-encodes and
+// re-uploads 700 MB for nothing. Adoption makes the whole step idempotent.
+async function existingObject(account, key) {
+  if (!account || typeof account.listObjects !== 'function' || !key) return null;
+  try {
+    const prefix = String(key).replace(/[^/]*$/, '');
+    const rows = await account.listObjects(prefix);
+    const match = (rows || []).find(row => (row.key || row.Key) === key);
+    if (!match) return null;
+    const size = Number(match.size || match.Size) || 0;
+    return size > 0 ? { key, size, url: account.publicUrl(key) } : null;
+  } catch {
+    return null;
   }
-  return uploaded;
 }
 
-// Read the first bytes of the stored object without downloading it.
 async function readSourceHead(account, key, length = 64 * 1024) {
   let url;
   let headers = {};
@@ -727,6 +752,25 @@ async function deriveOnce(job) {
   const access = jobAccess(job);
   const previewKey = previewKeyFor(key, plan);
   const label = job.name || key;
+  // A previous session may have finished the upload and died before recording
+  // it. Adopt those bytes instead of converting again.
+  if (job.adoptExisting !== false) {
+    const adopted = await existingObject(account, previewKey);
+    if (adopted) {
+      const height = 0;
+      console.log(`[derivative] ${label} adopted the existing ${plan.previewMime} (${Math.round(adopted.size / 1048576)} MiB)`);
+      return {
+        previewKey,
+        previewMime: plan.previewMime,
+        previewUrl: adopted.url,
+        previewSize: adopted.size,
+        // Rungs from a lost ladder are unknown here; the primary rendition is
+        // what matters and it is a real, complete object.
+        renditions: [{ height, key: previewKey, mime: plan.previewMime, size: adopted.size, url: adopted.url }],
+        mode: 'adopted',
+      };
+    }
+  }
   progress.set(label, { phase: 'download', percent: 0, mode: null });
   // A playable MP4 under the skip threshold needs no work at all. Answer that
   // from the first 64 KiB instead of downloading the whole object to find out.
@@ -850,8 +894,10 @@ async function deriveOnce(job) {
       return { skip: true, reason: verdict.reason };
     }
 
-    progress.set(label, { phase: 'upload', percent: null, mode });
-    const primary = await access.putObject(previewKey, plan.previewMime, output);
+    progress.set(label, { phase: 'upload', percent: 0, mode });
+    const primary = await access.putObject(previewKey, plan.previewMime, output, {
+      onProgress: percent => progress.set(label, { phase: 'upload', percent, mode }),
+    });
     const primarySize = primary.size;
     const renditions = [{
       height: probe && probe.height ? probe.height : null,
@@ -1158,6 +1204,7 @@ async function resumePending(limit = 5) {
 }
 
 module.exports = {
+  existingObject,
   derivativePlan, previewKeyFor, buildFfmpegArgs, enqueueDerive, hasFfmpeg,
   probeMedia, detectVideoEncoder, ladderHeights, renditionKeyFor, buildLadderArgs,
   moovBeforeMdat, readSourceHead, MP4_PLAN_MIN_BYTES, FASTSTART_SKIP_BYTES,

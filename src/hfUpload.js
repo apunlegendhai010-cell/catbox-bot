@@ -153,7 +153,7 @@ function register(app) {
       stillExists: async () => {
         try { return Boolean(await db.getFile(name)); } catch { return false; }
       },
-      onReady: async ({ previewKey, previewMime, previewUrl, previewSize, renditions, dropOriginal }) => {
+      onReady: async ({ previewKey, previewMime, previewUrl, previewSize, renditions, dropOriginal, mode }) => {
         try {
           await db.setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, previewRenditions: renditions, status: 'ready' });
           // The serving cache still holds the pre-derivative row: drop it so
@@ -162,7 +162,7 @@ function register(app) {
           // A pure container rewrite left two copies of the same streams. Keep
           // the one that plays. The row is marked first so ?original=1 already
           // falls back to the preview if the delete below fails.
-          if (dropOriginal) {
+          if (dropOriginal && mode !== 'adopted') {
             await dropRedundantOriginal(pool, name, key, account.id);
           }
           // The version (and therefore every URL) changed: warm the new ones.

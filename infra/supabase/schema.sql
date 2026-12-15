@@ -75,6 +75,10 @@ alter table files add column if not exists preview_status text;
 alter table files add column if not exists preview_url text;
 alter table files add column if not exists preview_size bigint;
 alter table files add column if not exists preview_renditions text;
+
+-- Set when the stored original was deleted because the derivative holds the same
+-- bitstream (a pure container rewrite). ?original=1 then falls back to the preview.
+alter table files add column if not exists original_dropped boolean not null default false;
 create index if not exists idx_files_account on files(account_id) where account_id is not null;
 create index if not exists idx_files_object_key on files(object_key) where object_key is not null;
 create index if not exists idx_files_owner on files(owner_hash);

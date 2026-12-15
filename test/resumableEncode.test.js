@@ -127,3 +127,22 @@ test('short clips and remuxes are not segmented', () => {
   assert.equal(resumable.shouldSegment({ mode: 'encode' }, Math.max(0, floor - 1)), floor === 0);
   assert.equal(resumable.shouldSegment({ mode: 'encode' }, floor + 600), true);
 });
+
+test('a preview that already exists is adopted instead of converted again', async () => {
+  // A session can die between finishing the upload and recording it. The next
+  // session must use those bytes, not spend another ten minutes re-uploading
+  // them - that loop is exactly what kept a finished video stuck as "pending".
+  const { existingObject } = require('../src/derivative');
+  const account = {
+    publicUrl: key => `https://bucket.example/${key}`,
+    listObjects: async prefix => [
+      { key: `${prefix}already.mp4`, size: 684145703 },
+      { key: `${prefix}other.mp4`, size: 10 },
+    ],
+  };
+  const found = await existingObject(account, 'f/59/06/already.mp4');
+  assert.equal(found.key, 'f/59/06/already.mp4');
+  assert.equal(found.size, 684145703);
+  assert.equal(await existingObject(account, 'f/59/06/missing.mp4'), null);
+  assert.equal(await existingObject({}, 'f/59/06/already.mp4'), null, 'a store that cannot list is simply not adopted from');
+});
