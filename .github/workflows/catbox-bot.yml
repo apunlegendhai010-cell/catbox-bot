@@ -442,12 +442,25 @@ jobs:
             if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
               ffmpeg -version | Select-Object -First 1
             } else {
+              # The GPL build carries libsvtav1 (the essentials build does not):
+              # that encoder is what lets a short clip get an AV1 sidecar.
               $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
-              Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip -UseBasicParsing -TimeoutSec 600
-              Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ffmpeg-build" -Force
-              $bin = (Get-ChildItem "$env:RUNNER_TEMP\ffmpeg-build" -Directory | Select-Object -First 1).FullName + '\bin'
+              $source = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip'
+              $bin = $null
+              try {
+                Invoke-WebRequest -Uri $source -OutFile $zip -UseBasicParsing -TimeoutSec 600
+                Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ffmpeg-build" -Force
+                $bin = (Get-ChildItem "$env:RUNNER_TEMP\ffmpeg-build" -Directory | Select-Object -First 1).FullName + '\bin'
+              } catch {
+                Write-Host "::notice::GPL ffmpeg build unavailable ($($_.Exception.Message)); falling back to essentials (no AV1)."
+                Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip -UseBasicParsing -TimeoutSec 600
+                Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ffmpeg-build-essentials" -Force
+                $bin = (Get-ChildItem "$env:RUNNER_TEMP\ffmpeg-build-essentials" -Directory | Select-Object -First 1).FullName + '\bin'
+              }
               $bin >> $env:GITHUB_PATH
               & "$bin\ffmpeg.exe" -version | Select-Object -First 1
+              $hasAv1 = (& "$bin\ffmpeg.exe" -hide_banner -encoders 2>$null | Select-String "libsvtav1") -ne $null
+              Write-Host "ffmpeg AV1 encoder available: $hasAv1"
             }
           } catch {
             Write-Host "::notice::ffmpeg install failed; derivative transcoding disabled this session."

@@ -104,10 +104,71 @@ removed:
 - **Visible cost saving.** `/api/metrics.derivative.storageEconomy` reports
   `originalsDropped` and `bytesFreed` for the running process.
 
+## What the encoder settings buy (measured, not assumed)
+
+90 s 1080p25 excerpt, 7.4 Mbit/s source, encoded on the runner class (4 threads),
+VMAF v0.6.1 against the source:
+
+| setting | bitrate | VMAF |
+| --- | --- | --- |
+| x264 medium, CRF 21 | 3.25 Mbit/s | 96.57 |
+| x264 slow, CRF 21 | 3.17 Mbit/s | 96.64 |
+| x264 slow, CRF 22 + tuned x264 params | 3.41 Mbit/s (30 s clip) | 96.84 |
+| x264 slow, CRF 23 | 2.45 Mbit/s | 96.14 |
+| AV1 (libaom cpu-used 6), CRF 34 | 1.33 Mbit/s | 95.20 |
+
+Three conclusions drove the policy:
+
+1. **Preset tuning (`aq-mode`, `psy-rd`, more lookahead) is not worth it.** It
+   produced a slightly *larger* file (3.41 vs 3.17 Mbit/s) for +0.2 VMAF. The
+   preset name is the only preset knob that matters, so nothing else is set.
+2. **One CRF step down buys ~10% of the bytes for ~0.3 VMAF**, which is
+   invisible. `crfForHeight` is now 20 / 21 / 22 / 23 for 480 / 720 / 1080 /
+   1440+ instead of 20 / 20 / 21 / 22.
+3. **AV1 is 40–55% smaller at matched quality**, far more than any preset. It
+   is now emitted as a *sidecar*, not a replacement (see below).
+
+## The preset follows the session clock
+
+`slow` is 2.4% smaller than `medium` at the same CRF, for ~1.9× the time. That
+is worth it when the encode finishes with room to spare and pointless when it
+does not. `presetForRemainingBudget()` estimates the encode with
+`estimatedEncodeMs()` (frames × pixel scale × preset cost ÷ measured fps) and
+picks `slow` when it fits in half the remaining session, `medium` when only that
+fits, and `fast` only when the session is nearly over and the alternative is no
+conversion at all. Segments checkpoint, so even an interrupted `slow` encode
+resumes rather than restarts.
+
+## AV1 is a sidecar, never the only copy
+
+The primary rendition stays MP4 / H.264 High / 8-bit 4:2:0 / AAC — the one file
+every browser plays. An AV1 rendition is added **next to it** when:
+
+- the ffmpeg build has `libsvtav1` (`detectAv1Encoder()`; the runner installs the
+  GPL build, and falls back to essentials — which has no AV1 — without failing),
+- the clip is at most 20 minutes (`DERIVATIVE_AV1_MAX_SECONDS`, default 1200) so
+  the second encode cannot eat a session,
+- the clip is at least 4 MiB and 360p (a second copy of a small clip is waste),
+- the remaining session can hold the encode with room to spare.
+
+The watch page lists it first with
+`type='video/mp4; codecs="av01.0.05M.08"'`, so a browser that can decode AV1
+takes it and one that cannot skips straight to H.264 — no JavaScript feature
+test, no wrong codec served. `?q=1080` still means the H.264 rendition;
+`?q=1080&codec=av1` names the sidecar, and the metadata cache keys both.
+
+## Choosing a rendition: measure, then step down
+
+The watch page orders `<source>` elements by the connection hint
+(`navigator.connection.effectiveType`, `saveData`, screen height) before the
+browser picks one. If the chosen rendition still stalls (`waiting` for 1.8 s) the
+player switches to the next smaller H.264 rendition at the same
+`currentTime` — once, downward only, so a flapping connection cannot ping-pong
+the player.
+
 ## Not done yet, on purpose
 1. **Content-hash dedup.** Re-uploading the same file stores it twice today. A
    `content_hash` column with reference counting before delete would remove that
    entirely, but delete (user, admin, expiry) has to become refcount-aware first.
-2. **AV1 as a second `<source>`.** 30–50% smaller at equal quality, but ~4× the
-   encode time, and Safari only decodes it on hardware. The watch page already
-   emits multiple sources, so this is a contained change when it becomes worth it.
+2. **AV1 for long files.** A 63-minute video would take ~1-2 hours of AV1 encode
+   on four cores; it keeps H.264 only.

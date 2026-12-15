@@ -264,6 +264,41 @@ function detectVideoEncoder() {
   return encoderPromise;
 }
 
+// SVT-AV1 is only in the "full"/GPL ffmpeg builds. Absent encoder means no
+// AV1 sidecar and an H.264-only result, never a failed conversion.
+let av1Promise = null;
+function detectAv1Encoder() {
+  if (process.env.DERIVATIVE_AV1 === '0') return Promise.resolve(null);
+  if (!av1Promise) {
+    av1Promise = new Promise(resolve => {
+      const child = spawn(config.large.ffmpegPath, ['-hide_banner', '-encoders'], { stdio: ['ignore', 'pipe', 'ignore'] });
+      let out = '';
+      child.stdout.on('data', d => { out += d; });
+      child.on('error', () => resolve(null));
+      child.on('close', () => resolve(/^\s*V\S*\s+libsvtav1/m.test(out) ? 'libsvtav1' : null));
+    });
+  }
+  return av1Promise;
+}
+
+// AV1 sidecar: same picture, ~40-55% fewer bits, only for browsers that say
+// they can decode it. 8-bit 4:2:0 and MP4 so Safari 17+ / Chrome / Firefox /
+// Edge all agree on the container.
+function buildAv1Args(input, output, { crf = '30', preset = '6', fps, copyAudio = false, audio = null, tonemap = false } = {}) {
+  const chain = [];
+  if (tonemap) chain.push('tonemap=tonemap=mobius:desat=0');
+  chain.push("scale='trunc(min(3840,iw)/2)*2':'trunc(min(2160,ih)/2)*2':flags=lanczos", 'setsar=1', 'format=yuv420p');
+  const args = ['-y', '-i', input, '-vf', chain.join(','), '-c:v', 'libsvtav1', '-preset', String(preset), '-crf', String(crf), '-pix_fmt', 'yuv420p'];
+  appendGop(args, fps);
+  if (copyAudio) args.push('-c:a', 'copy');
+  else {
+    args.push('-c:a', 'aac', '-ar', '48000', '-b:a', `${(audio && audio.bitrateKbps) || 128}k`);
+    if (audio && audio.channels) args.push('-ac', String(audio.channels));
+  }
+  args.push('-sn', '-dn', '-tag:v', 'av01', '-movflags', '+faststart', output);
+  return args;
+}
+
 function probeMedia(input) {
   return new Promise(resolve => {
     const child = spawn(ffprobePath(), [
@@ -428,8 +463,10 @@ async function transcodeVideo(input, output, sizeBytes, probe, decision, onProgr
       copyAudio,
       audio: plan.audio,
       // medium, not veryfast: at matched quality the fast preset needed 6-55%
-      // more bytes, and small sources get slow outright.
-      preset: plan.preset,
+      // more bytes. The preset then follows the session clock: slow when the
+      // encode fits with room to spare, medium when it does not, fast only when
+      // the session is nearly over and the alternative is no conversion at all.
+      preset: presetForRemainingBudget(plan, meta),
       crf: String(plan.crf),
       maxrateKbps: plan.maxrateKbps,
       tonemap: plan.tonemap,
@@ -713,6 +750,44 @@ async function encodeInSegments({ job, access, input, output, decision, probe, d
   }
 }
 
+// One extra encode, one extra object. Returns the rendition record, or null
+// when the build has no AV1 encoder or the session is too short to spend on it.
+async function encodeAv1Rendition({ job, input, probe, previewKey, dir, decision }) {
+  const encoder = await detectAv1Encoder();
+  if (!encoder || !decision.av1) return null;
+  const plan = decision.av1;
+  const height = Math.min(2160, Number(probe && probe.height) || 1080);
+  const fps = Number(probe && probe.fps) || 25;
+  // The sidecar must not eat the session: skip it when the remaining budget
+  // cannot hold the encode with room for the upload.
+  const need = estimatedEncodeMs({ durationSeconds: Number(probe && probe.duration) || 0, height, fps, preset: 'slow', threads: threadsPerJob() });
+  if (need > sessionRemainingMs() * 0.5) return null;
+  const key = renditionKeyFor(previewKey, height).replace(/\.mp4$/i, '.av1.mp4');
+  const out = path.join(dir, `av1-${height}.mp4`);
+  const audioCopied = !probe || !probe.audioCodecs || probe.audioCodecs.length === 0
+    || probe.audioCodecs.every(c => c === 'aac' || c === 'mp3');
+  const args = buildAv1Args(input, out, {
+    crf: String(plan.crf),
+    preset: plan.preset,
+    fps,
+    copyAudio: audioCopied,
+    audio: decision.audio,
+    tonemap: decision.tonemap,
+  });
+  await runFfmpegArgs(args, attemptBudgetMs(job.size, 20000, 5 * MINUTE, 45 * MINUTE));
+  const size = (await fsp.stat(out)).size;
+  if (!(size > 0)) return null;
+  const stored = await job.putObject(key, 'video/mp4', out);
+  return {
+    codec: 'av1',
+    height,
+    key: (stored && stored.key) || key,
+    mime: 'video/mp4',
+    size: (stored && Number(stored.size)) || size,
+    url: stored && stored.url,
+  };
+}
+
 // Where the bytes come from and where the derivative goes. The bucket path
 // passes an `account` and gets the S3-style helpers below; a file on the
 // Discord path passes its own three functions, so a 12 MB .mkv converts exactly
@@ -923,6 +998,14 @@ async function deriveOnce(job) {
         console.warn(`[derivative] ladder for ${job.name || key} failed: ${err.message}`);
       }
     }
+    if (decision.av1 && typeof job.fetchSource !== 'function') {
+      try {
+        const av1 = await encodeAv1Rendition({ job, input, probe, previewKey, dir, decision });
+        if (av1) { renditions.push(av1); totalSize += av1.size; }
+      } catch (err) {
+        console.warn(`[derivative] av1 for ${job.name || key} failed: ${err.message}`);
+      }
+    }
     renditions.sort((a, b) => (b.height || 0) - (a.height || 0));
     console.log(`[derivative] ${job.name || key} via ${mode} (${decision.reason}, crf ${decision.crf || '-'}, ${renditions.length} rendition(s), ${Math.round(outputBytes / 1024)} KiB${dropOriginal ? ', original redundant' : ''})`);
     return {
@@ -1009,6 +1092,39 @@ function encodingSlots() {
 // Threads handed to each ffmpeg. x264 threading scales sublinearly and slightly
 // hurts quality, so more processes with fewer threads each beats one process
 // with every core - same wall clock, better output.
+// Throughput model for the preset choice. Calibrated on the runner class
+// (4 cores): 1080p25 medium runs at roughly 30-35 fps with four threads; slow
+// costs ~1.9x the time, fast ~0.45x. Pixel count scales it linearly, which is
+// the dominant factor, and the clamp keeps an unknown fps from turning into a
+// wild guess.
+function estimatedEncodeMs({ durationSeconds, height, fps, preset, threads } = {}) {
+  const seconds = Number(durationSeconds) || 0;
+  if (!(seconds > 0)) return 0;
+  const frames = seconds * Math.min(Math.max(Number(fps) || 25, 1), 60);
+  const h = Number(height) || 720;
+  const pixels = h >= 2160 ? 4 : h >= 1440 ? 2.2 : h >= 1080 ? 1 : h >= 720 ? 0.45 : 0.25;
+  const cost = { fast: 0.45, medium: 1, slow: 1.9 }[preset] || 1;
+  const rate = 34 * Math.max(1, (Number(threads) || 4) / 4);
+  return Math.round((frames * pixels * cost / rate) * 1000);
+}
+
+// Spend the session's time where it buys bytes: `slow` is 5-10% smaller at
+// matched quality, but only worth it when the encode still finishes with room
+// to spare. Half the remaining session is the ceiling, so an encode can be
+// interrupted, resumed in segments, and still leave time to upload.
+function presetForRemainingBudget(plan, meta) {
+  const budget = sessionRemainingMs();
+  if (!Number.isFinite(budget) || budget <= 0) return (plan && plan.preset) || 'medium';
+  const threads = threadsPerJob();
+  const height = Number(meta && meta.height) || 720;
+  const durationSeconds = Number(meta && (meta.duration ?? meta.durationSeconds)) || 0;
+  const fps = meta && meta.fps;
+  const fits = preset => estimatedEncodeMs({ durationSeconds, height, fps, preset, threads }) <= budget * 0.5;
+  if (fits('slow')) return 'slow';
+  if (fits('medium')) return 'medium';
+  return 'fast';
+}
+
 function threadsPerJob() {
   const configured = Number(process.env.DERIVATIVE_THREADS);
   if (Number.isFinite(configured) && configured >= 1) return Math.min(32, Math.floor(configured));
@@ -1213,6 +1329,9 @@ module.exports = {
   derivativePlan, previewKeyFor, buildFfmpegArgs, enqueueDerive, hasFfmpeg,
   probeMedia, detectVideoEncoder, ladderHeights, renditionKeyFor, buildLadderArgs,
   moovBeforeMdat, readSourceHead, MP4_PLAN_MIN_BYTES, FASTSTART_SKIP_BYTES,
+  detectAv1Encoder, buildAv1Args,
+  // Multipart upload with parallel lanes; reused by repair scripts.
+  uploadFile,
   // Exported for the integration test that pins the "no work needed" decision.
   deriveOnce,
   // Queue visibility for /api/metrics and for the capacity rules' tests.
@@ -1221,6 +1340,7 @@ module.exports = {
   // Pool visibility: how many encodes are running, how many may run, and how
   // many threads each one is allowed.
   encodingSlots, threadsPerJob, sessionRemainingMs,
+  estimatedEncodeMs, presetForRemainingBudget,
   // Test-only hooks: swap the worker and reset the counters between cases.
   __setRunner(fn) { deriveRunner = typeof fn === 'function' ? fn : (job => deriveOnce(job)); },
   __resetPool() {

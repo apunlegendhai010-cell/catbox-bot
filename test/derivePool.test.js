@@ -161,3 +161,20 @@ test('an explicit thread setting is honoured', () => {
     process.env.DERIVATIVE_THREADS = '2';
   }
 });
+
+test('the preset follows the session clock instead of being fixed', () => {
+  const derivative = require('../src/derivative');
+  const { estimatedEncodeMs, presetForRemainingBudget } = derivative;
+  const meta = { height: 1080, fps: 25, durationSeconds: 1800 };
+  // A 30 minute 1080p encode is hours of medium work; slow is dearer still.
+  const slow = estimatedEncodeMs({ ...meta, preset: 'slow', threads: 4 });
+  const medium = estimatedEncodeMs({ ...meta, preset: 'medium', threads: 4 });
+  assert.ok(slow > medium, 'slow costs more time than medium');
+  assert.ok(medium > 0);
+  // With a full session a short clip gets the better preset; a long one that
+  // could not finish switches down rather than overrunning.
+  const plenty = presetForRemainingBudget({ preset: 'medium' }, { height: 1080, fps: 25, durationSeconds: 120 });
+  assert.equal(plenty, 'slow');
+  const huge = presetForRemainingBudget({ preset: 'medium' }, { height: 2160, fps: 60, durationSeconds: 3 * 3600 });
+  assert.notEqual(huge, 'slow');
+});

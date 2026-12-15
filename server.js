@@ -764,7 +764,11 @@ function renditionUrls(req, row) {
     return list
       .filter(r => Number(r.height) > 0)
       .sort((a, b) => b.height - a.height)
-      .map(r => ({ height: r.height, url: publicUrl(req, `/files/${row.name}?stream=1&q=${r.height}&v=${version}`) }));
+      .map(r => ({
+        height: r.height,
+        codec: r.codec || null,
+        url: publicUrl(req, `/files/${row.name}?stream=1&q=${r.height}${r.codec ? `&codec=${encodeURIComponent(r.codec)}` : ''}&v=${version}`),
+      }));
   } catch { return []; }
 }
 
@@ -810,7 +814,13 @@ function sendWatchPage(req, res, row) {
       // This page exists to play one file, so ask for the bytes immediately
       // instead of waiting for a play click: the edge chunk cache answers the
       // first range before the user reaches the button.
-      ? `<video class="plyr-player" controls playsinline preload="auto">${renditions.map(r => `<source src="${escHtml(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>`
+      ? `<video class="plyr-player" controls playsinline preload="auto">${renditions
+        .slice()
+        .sort((a, b) => (b.codec === 'av1' ? 1 : 0) - (a.codec === 'av1' ? 1 : 0) || (b.height || 0) - (a.height || 0))
+        .map(r => r.codec === 'av1'
+          ? `<source src="${escHtml(r.url)}" type='video/mp4; codecs="av01.0.05M.08"' size="${r.height}" data-codec="av1">`
+          : `<source src="${escHtml(r.url)}" type="video/mp4" size="${r.height}">`)
+        .join('')}</video>`
       : `<video class="plyr-player" controls playsinline preload="auto" src="${streamUrl}"></video>`)
     : `<img class="watch-image" src="${streamUrl}" alt="${title}">`;
   const html = `<!doctype html>
@@ -821,6 +831,9 @@ function sendWatchPage(req, res, row) {
 <meta name="theme-color" content="#221d27">
 <title>${title} · MewPocket</title>
 <link rel="stylesheet" href="/vendor/plyr.css?v=3.7.8">
+${row.storage === 'hf' ? `<link rel="preconnect" href="https://huggingface.co" crossorigin>
+<link rel="dns-prefetch" href="//us.aws.cdn.hf.co">
+<link rel="dns-prefetch" href="//cas-bridge.xethub.hf.co">` : ''}
 <style>
 body{margin:0;background:#14101d;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh}
 main{width:min(960px,94vw);padding:24px 0 40px}
@@ -888,12 +901,51 @@ ${pending ? `<script>
   if(conn.saveData||type==='slow-2g'||type==='2g')target=360;
   else if(type==='3g')target=720;
   else target=screenH>=1600?1440:screenH>=900?1080:720;
-  sources.sort(function(a,b){
+  // An AV1 sidecar is the smallest copy of the same picture; it stays first so
+  // a browser that can decode it takes it and one that cannot skips to the
+  // H.264 sources behind it.
+  var av1=sources.filter(function(s){return s.getAttribute('data-codec')==='av1';});
+  var h264=sources.filter(function(s){return s.getAttribute('data-codec')!=='av1';});
+  h264.sort(function(a,b){
     var da=Math.abs((Number(a.getAttribute('size'))||0)-target);
     var db=Math.abs((Number(b.getAttribute('size'))||0)-target);
     return da!==db?da-db:(Number(a.getAttribute('size'))||0)-(Number(b.getAttribute('size'))||0);
   });
-  sources.forEach(function(source){video.appendChild(source);});
+  av1.sort(function(a,b){return (Number(b.getAttribute('size'))||0)-(Number(a.getAttribute('size'))||0);});
+  av1.concat(h264).forEach(function(source){video.appendChild(source);});
+
+  // Staying smooth matters more than the best pixels: if the chosen rendition
+  // stalls, step down to the next smaller one at the same position. It only
+  // ever steps down, so a flapping connection cannot ping-pong the player.
+  // Step-down ladder is the H.264 set: a stalled connection wants the copy
+  // every device can play, not a codec swap.
+  var ladder=h264.map(function(s){
+    return {url:s.getAttribute('src'),height:Number(s.getAttribute('size'))||0};
+  }).sort(function(a,b){return b.height-a.height;});
+  function active(){
+    var now=video.currentSrc||video.src||'';
+    for(var i=0;i<ladder.length;i++){if(now===ladder[i].url||now.indexOf(ladder[i].url)===0)return i;}
+    return 0;
+  }
+  var stallTimer=null;
+  function stepDown(){
+    var i=active();
+    if(i>=ladder.length-1)return;
+    var next=ladder[i+1],at=video.currentTime||0,wasPlaying=!video.paused;
+    video.src=next.url;
+    video.load();
+    video.addEventListener('loadedmetadata',function(){
+      try{video.currentTime=at;}catch(e){}
+      if(wasPlaying)video.play().catch(function(){});
+    },{once:true});
+  }
+  video.addEventListener('waiting',function(){
+    if(stallTimer)return;
+    stallTimer=setTimeout(function(){stallTimer=null;stepDown();},1800);
+  });
+  ['playing','canplay','pause'].forEach(function(ev){
+    video.addEventListener(ev,function(){if(stallTimer){clearTimeout(stallTimer);stallTimer=null;}});
+  });
 })();
 if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js',{scope:'/'}).catch(function(){});}
 document.addEventListener('DOMContentLoaded',function(){
@@ -912,6 +964,9 @@ document.addEventListener('DOMContentLoaded',function(){
 
 async function serveFile(req, res) {
   const name = String(req.params.name || '');
+  // Errors must never be pinned at the edge: a 404 cached while a preview was
+  // being replaced used to outlive the file itself.
+  res.setHeader('Cache-Control', 'no-store');
   if (!NAME_RE.test(name)) return res.status(404).type('text/plain').send('Not found.');
   // Metadata is cached in Redis (or in-process) for a minute: a player pulls
   // many ranges per file and each one used to cost a metadata query.
@@ -945,15 +1000,17 @@ async function serveFile(req, res) {
     // One resolution per (file, quality) instead of one per range request.
     // Header-signed variants are request-bound and never shared (mediaCache
     // returns those without storing them).
+    const codec = req.query.codec ? String(req.query.codec).toLowerCase().replace(/[^a-z0-9]/g, '') : null;
     const variant = req.query.original === '1'
       ? 'original'
-      : (req.query.q ? `q:${Number(req.query.q)}` : 'default');
+      : (req.query.q ? `q:${Number(req.query.q)}${codec ? `:${codec}` : ''}` : 'default');
     resolved = await mediaCache.resolve(name, variant, async () => {
       const result = await getStorage().resolveRequest(row, {
         range: req.headers.range,
         method: req.method,
         original: req.query.original === '1',
         quality: req.query.q ? Number(req.query.q) : undefined,
+        codec: codec || undefined,
       });
       // Private/presigned results are request-bound: their ttlSeconds is 0 and
       // mediaCache returns them without storing anything. A shareable URL gets
@@ -997,7 +1054,18 @@ async function serveFile(req, res) {
     // Public objects (or private presigned redirects) are served by the bucket
     // CDN. Streaming gigabytes through this origin would defeat a
     // direct-to-storage upload and tie up the runner.
-    res.setHeader('Cache-Control', 'private, no-store');
+    //
+    // The redirect itself is cacheable when the target is stable (a public
+    // bucket's /resolve/<key> URL never changes). That matters because a
+    // browser issues one request per byte range: with the 302 held at the
+    // edge, every range request is answered by the nearest Cloudflare PoP
+    // (~20 ms) instead of crossing the tunnel (~300-1400 ms). The Xet signed
+    // URL behind it is range-bound and expires in an hour, so it is created
+    // fresh by Hugging Face on every range and never cached here.
+    const redirectTtl = Number(resolved.ttlSeconds) || 0;
+    res.setHeader('Cache-Control', redirectTtl > 0
+      ? `public, max-age=${Math.min(60, redirectTtl)}`
+      : 'private, no-store');
     return res.redirect(302, target);
   }
 

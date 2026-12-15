@@ -30,13 +30,19 @@ function createPool() {
 
 // A specific ladder rendition by height (the ?q=720 player selector), or
 // null when the row has no such rendition stored.
-function renditionFor(row, quality) {
+function renditionFor(row, quality, codec = null) {
   const wanted = Number(quality);
   if (!wanted || !row || !row.preview_renditions) return null;
   try {
     const list = JSON.parse(row.preview_renditions);
     if (!Array.isArray(list)) return null;
-    return list.find(r => Number(r.height) === wanted) || null;
+    const rows = list.filter(r => Number(r.height) === wanted);
+    if (!rows.length) return null;
+    // A codec request names the sidecar exactly; a plain ?q= asks for the
+    // universally playable H.264 rendition, so an AV1 sidecar at the same
+    // height is never handed to a browser that did not ask for it.
+    if (codec) return rows.find(r => String(r.codec || '').toLowerCase() === String(codec).toLowerCase()) || null;
+    return rows.find(r => !r.codec) || rows[0];
   } catch { return null; }
 }
 
@@ -110,7 +116,7 @@ function getStorage() {
     // Everything a caller needs to fetch the bytes. Public objects are a plain
     // URL. A private object is either a presigned URL (redirect mode) or a
     // header-signed request the caller must fetch itself (proxy mode).
-    async resolveRequest(row, { range, method, original, quality } = {}) {
+    async resolveRequest(row, { range, method, original, quality, codec } = {}) {
       const verb = method === 'HEAD' ? 'HEAD' : 'GET';
       // When the original was removed after a pure container rewrite there is
       // nothing left to fetch: the preview IS the file.
@@ -143,7 +149,7 @@ function getStorage() {
           };
         }
       }
-      return { url: await this.resolve(row, { original, quality }), headers: null };
+      return { url: await this.resolve(row, { original, quality, codec }), headers: null };
     },
 
     // A large-path row carries its bucket account and object key. Public
@@ -151,10 +157,10 @@ function getStorage() {
     // Once a transcoded derivative is ready it is served instead of the
     // original (MP4/JPG plays inline where QuickTime/HEIC does not), unless
     // the caller asks for the original bytes.
-    resolve(row, { original, quality } = {}) {
+    resolve(row, { original, quality, codec } = {}) {
       original = Boolean(original) && !(row && row.original_dropped);
       if (row && row.storage === 'hf') {
-        const rendition = !original ? renditionFor(row, quality) : null;
+        const rendition = !original ? renditionFor(row, quality, codec) : null;
         const usePreview = !original && row.preview_status === 'ready' && row.preview_key;
         const account = hf && hf.get(row.account_id);
         if (!account) {
@@ -251,4 +257,4 @@ function getStorage() {
   return instance;
 }
 
-module.exports = { getStorage };
+module.exports = { getStorage, renditionFor };

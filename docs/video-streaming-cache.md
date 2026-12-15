@@ -593,3 +593,49 @@ curl -X POST "https://api.cloudflare.com/client/v4/zones/$CLOUDFLARE_ZONE_ID/pur
   rendition.
 - **Proxying through the runner for big originals.** Untouched: `?original=1`
   still streams exactly as before.
+
+## Hugging Face's own CDN does the byte serving
+
+A bucket object is never proxied through this origin. `GET /files/<name>` answers
+`302` to the bucket's `/resolve/<key>` URL and the browser talks to Hugging Face
+directly. Measured on a live object (December 2026):
+
+```
+GET /files/iuot16.ts?stream=1
+  302 -> https://huggingface.co/buckets/<ns>/<bucket>/resolve/f/00/2c/<id>.ts
+
+GET <that URL>  (Range: bytes=0-1023)
+  302 -> https://us.aws.cdn.hf.co/xet-bridge-us/<repo>/<xet-hash>
+          ?response-content-type=video%2Fmp2t&Expires=<now+3600>&Policy=…&Signature=…
+
+GET <signed URL> (Range: bytes=0-1023)
+  206 Partial Content
+  accept-ranges: bytes
+  content-range: bytes 0-1023/710807132
+  etag: "1dd6620b…"          (the Xet content hash)
+  x-hf-cdn-pop: aws-ap-southeast-1   (CloudFront, Singapore PoP)
+```
+
+Three properties of that chain determine the design:
+
+1. **The signed CDN URL expires in an hour and is minted per request.** It
+   carries the `Range` and `response-content-*` values in its signed policy, so
+   it must never be cached or reused across ranges. Every range therefore goes
+   through the `/resolve` hop, which is a cheap 302 at Cloudflare's edge.
+2. **The first hop is ours, and it used to be `no-store`.** A player issues one
+   request per byte range, so every seek paid a tunnel round trip (300–1400 ms
+   warm) just to be told where the bytes are. The redirect is now cacheable at
+   the edge (`Cache-Control: public, max-age=60`) whenever the target is stable —
+   a public bucket's `/resolve` URL never changes. Signed/private targets stay
+   `private, no-store`. The edge answers in ~20 ms and the browser is on the HF
+   CDN within one RTT.
+3. **Errors must not be pinned.** A `404`/`503` on `/files/*` now carries
+   `Cache-Control: no-store`. Before this, a file that was briefly missing (for
+   example while a preview was being swapped) kept returning a cached 404 at the
+   edge long after the bytes were back.
+
+The watch page for a bucket file also emits
+`<link rel="preconnect" href="https://huggingface.co" crossorigin>` and
+`dns-prefetch` for `us.aws.cdn.hf.co` / `cas-bridge.xethub.hf.co`, so the TLS
+handshake to the bucket host overlaps with page load instead of starting when
+the first range is requested.

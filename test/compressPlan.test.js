@@ -108,10 +108,10 @@ test('a fat source is capped at the source bitrate and at what the rung needs', 
 
 test('quality target climbs with resolution so 4K does not eat CRF 19 bits', () => {
   assert.equal(crfForHeight(480), 20);
-  assert.equal(crfForHeight(720), 20);
-  assert.equal(crfForHeight(1080), 21);
-  assert.equal(crfForHeight(1440), 22);
-  assert.equal(crfForHeight(2160), 22);
+  assert.equal(crfForHeight(720), 21);
+  assert.equal(crfForHeight(1080), 22);
+  assert.equal(crfForHeight(1440), 23);
+  assert.equal(crfForHeight(2160), 23);
   assert.equal(crfForHeight(null), 20);
 });
 
@@ -198,4 +198,25 @@ test('a round trip that gains nothing is refused, unless the source could not pl
   assert.equal(acceptResult({ sourceBytes: 1000, outputBytes: 980, sourcePlayable: true }).accept, false, 'a 2% saving is not worth the generation loss');
   assert.equal(acceptResult({ sourceBytes: 1000, outputBytes: 400, sourcePlayable: true }).accept, true);
   assert.equal(acceptResult({ sourceBytes: 1000, outputBytes: 1000, sourcePlayable: true, remuxed: true }).accept, true, 'a remux is never a loss');
+});
+
+test('an AV1 sidecar is planned for clips short enough to encode, and never for huge ones', () => {
+  const { av1PlanFor, av1CrfForHeight } = require('../src/compressPlan');
+  const short = av1PlanFor({ height: 1080, durationSeconds: 300, size: 40 * 1024 * 1024 });
+  assert.equal(short.codec, 'av1');
+  assert.equal(short.encoder, 'libsvtav1');
+  assert.equal(short.crf, 30);
+  assert.equal(av1PlanFor({ height: 1080, durationSeconds: 4 * 3600, size: 2e9 }), null, 'a feature-length file is H.264 only');
+  assert.equal(av1PlanFor({ height: 240, durationSeconds: 20, size: 9e6 }), null, 'no sidecar for a thumbnail-sized clip');
+  assert.equal(av1PlanFor({ height: 1080, durationSeconds: 30, size: 1024 * 1024 }), null, 'a tiny clip does not need two copies');
+  assert.ok(av1CrfForHeight(2160) > av1CrfForHeight(480));
+});
+
+test('a plan carries the AV1 decision, and a skipped file needs none', () => {
+  const h264 = { videoCodec: 'h264', profile: 'High', pixFmt: 'yuv420p', width: 1920, height: 1080, fps: 25, duration: 120, audioCodecs: ['aac'] };
+  const encode = planCompression({ probe: { ...h264, videoCodec: 'hevc' }, size: 40 * 1024 * 1024, container: 'mkv' });
+  assert.ok(encode.av1, 'a real encode gets an AV1 sidecar');
+  const skip = planCompression({ probe: h264, size: 4 * 1024 * 1024, container: 'mp4' });
+  assert.equal(skip.mode, 'skip');
+  assert.equal(skip.av1, null);
 });
