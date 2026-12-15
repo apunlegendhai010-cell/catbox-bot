@@ -155,7 +155,37 @@
    * bytes as they leave the socket, so every request that carries file data
    * goes through putWithProgress().
    */
-  function putWithProgress(url, body, { headers = null, signal, onProgress, timeoutMs = 5 * 60_000 } = {}) {
+  // A browser opens about six connections per origin (HTTP/1.1), and an HTTP/2
+  // stream is still limited by flow control. Uploads therefore share one budget
+  // of slots instead of each taking as many as it likes: two uploads from the
+  // same person then progress together instead of the second one stalling
+  // behind the first, and the page's own API calls still get a connection.
+  const UPLOAD_SLOTS = 5;
+  const slotQueue = [];
+  let slotsBusy = 0;
+  function takeSlot() {
+    if (slotsBusy < UPLOAD_SLOTS) {
+      slotsBusy += 1;
+      return Promise.resolve();
+    }
+    return new Promise(resolve => slotQueue.push(resolve));
+  }
+  function freeSlot() {
+    const next = slotQueue.shift();
+    if (next) next();
+    else slotsBusy = Math.max(0, slotsBusy - 1);
+  }
+
+  async function putWithProgress(url, body, { headers = null, signal, onProgress, timeoutMs = 5 * 60_000 } = {}) {
+    await takeSlot();
+    try {
+      return await putWithSlot(url, body, { headers, signal, onProgress, timeoutMs });
+    } finally {
+      freeSlot();
+    }
+  }
+
+  function putWithSlot(url, body, { headers = null, signal, onProgress, timeoutMs = 5 * 60_000 } = {}) {
     return new Promise((resolve, reject) => {
       if (signal && signal.aborted) {
         const aborted = new Error('Upload cancelled.');
@@ -499,6 +529,7 @@
           if (signal.aborted) throw error;
           lastError = error;
           if (error.status === 409 || !retryableStatus(error.status)) throw error;
+          if (error.status === 429 && Number(error.retryAfterMs) > 2000) throw error;
           if (attempt === 2) {
             if (isNetworkFailure(error)) throw new Error(SERVER_UNREACHABLE_MESSAGE);
             throw new Error(friendlyServerMessage(error && error.message) || (error && error.message) || 'The upload stalled. Check your connection and try again.');
@@ -572,7 +603,7 @@
   let HF_PART_CONCURRENCY = 4;
   // Chunks in flight for the Discord path. Each one costs a round trip of
   // latency that used to be spent waiting, so the link idles less.
-  const PIPELINE_DEPTH = 6;
+  const PIPELINE_DEPTH = 5;
   function readHfSessions() {
     try {
       const list = JSON.parse(localStorage.getItem(HF_RESUME_KEY) || '[]');
@@ -752,6 +783,7 @@
           // 403 on a presigned PUT means the signature aged out; retrying with
           // a freshly signed URL is the fix.
           if (error.status !== 403 && !retryableStatus(error.status)) throw error;
+          if (error.status === 429 && Number(error.retryAfterMs) > 2000) throw error;
           await sleep(500 * 2 ** attempt);
         }
       }
@@ -1444,8 +1476,18 @@
       triggers()[0]?.focus();
     });
 
+    // Files picked while another upload is running wait here instead of being
+    // dropped. One upload at a time in this panel; the batch path runs several.
+    const libraryQueue = [];
+    const showQueued = () => {
+      if (!libraryQueue.length || !status) return;
+      status.textContent = `${libraryQueue.length} file${libraryQueue.length === 1 ? '' : 's'} waiting to upload…`;
+      status.dataset.kind = '';
+    };
+
     function upload(file) {
-      if (!file || request) return;
+      if (!file) return;
+      if (request) { libraryQueue.push(file); showQueued(); return; }
       if (file.size > MAX_UPLOAD_BYTES) {
         filename.textContent = '';
         status.textContent = tooLargeMessage(file.name);
@@ -1606,14 +1648,17 @@
           triggers().forEach(button => { button.disabled = false; });
           dropzone.removeAttribute('aria-busy');
           result.querySelector('[data-cancel-upload]')?.remove();
+          const next = libraryQueue.shift();
+          if (next) { showQueued(); queueMicrotask(() => upload(next)); }
         });
     }
 
     const pickFiles = list => {
       const files = Array.from(list || []);
       if (!files.length) return;
-      if (files.length === 1) upload(files[0]);
-      else batchUploadLibrary(files);
+      if (files.length === 1) { upload(files[0]); return; }
+      if (request) { libraryQueue.push(...files); showQueued(); return; }
+      batchUploadLibrary(files);
     };
     input.addEventListener('change', () => pickFiles(input.files));
     ['dragenter', 'dragover'].forEach(type => dropzone.addEventListener(type, event => {
@@ -1841,9 +1886,17 @@
         .finally(() => { uploadBusy = false; input.disabled = false; input.value = ''; dropzone?.classList.remove('is-uploading'); dropzone?.removeAttribute('aria-busy'); result.querySelector('[data-cancel-upload]')?.remove(); });
     }
 
+    // A file picked while another upload is running waits its turn instead of
+    // being refused. The batch path (several files at once) has its own queue.
+    const waiting = [];
+    const showWaiting = () => {
+      if (!waiting.length) return;
+      setStatus(`${waiting.length} file${waiting.length === 1 ? '' : 's'} waiting to upload…`);
+    };
+
     function upload(file) {
       if (!file) return;
-      if (uploadBusy) { input.value = ''; setStatus('An upload is already in progress. Please wait for it to finish.', 'error'); return; }
+      if (uploadBusy) { waiting.push(file); input.value = ''; showWaiting(); return; }
       if (file.size > MAX_UPLOAD_BYTES) { fileName.textContent = ''; setStatus(tooLargeMessage(file.name), 'error'); input.value = ''; return; }
       // Temporary (Litterbox) links still support large files, but only for a
       // signed-in account; the server enforces that either way.
@@ -1926,6 +1979,8 @@
         dropzone?.removeAttribute('aria-busy');
         request = null;
         result.querySelector('[data-cancel-upload]')?.remove();
+        const next = waiting.shift();
+        if (next) { showWaiting(); queueMicrotask(() => upload(next)); }
       };
     }
     const pickFiles = list => {

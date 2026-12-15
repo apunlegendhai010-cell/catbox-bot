@@ -12,6 +12,9 @@ function getDb() {
   db = new DatabaseSync(config.dbPath);
   db.exec(`
     PRAGMA journal_mode = WAL;
+    -- Several upload sessions finish at once; a write that finds the database
+    -- mid-checkpoint should wait instead of failing the request.
+    PRAGMA busy_timeout = 5000;
 
     CREATE TABLE IF NOT EXISTS users (
       id            INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -333,6 +333,16 @@ function register(app) {
         exp: now + config.large.sessionTtlMs,
       };
       pool.reserve(key, account.id, size, ownerHash);
+      // Two parallel uploads from the same person can both pass the check above
+      // while neither has reserved yet (createMultipart awaits). Re-check now
+      // that this one is counted, and give the slot back if the pair overshoots.
+      const claimed = (Number(await db.hfBytesForOwner(ownerHash)) || 0) + pool.reservedForOwner(ownerHash);
+      if (claimed > config.large.userQuotaBytes) {
+        // Roll this one back: the other upload got there first, in time order.
+        pool.release(key);
+        await pool.removeObject(account.id, key, 0).catch(() => {});
+        return text(res, 413, quotaMessage(claimed - size, size));
+      }
 
       const partCount = Math.max(1, Math.ceil(size / partSize));
       const parts = [];

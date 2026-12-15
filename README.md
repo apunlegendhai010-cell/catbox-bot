@@ -439,3 +439,39 @@ round trip:
 
 Both runs were verified byte-for-byte: the stored file's SHA-256 matched the
 source, so out-of-order chunks reassemble correctly.
+
+## Several uploads at once, from one person
+
+Picking five files, or starting a second upload while the first is running, is
+normal. It used to be handled unevenly: multi-select used the batch queue, but a
+single file picked mid-upload was **silently dropped** in the library panel and
+refused with an error on the classic page.
+
+**Client.** Everything that carries bytes now shares one budget of **5
+concurrent requests**, because a browser opens about six connections per origin
+(HTTP/1.1; HTTP/2 multiplexes but is still bounded by flow control). Two uploads
+from the same person therefore progress *together* instead of the second one
+stalling behind the first, and the page's own API calls still get a connection.
+Files picked while an upload is running wait in a queue and start automatically
+— the status line says how many are waiting.
+
+**Server.** Each owner (account hash, or client address when signed out) may
+have **8 uploads staging at once**, bounded by a disk budget of 2× the max file
+size. Beyond that the request is refused with `429` and `Retry-After` instead of
+filling the runner's disk. A slot is claimed by the **first chunk**, not by
+opening a session, so an abandoned dialog costs nothing and cannot lock you out
+of your own allowance; completing or cancelling gives the slot straight back.
+
+**Large uploads.** The per-user bucket quota already counted in-flight
+reservations, but two parallel uploads could both pass the check during the
+`CreateMultipartUpload` await. It is re-checked after reserving, and the loser
+is rolled back, so a 5 GB quota cannot be overshot by starting two 3 GB uploads
+at the same time.
+
+`PRAGMA busy_timeout = 5000` keeps SQLite from failing a write that lands during
+a WAL checkpoint while several uploads finish together.
+
+Verified by `test/multiUpload.test.js`: interleaved chunks from two sessions stay
+separate byte for byte, a quick upload finishes while a slow one continues, the
+owner cap refuses and then allows again after a cancel, and completing an upload
+frees its slot.

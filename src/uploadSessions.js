@@ -93,6 +93,64 @@ function stagePath(id) {
   return path.join(config.tmpDir, `session_${id}`);
 }
 
+// Concurrent uploads from one account are normal (a phone picks several files,
+// a browser keeps a few tabs open). What must never happen is one account
+// filling the runner's disk, so each owner gets a session count and a byte
+// budget. Owners are the account hash, or the client address when signed out.
+const OWNER_SESSIONS = Math.max(1, Number(process.env.UPLOAD_SESSIONS_PER_OWNER) || 8);
+const OWNER_BYTES = Math.max(64 * 1024 * 1024,
+  Number(process.env.UPLOAD_STAGED_BYTES_PER_OWNER) || Math.max(config.maxFileSize * 2, 256 * 1024 * 1024));
+const owners = new Map(); // key -> { sessions: Map<id, {bytes, exp}> }
+
+function ownerKey(req, payload) {
+  if (payload && payload.o) return `user:${payload.o}`;
+  const forwarded = req.get('cf-connecting-ip') || req.get('x-forwarded-for') || '';
+  const address = String(forwarded).split(',')[0].trim() || req.ip || 'unknown';
+  return `addr:${address}`;
+}
+
+function ownerState(key) {
+  let state = owners.get(key);
+  if (!state) { state = { sessions: new Map() }; owners.set(key, state); }
+  // Drop sessions that can no longer be completed; their tokens have expired.
+  const now = Date.now();
+  for (const [id, entry] of state.sessions) if (entry.exp <= now) state.sessions.delete(id);
+  if (!state.sessions.size) { owners.delete(key); return { sessions: new Map() }; }
+  return state;
+}
+
+function ownerBytes(state) {
+  let total = 0;
+  for (const entry of state.sessions.values()) total += entry.bytes;
+  return total;
+}
+
+function claimOwner(req, payload, size) {
+  const key = ownerKey(req, payload);
+  const state = ownerState(key);
+  if (state.sessions.size >= OWNER_SESSIONS) {
+    return { ok: false, key, reason: `You already have ${OWNER_SESSIONS} uploads in progress. Finish or cancel one, then try again.` };
+  }
+  if (ownerBytes(state) + size > OWNER_BYTES) {
+    return { ok: false, key, reason: 'Your other uploads are still using the upload allowance. Wait for one to finish, then try again.' };
+  }
+  if (!owners.has(key)) owners.set(key, state);
+  state.sessions.set(payload.id, { bytes: size, exp: payload.exp });
+  return { ok: true, key };
+}
+
+// Which owner a live session belongs to, so a completion or abort knows what to
+// give back without re-deriving the key from the request.
+const claimIndex = new Map();
+
+function releaseOwner(key, id) {
+  claimIndex.delete(id);
+  const state = key ? owners.get(key) : null;
+  if (!state) return;
+  state.sessions.delete(id);
+  if (!state.sessions.size) owners.delete(key);
+}
+
 function sign(payload) {
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const mac = crypto.createHmac('sha256', SESSION_SECRET)
@@ -249,13 +307,24 @@ function register(app, { enqueue }) {
     const batchId = crypto.randomBytes(12).toString('hex');
     const files = [];
     const ids = [];
+    const claimed = []; // owner slots held by this request, released on failure
+    const rollback = () => { for (const item of claimed) releaseOwner(item.key, item.id); };
     for (let i = 0; i < list.length; i++) {
       const payload = newSession(list[i] || {}, req, { b: batchId, i });
       const badTime = timeProblem(list[i]);
-      if (badTime) return res.status(400).type('text/plain').send(`File ${i + 1}: ${badTime}`);
+      if (badTime) { rollback(); return res.status(400).type('text/plain').send(`File ${i + 1}: ${badTime}`); }
       const problem = validateFile(payload);
-      if (problem) return res.status(problemStatus(problem)).type('text/plain').send(`File ${i + 1}: ${problem}`);
+      if (problem) { rollback(); return res.status(problemStatus(problem)).type('text/plain').send(`File ${i + 1}: ${problem}`); }
       const hit = await dedupeUrl(payload.h, payload.o, req, payload.s, payload.x);
+      if (!hit) {
+        const claim = claimOwner(req, payload, payload.s);
+        if (!claim.ok) {
+          rollback();
+          res.setHeader('Retry-After', '5');
+          return res.status(429).type('text/plain').send(`File ${i + 1}: ${claim.reason}`);
+        }
+        claimed.push({ key: claim.key, id: payload.id });
+      }
       ids.push(payload.id);
       files.push({
         index: i,
@@ -335,12 +404,20 @@ function register(app, { enqueue }) {
     if (offset + chunk.length > payload.s) {
       return res.status(413).type('text/plain').send('This upload is larger than the session allows.');
     }
+    let claimFailure = null;
     await withSessionLock(payload.id, async () => {
       // Read the bookkeeping *before* writing: the staged file's size is the
       // only clue for a file staged by an older release, and after the write
       // that clue would describe the bytes we are about to record ourselves.
       let before = 0;
       try { before = (await fs.promises.stat(stagePath(payload.id))).size; } catch { /* new session */ }
+      // First bytes for this session: this is where it starts costing the disk,
+      // so this is where it counts against the owner's allowance.
+      if (!claimIndex.has(payload.id)) {
+        const claim = claimOwner(req, payload, payload.s);
+        if (!claim.ok) { claimFailure = claim; return; }
+        claimIndex.set(payload.id, claim.key);
+      }
       const ranges = await readRanges(payload.id, before);
       // Positional write: chunks may arrive in any order, and re-sending a
       // chunk that already landed simply overwrites the same bytes.
@@ -352,6 +429,10 @@ function register(app, { enqueue }) {
       }
       await writeRanges(payload.id, addRange(ranges, offset, offset + chunk.length));
     });
+    if (claimFailure) {
+      res.setHeader('Retry-After', '5');
+      return res.status(429).type('text/plain').send(claimFailure.reason);
+    }
     const received = await receivedBytes(payload.id);
     res.json({ uploadId: payload.id, received, size: payload.s, complete: received >= payload.s });
   }));
@@ -366,6 +447,7 @@ function register(app, { enqueue }) {
     let job;
     try {
       job = JSON.parse(await fs.promises.readFile(`${stagePath(payload.id)}.done`, 'utf8'));
+      releaseOwner(ownerKey(req, payload), payload.id);
       return res.status(202).json(job);
     } catch { /* first completion */ }
     const received = await receivedBytes(payload.id);
@@ -388,6 +470,7 @@ function register(app, { enqueue }) {
     await fs.promises.writeFile(`${stagePath(payload.id)}.done`, JSON.stringify(job));
     // The staged bytes belong to the job now; the range bookkeeping does not.
     await fs.promises.unlink(rangesPath(payload.id)).catch(() => {});
+    releaseOwner(ownerKey(req, payload), payload.id);
     res.status(202).json(job);
   }));
 
@@ -399,6 +482,7 @@ function register(app, { enqueue }) {
       fs.promises.unlink(`${stagePath(payload.id)}.done`).catch(() => {}),
       fs.promises.unlink(rangesPath(payload.id)).catch(() => {}),
     ]);
+    releaseOwner(ownerKey(req, payload), payload.id);
     res.status(204).end();
   }));
 }
@@ -409,6 +493,8 @@ function asyncRoute(fn) {
 
 module.exports = {
   register, stagePath, CHUNK_SIZE, sign, verify, verifyBatch,
+  // exported for tests and metrics
+  OWNER_SESSIONS, OWNER_BYTES, claimIndex,
   // exported for tests: the range bookkeeping is the contract the client relies on
   addRange, contiguousBytes, rangesPath,
 };
