@@ -200,6 +200,23 @@ test('a conditional GET is answered with 304 and no body', async () => {
   assert.equal((await second.arrayBuffer()).byteLength, 0);
 });
 
+test('media URLs and validators are versioned with the served variant', async () => {
+  const CHROME = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  const page = await fetch(`${BASE}/files/${fileName}`, { headers: { Accept: 'text/html,application/xhtml+xml', 'User-Agent': CHROME } });
+  const html = await page.text();
+  const version = /\?stream=1&v=([0-9a-f]{8})/.exec(html);
+  assert.ok(version, 'the watch page must version its stream URL so an immutable edge entry cannot outlive the variant');
+
+  // Same file, same variant -> same version (no cache churn on every render).
+  const again = await fetch(`${BASE}/files/${fileName}`, { headers: { Accept: 'text/html,application/xhtml+xml', 'User-Agent': CHROME } });
+  assert.match(await again.text(), new RegExp(`v=${version[1]}`));
+
+  // The validator carries the same identity.
+  const media = await fetch(`${BASE}/files/${fileName}?stream=1&v=${version[1]}`, { headers: { Accept: '*/*' } });
+  assert.equal(media.status, 200);
+  assert.match(media.headers.get('etag') || '', new RegExp(version[1]));
+});
+
 test('identical range requests keep returning the same bytes', async () => {
   const range = { Accept: '*/*', Range: 'bytes=0-1023' };
   const first = await fetch(`${BASE}/files/${fileName}?stream=1`, { headers: range });

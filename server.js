@@ -459,7 +459,10 @@ app.get('/api/dashboard', asyncRoute(async (req, res) => {
       mime: file.mime,
       size: file.size,
       uploadedAt: file.uploaded_at,
+      // `url` is the shareable link (a watch page in a browser); `streamUrl`
+      // is the versioned byte URL the player should actually play.
       url: publicUrl(req, `/files/${file.name}`),
+      streamUrl: publicUrl(req, `/files/${file.name}?stream=1&v=${mediaVersion(file)}`),
       renditions: renditionUrls(req, file),
     })),
     albums,
@@ -478,6 +481,7 @@ app.get('/api/albums/:short', asyncRoute(async (req, res) => {
       mime: file.mime,
       size: file.size,
       url: publicUrl(req, `/files/${file.name}`),
+      streamUrl: publicUrl(req, `/files/${file.name}?stream=1&v=${mediaVersion(file)}`),
       renditions: renditionUrls(req, file),
     })),
   });
@@ -673,23 +677,38 @@ function isWatchPageRequest(req, row) {
   return true;
 }
 
+// Immutable cache entries need an immutable URL. A file's bytes stay the same
+// under a name, but the *served variant* changes once the transcoder finishes:
+// the same `?stream=1` URL switches from the original QuickTime/HEIC bytes to
+// the MP4 derivative. Every cache layer here (edge rule, browser, service
+// worker) is told the response is `immutable`, so that switch would leave
+// viewers on stale bytes for up to a year.
+//
+// Versioning the URL with the object the row currently resolves to makes the
+// switch a cache miss instead: new derivative, new URL, new cache entry.
+function mediaVersion(row) {
+  const identity = `${row.preview_key || row.object_key || ''}:${row.size}:${row.preview_status || ''}`;
+  return crypto.createHash('sha1').update(identity).digest('hex').slice(0, 8);
+}
+
 // Ladder renditions with player-ready URLs (highest first), for the
 // dashboard/album APIs and the watch page quality selector.
 function renditionUrls(req, row) {
   try {
     const list = JSON.parse(row.preview_renditions || '[]');
     if (!Array.isArray(list)) return [];
+    const version = mediaVersion(row);
     return list
       .filter(r => Number(r.height) > 0)
       .sort((a, b) => b.height - a.height)
-      .map(r => ({ height: r.height, url: publicUrl(req, `/files/${row.name}?stream=1&q=${r.height}`) }));
+      .map(r => ({ height: r.height, url: publicUrl(req, `/files/${row.name}?stream=1&q=${r.height}&v=${version}`) }));
   } catch { return []; }
 }
 
 function sendWatchPage(req, res, row) {
   const kind = mediaKindOf(row);
   const title = escHtml(row.original_name || row.name);
-  const streamUrl = `/files/${encodeURIComponent(row.name)}?stream=1`;
+  const streamUrl = `/files/${encodeURIComponent(row.name)}?stream=1&v=${mediaVersion(row)}`;
   const renditions = kind === 'video' ? renditionUrls(req, row) : [];
   const media = kind === 'video'
     ? (renditions.length > 1
@@ -760,7 +779,9 @@ async function serveFile(req, res) {
   // File names are immutable, so this validator never goes stale for a live
   // file. A conditional GET becomes a 304 the browser answers from its own
   // cache instead of re-asking the origin for a body it already has.
-  const etag = `"${row.name}.${Number(row.size) || 0}.${Number(row.expires_at) || 0}"`;
+  // The version is part of the validator: when the transcoder swaps the bytes
+  // under this name, a conditional GET must not answer 304 for the old ones.
+  const etag = `"${row.name}.${Number(row.size) || 0}.${mediaVersion(row)}"`;
   res.setHeader('ETag', etag);
   res.setHeader('Accept-Ranges', 'bytes');
   if (req.method === 'GET' && !req.headers.range && req.headers['if-none-match'] === etag) {

@@ -189,6 +189,36 @@ Browser, against `https://mew-pocket.de5.net` with the network set to **offline*
 after one prefetch: `readyState 4`, `currentTime 0.9 s`, `networkState 1` (idle),
 no media error — the clip plays with no connection at all.
 
+## Measured on production
+
+`curl` for the first 512 KiB of a 15 MB / 720p MP4, and the browser's own
+timings for the same clip:
+
+| measurement | cold (purged) | warm (edge HIT) |
+| --- | --- | --- |
+| TTFB, `Range: bytes=0-524287` | 0.72 – 1.42 s | 0.33 – 0.39 s |
+| TTFB, mid-file seek | 0.65 s | 0.33 s |
+| time to first frame (`loadeddata`) | 490 ms | **29 ms** |
+| seek to 22 s, time to resume | – | 180 ms |
+| stalls in 6 s of playback | 0 | 0 |
+
+The 17x first-frame difference is the cache rule doing its job: the second
+viewer (and every seek after the first) never leaves the edge.
+
+## Versioned URLs (why `&v=` is in the query)
+
+Every cache layer is told the bytes are `immutable`, but the *variant* served
+under a name changes when the transcoder finishes: `/files/x?stream=1` switches
+from the original QuickTime/HEIC bytes to the MP4 derivative. With an
+`immutable` response that switch would leave viewers on stale bytes for a year,
+and a conditional GET would answer `304` for the wrong body.
+
+So media URLs carry `v=<8 hex>` — a hash of the object the row currently
+resolves to (`preview_key` / `object_key`, size, `preview_status`) — and the
+ETag carries the same identity. A finished derivative is a new URL and a new
+cache entry, not a stale hit. `/api/dashboard` and `/api/albums/<short>` expose
+`streamUrl` (versioned, for playback) next to `url` (stable, for sharing).
+
 ## Purging
 
 A delete purges automatically. `src/edgePurge.js` builds every cached URL for
