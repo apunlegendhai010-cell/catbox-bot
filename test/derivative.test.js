@@ -45,10 +45,19 @@ test('oversize originals are not planned', () => {
 test('video ffmpeg args produce a faststart H.264 MP4 preserving up to 4K', () => {
   const args = buildFfmpegArgs('video', 'in.mov', 'out.mp4');
   assert.ok(args.includes('libx264'));
-  assert.ok(args.includes('ultrafast'));
+  // veryfast (not ultrafast): keeps CABAC/deblocking/B-frames for quality.
+  assert.ok(args.includes('veryfast'));
+  assert.ok(args.includes('20'));
+  assert.ok(args.includes('high'));
   assert.ok(args.includes('+faststart'));
-  assert.ok(args.includes("scale='min(3840,iw)':-2"));
+  assert.ok(args.join(' ').includes("scale='min(3840,iw)':-2:flags=lanczos"));
   assert.equal(args[args.length - 1], 'out.mp4');
+});
+
+test('tonemap option converts HDR to SDR bt709', () => {
+  const args = buildFfmpegArgs('video', 'in.mov', 'out.mp4', { tonemap: true });
+  assert.ok(args.join(' ').includes('tonemap=tonemap=mobius'));
+  assert.ok(args.includes('bt709'));
 });
 
 test('remux args stream-copy the video without filters', () => {

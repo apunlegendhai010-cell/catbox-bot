@@ -9,7 +9,7 @@
 //   1. downloads the original object (stall-guarded),
 //   2. converts it with ffmpeg — remux-only when the video is already
 //      H.264 (bitstream copy, audio transcoded only if needed), otherwise
-//      hardware encode when available, else ultrafast software encode,
+//      hardware encode when available, else quality software encode,
 //   3. uploads the derivative next to the original in the same bucket,
 //   4. reports back so the caller can mark the row ready.
 // Serving prefers the derivative once ready; the original object is kept
@@ -64,15 +64,21 @@ function renditionKeyFor(primaryKey, height) {
 }
 
 // One ffmpeg invocation, one decode, N scaled encodes (split filter).
-function buildLadderArgs(input, outputs, { copyAudio = false } = {}) {
+function buildLadderArgs(input, outputs, { copyAudio = false, tonemap = false, fps } = {}) {
   const splits = outputs.map((_, i) => `[f${i}]`).join('');
-  const filters = outputs.map((out, i) => `[f${i}]scale=-2:${out.height}[v${i}]`).join(';');
+  const prefix = tonemap ? 'tonemap=tonemap=mobius:desat=0,' : '';
+  const filters = outputs
+    .map((out, i) => `[f${i}]${prefix}scale=-2:${out.height}:flags=lanczos,setsar=1[v${i}]`)
+    .join(';');
   const args = ['-y', '-i', input, '-filter_complex', `[0:v]split=${outputs.length}${splits};${filters}`];
   outputs.forEach((out, i) => {
-    const crf = out.height <= 480 ? '26' : '23';
-    args.push('-map', `[v${i}]`, '-map', '0:a?', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', crf);
+    const crf = out.height <= 480 ? '22' : out.height <= 720 ? '20' : '19';
+    const preset = out.height < 720 ? 'superfast' : 'veryfast';
+    args.push('-map', `[v${i}]`, '-map', '0:a?', '-c:v', 'libx264', '-preset', preset, '-crf', crf, '-profile:v', 'high');
+    if (fps) args.push('-g', String(Math.max(1, Math.round(fps * 2))));
     if (copyAudio) args.push('-c:a', 'copy');
-    else args.push('-c:a', 'aac', '-b:a', '96k');
+    else args.push('-c:a', 'aac', '-b:a', '128k', '-ar', '48000');
+    if (tonemap) args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv');
     args.push('-movflags', '+faststart', out.path);
   });
   return args;
@@ -80,7 +86,10 @@ function buildLadderArgs(input, outputs, { copyAudio = false } = {}) {
 
 const HW_ENCODERS = ['h264_nvenc', 'h264_qsv', 'h264_amf'];
 
-function buildFfmpegArgs(kind, input, output, { encoder = 'libx264', hwaccel = false, copyAudio = false } = {}) {
+function buildFfmpegArgs(kind, input, output, {
+  encoder = 'libx264', hwaccel = false, copyAudio = false,
+  preset = 'veryfast', crf = '20', tonemap = false, fps,
+} = {}) {
   if (kind === 'image') return ['-y', '-i', input, '-q:v', '3', output];
   const args = [];
   if (hwaccel) args.push('-hwaccel', 'd3d11va');
@@ -88,20 +97,32 @@ function buildFfmpegArgs(kind, input, output, { encoder = 'libx264', hwaccel = f
   if (encoder === 'remux') {
     // Bitstream copy: no decode/encode at all, just a container change.
     args.push('-c:v', 'copy');
+  } else if (encoder === 'libx264') {
+    // Software path: lanczos downscale, optional HDR->SDR tonemap, High
+    // Profile + CABAC (both lost under ultrafast) for quality/compat.
+    const chain = [];
+    if (tonemap) chain.push('tonemap=tonemap=mobius:desat=0');
+    chain.push("scale='min(3840,iw)':-2:flags=lanczos", 'setsar=1', 'format=yuv420p');
+    args.push('-vf', chain.join(','), '-c:v', 'libx264', '-preset', preset, '-crf', crf, '-profile:v', 'high');
+    if (fps) args.push('-g', String(Math.max(1, Math.round(fps * 2))));
   } else {
-    args.push('-vf', "scale='min(3840,iw)':-2");
+    args.push('-vf', "scale='min(3840,iw)':-2:flags=lanczos,setsar=1");
     if (encoder === 'h264_nvenc') {
-      args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23', '-pix_fmt', 'yuv420p');
+      args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '19', '-profile:v', 'high', '-pix_fmt', 'yuv420p');
     } else if (encoder === 'h264_qsv') {
-      args.push('-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '23');
+      args.push('-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '20', '-profile:v', 'high');
     } else if (encoder === 'h264_amf') {
-      args.push('-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cqp', '-qp', '23');
+      args.push('-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cqp', '-qp', '20', '-profile:v', 'high');
     } else {
-      args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-pix_fmt', 'yuv420p');
+      args.push('-c:v', 'libx264', '-preset', preset, '-crf', crf, '-profile:v', 'high');
     }
+    if (fps) args.push('-g', String(Math.max(1, Math.round(fps * 2))));
   }
   if (copyAudio) args.push('-c:a', 'copy');
-  else args.push('-c:a', 'aac', '-b:a', '128k');
+  else args.push('-c:a', 'aac', '-b:a', '160k', '-ar', '48000');
+  if (tonemap && encoder === 'libx264') {
+    args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv');
+  }
   args.push('-movflags', '+faststart', output);
   return args;
 }
@@ -148,7 +169,7 @@ function probeMedia(input) {
   return new Promise(resolve => {
     const child = spawn(ffprobePath(), [
       '-v', 'error',
-      '-show_entries', 'stream=codec_type,codec_name,width,height:format=duration',
+      '-show_entries', 'stream=codec_type,codec_name,width,height,avg_frame_rate,color_space,color_transfer,color_primaries:format=duration',
       '-of', 'json', input,
     ], { stdio: ['ignore', 'pipe', 'ignore'] });
     const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(null); }, 60 * 1000);
@@ -161,12 +182,25 @@ function probeMedia(input) {
         const parsed = JSON.parse(out);
         const streams = (parsed.streams || []).map(s => ({
           type: s.codec_type, codec: s.codec_name, width: s.width, height: s.height,
+          frameRate: s.avg_frame_rate, colorSpace: s.color_space,
+          colorTransfer: s.color_transfer, colorPrimaries: s.color_primaries,
         }));
         const video = streams.find(s => s.type === 'video');
+        let fps = null;
+        if (video && video.frameRate) {
+          const [num, den] = String(video.frameRate).split('/').map(Number);
+          if (num > 0 && den > 0) fps = num / den;
+        }
+        const transfer = video && video.colorTransfer ? String(video.colorTransfer) : '';
+        const space = video && video.colorSpace ? String(video.colorSpace) : '';
+        const isHdr = ['smpte2084', 'arib-std-b67', 'bt2020_10', 'bt2020_12'].includes(transfer)
+          || space === 'bt2020nc' || space === 'bt2020c';
         resolve({
           videoCodec: video ? video.codec : null,
           width: video ? video.width : null,
           height: video ? video.height : null,
+          fps,
+          isHdr,
           duration: parsed.format && Number(parsed.format.duration) || null,
           audioCodecs: streams.filter(s => s.type === 'audio').map(s => s.codec),
         });
@@ -217,7 +251,7 @@ function attemptBudgetMs(sizeBytes, msPerMb, minMs, maxMs) {
 //      when it is not already AAC/MP3. Seconds, lossless video.
 //   2. Hardware encode (NVENC/QSV/AMF) when the ffmpeg build offers it and
 //      the machine has the GPU; failure falls through automatically.
-//   3. Software libx264 ultrafast (4K sources keep their resolution).
+//   3. Software libx264 veryfast (superfast above 1080p; 4K kept).
 async function transcodeVideo(input, output, sizeBytes, probe) {
   const meta = probe || await probeMedia(input).catch(() => null);
   const copyAudio = Boolean(meta && meta.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
@@ -231,14 +265,24 @@ async function transcodeVideo(input, output, sizeBytes, probe) {
   if (preferred !== 'libx264') {
     attempts.push({
       label: preferred,
-      args: buildFfmpegArgs('video', input, output, { encoder: preferred, hwaccel: true, copyAudio }),
+      args: buildFfmpegArgs('video', input, output, { encoder: preferred, hwaccel: true, copyAudio, fps: meta && meta.fps }),
       timeoutMs: attemptBudgetMs(sizeBytes, 2000, 5 * MINUTE, 30 * MINUTE),
     });
   }
   attempts.push({
     label: 'libx264',
-    args: buildFfmpegArgs('video', input, output, { encoder: 'libx264', copyAudio }),
-    timeoutMs: attemptBudgetMs(sizeBytes, 4000, 5 * MINUTE, 45 * MINUTE),
+    args: buildFfmpegArgs('video', input, output, {
+      encoder: 'libx264',
+      copyAudio,
+      // Quality over raw speed on the software path: veryfast keeps CABAC,
+      // deblocking and 8x8 transforms that ultrafast discards. Sources
+      // above 1080p drop one notch to bound encode time.
+      preset: meta && meta.height > 1080 ? 'superfast' : 'veryfast',
+      crf: '20',
+      tonemap: Boolean(meta && meta.isHdr),
+      fps: meta && meta.fps,
+    }),
+    timeoutMs: attemptBudgetMs(sizeBytes, 9000, 5 * MINUTE, 60 * MINUTE),
   });
   let lastErr = null;
   for (const attempt of attempts) {
@@ -342,8 +386,12 @@ async function buildAdditionalRenditions({ account, job, input, inputBytes, prob
   const copyAudio = Boolean(probe && probe.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
   const outputs = heights.map(h => ({ height: h, path: path.join(dir, `out-${h}.mp4`) }));
   await runFfmpegArgs(
-    buildLadderArgs(input, outputs, { copyAudio }),
-    attemptBudgetMs(inputBytes, 6000, 2 * MINUTE, 45 * MINUTE),
+    buildLadderArgs(input, outputs, {
+      copyAudio,
+      tonemap: Boolean(probe && probe.isHdr),
+      fps: probe && probe.fps,
+    }),
+    attemptBudgetMs(inputBytes, 10000, 5 * MINUTE, 60 * MINUTE),
   );
   const uploaded = [];
   for (const out of outputs) {
