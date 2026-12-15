@@ -746,6 +746,28 @@ ${media}
 </main>
 <script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
 <script>
+// Start on the rendition that fits this connection instead of always the
+// highest: reorder the <source> elements before the browser picks one. The
+// quality menu still lists every rendition.
+(function(){
+  var video=document.querySelector('video.plyr-player');
+  if(!video)return;
+  var sources=[].slice.call(video.querySelectorAll('source'));
+  if(sources.length<2)return;
+  var conn=navigator.connection||{};
+  var type=String(conn.effectiveType||'');
+  var screenH=(window.innerHeight||0)*(window.devicePixelRatio||1);
+  var target;
+  if(conn.saveData||type==='slow-2g'||type==='2g')target=360;
+  else if(type==='3g')target=720;
+  else target=screenH>=1600?1440:screenH>=900?1080:720;
+  sources.sort(function(a,b){
+    var da=Math.abs((Number(a.getAttribute('size'))||0)-target);
+    var db=Math.abs((Number(b.getAttribute('size'))||0)-target);
+    return da!==db?da-db:(Number(a.getAttribute('size'))||0)-(Number(b.getAttribute('size'))||0);
+  });
+  sources.forEach(function(source){video.appendChild(source);});
+})();
 if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js',{scope:'/'}).catch(function(){});}
 document.addEventListener('DOMContentLoaded',function(){
   if(!window.Plyr)return;

@@ -114,6 +114,42 @@ runner sessions harmless.
   either the watch page or the bytes). `?stream=1`, `?q=` and `?original=1` are
   deterministic media, so their cache entries are shared.
 
+## Every video upload is made streamable — `src/derivative.js`
+
+A `206` from a fast cache still cannot help a file the browser refuses to start:
+if the `moov` index sits after the media data (what most editors export), the
+browser must download the **whole object** before the first frame. That is the
+one buffering cause a CDN cannot fix.
+
+Until now only `.mov` uploads were inspected, so a plain `.mp4` — the most
+common upload — was served exactly as delivered. Now every video is inspected
+and, when needed, repaired:
+
+| what the file is | what happens |
+| --- | --- |
+| faststart MP4 ≤ 120 MiB | **nothing** — no download, no encode (one 64 KiB range read decides) |
+| faststart MP4 > 120 MiB | **ladder only** — the original keeps serving; a 360p/720p/… ladder is added for slow links. No duplicate of a large object |
+| MP4 with `moov` at the end | **remux + ladder** — `-c copy -movflags +faststart` (seconds, lossless), plus the ladder |
+| `.mov` / HEIC | unchanged (already handled by the existing derivative path) |
+| MP4 < 8 MiB | not planned: a clip that small cannot buffer |
+
+Details that matter:
+
+- **Detection is free.** `readSourceHead()` fetches the first 64 KiB and
+  `moovBeforeMdat()` walks the top-level boxes; `mdat` before `moov` means the
+  file is not streamable. 64-bit box sizes and EOF-spanning boxes are handled,
+  and anything inconclusive falls back to a full inspection.
+- **The derivative never overwrites the upload.** For an MP4 source the new
+  object is `<name>.preview.mp4` (previously the key would have collided), and
+  the ladder is `<name>.preview.<height>p.mp4`.
+- **A skip is terminal.** Rows are marked `skipped`, not left `pending`, because
+  the boot sweep re-queues every `pending` row — otherwise an already-fine file
+  would be re-examined at every session forever.
+- **The player starts on the right rendition.** The `<source>` list is ordered by
+  `navigator.connection` (`saveData`/2g → 360p, 3g → 720p, otherwise by display
+  size), so a phone does not open with 1440p while a desktop does not degrade to
+  360p. The quality menu still lists everything.
+
 ## Cloudflare setup (applied)
 
 The zone has one Cache Rule, created with the Rulesets API:

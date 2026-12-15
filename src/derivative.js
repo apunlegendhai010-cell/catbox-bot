@@ -26,6 +26,18 @@ const { config } = require('./config');
 
 const MINUTE = 60 * 1000;
 
+// A plain <video> can only start playing once the browser has the `moov` atom.
+// When an upload puts it at the end of the file, the browser must pull the whole
+// object first — which is indistinguishable from "it never starts". So an MP4
+// gets the same treatment QuickTime files always got: inspect it, remux to
+// faststart, and build the ladder. Small MP4s are left alone (a 2 MiB clip
+// cannot buffer).
+const MP4_PLAN_MIN_BYTES = 8 * 1024 * 1024;
+
+// Above this size a faststart MP4 is still laddered: it is probably long or
+// high-bitrate, and that is exactly the file that stalls on a phone.
+const FASTSTART_SKIP_BYTES = 120 * 1024 * 1024;
+
 function derivativePlan({ mime, originalName, size, expiresAt } = {}) {
   if (!config.large.derivativesEnabled) return null;
   if (!Number.isFinite(size) || size <= 0 || size > config.large.derivativeMaxBytes) return null;
@@ -35,7 +47,11 @@ function derivativePlan({ mime, originalName, size, expiresAt } = {}) {
   const type = String(mime || '').toLowerCase();
   const ext = name.includes('.') ? name.split('.').pop() : '';
   if (ext === 'mov' || type === 'video/quicktime') {
-    return { kind: 'video', previewMime: 'video/mp4', previewExt: 'mp4' };
+    return { kind: 'video', container: 'mov', previewMime: 'video/mp4', previewExt: 'mp4' };
+  }
+  if (ext === 'mp4' || ext === 'm4v' || type === 'video/mp4' || type === 'video/x-m4v') {
+    if (size < MP4_PLAN_MIN_BYTES) return null;
+    return { kind: 'video', container: 'mp4', previewMime: 'video/mp4', previewExt: 'mp4' };
   }
   if (ext === 'heic' || ext === 'heif' || type.includes('heic') || type.includes('heif')) {
     return { kind: 'image', previewMime: 'image/jpeg', previewExt: 'jpg' };
@@ -45,9 +61,13 @@ function derivativePlan({ mime, originalName, size, expiresAt } = {}) {
 
 function previewKeyFor(key, plan) {
   const clean = String(key || '');
-  return /\.[a-z0-9]{1,8}$/i.test(clean)
-    ? clean.replace(/\.[a-z0-9]{1,8}$/i, `.${plan.previewExt}`)
-    : `${clean}.${plan.previewExt}`;
+  if (!/\.[a-z0-9]{1,8}$/i.test(clean)) return `${clean}.${plan.previewExt}`;
+  const next = clean.replace(/\.[a-z0-9]{1,8}$/i, `.${plan.previewExt}`);
+  // An MP4 source already ends in .mp4: the derivative must be a NEW object,
+  // never an overwrite of the bytes the user uploaded.
+  return next === clean
+    ? clean.replace(/\.[a-z0-9]{1,8}$/i, `.preview.${plan.previewExt}`)
+    : next;
 }
 
 // Additional ladder renditions below the source height. The primary
@@ -402,6 +422,59 @@ async function buildAdditionalRenditions({ account, job, input, inputBytes, prob
   return uploaded;
 }
 
+// Read the first bytes of the stored object without downloading it.
+async function readSourceHead(account, key, length = 64 * 1024) {
+  let url;
+  let headers = {};
+  if (account.visibility === 'public') {
+    url = account.publicUrl(key);
+  } else {
+    const signed = account.signedGetRequest(key);
+    url = signed.url;
+    headers = signed.headers;
+  }
+  const res = await fetch(url, {
+    // A signed header request is bound to its own Range; never add a second.
+    headers: Object.keys(headers).some(n => n.toLowerCase() === 'range')
+      ? headers
+      : { ...headers, range: `bytes=0-${length - 1}` },
+    signal: AbortSignal.timeout(30 * 1000),
+  });
+  if (!res.ok && res.status !== 206) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+  return Buffer.from(await res.arrayBuffer());
+}
+
+// Where does `moov` sit relative to `mdat`? That single fact decides whether a
+// browser can start playing after the first kilobyte or must fetch the whole
+// file first.
+//
+//   true  - moov before mdat: streams from byte 0
+//   false - mdat first: the index is at the end, playback waits for the file
+//   null  - not determinable from this window (caller falls back to encoding)
+function moovBeforeMdat(buffer) {
+  let offset = 0;
+  while (offset + 8 <= buffer.length) {
+    const size = buffer.readUInt32BE(offset);
+    const type = buffer.toString('latin1', offset + 4, offset + 8);
+    if (type === 'moov') return true;
+    if (type === 'mdat' || type === 'moof') return false;
+    let boxSize = size;
+    let headerSize = 8;
+    if (size === 1) {
+      if (offset + 16 > buffer.length) return null;
+      boxSize = Number(buffer.readBigUInt64BE(offset + 8));
+      headerSize = 16;
+    }
+    if (size === 0) return null; // "to end of file": nothing readable after it
+    if (!Number.isFinite(boxSize) || boxSize < headerSize) return null;
+    offset += boxSize;
+  }
+  return null;
+}
+
 async function deriveOnce(job) {
   const { account, key, plan } = job;
   if (!(await hasFfmpeg())) {
@@ -412,6 +485,18 @@ async function deriveOnce(job) {
   const previewKey = previewKeyFor(key, plan);
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'catbox-deriv-'));
   try {
+    // Decide before paying for a download. A faststart MP4 of moderate size is
+    // already what a player wants: no remux, no ladder, no bandwidth.
+    let faststart = null;
+    if (plan.container === 'mp4') {
+      const head = await readSourceHead(account, key).catch(() => null);
+      faststart = head ? moovBeforeMdat(head) : null;
+      const sourceSize = Number(job.size) || 0;
+      if (faststart === true && sourceSize > 0 && sourceSize <= FASTSTART_SKIP_BYTES) {
+        return { skip: true, reason: 'already-streamable' };
+      }
+    }
+
     const input = path.join(dir, plan.kind === 'video' ? 'source.mov' : 'source.heic');
     const output = path.join(dir, `out.${plan.previewExt}`);
     await download(account, key, input);
@@ -419,6 +504,29 @@ async function deriveOnce(job) {
     if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
     let mode;
     let probe = null;
+    if (plan.kind === 'video' && faststart === true) {
+      // Already streamable, just large: build the ladder and keep the original
+      // bytes. A remux here would duplicate a multi-hundred-megabyte object for
+      // no player-visible gain.
+      probe = await probeMedia(input).catch(() => null);
+      let renditions = [];
+      try {
+        renditions = await buildAdditionalRenditions({ account, job, input, inputBytes, probe, previewKey, dir });
+      } catch (err) {
+        console.warn(`[derivative] ladder for ${job.name || key} failed: ${err.message}`);
+      }
+      if (!renditions.length) return { skip: true, reason: 'already-streamable' };
+      renditions.sort((a, b) => (b.height || 0) - (a.height || 0));
+      const total = renditions.reduce((sum, r) => sum + (Number(r.size) || 0), 0);
+      return {
+        previewKey: null,
+        previewMime: null,
+        previewUrl: null,
+        previewSize: total,
+        renditions,
+        mode: 'ladder-only',
+      };
+    }
     if (plan.kind === 'video') {
       probe = await probeMedia(input).catch(() => null);
       mode = await transcodeVideo(input, output, inputBytes, probe);
@@ -464,7 +572,14 @@ async function pump() {
       const job = queue.shift();
       try {
         const result = await deriveOnce(job);
-        if (job.onReady) await job.onReady(result);
+        if (result && result.skip) {
+          // Terminal, not retryable: without this the boot-time sweep would
+          // re-queue the same already-fine file on every session forever.
+          console.log(`[derivative] ${job.name || job.key} needs no work (${result.reason})`);
+          if (job.onSkip) await job.onSkip(result);
+        } else if (job.onReady) {
+          await job.onReady(result);
+        }
       } catch (err) {
         // Missing ffmpeg is an environment gap, not a file failure: leave the
         // row pending so a later session (with ffmpeg) retries it.
@@ -489,4 +604,7 @@ function enqueueDerive(job) {
 module.exports = {
   derivativePlan, previewKeyFor, buildFfmpegArgs, enqueueDerive, hasFfmpeg,
   probeMedia, detectVideoEncoder, ladderHeights, renditionKeyFor, buildLadderArgs,
+  moovBeforeMdat, readSourceHead, MP4_PLAN_MIN_BYTES, FASTSTART_SKIP_BYTES,
+  // Exported for the integration test that pins the "no work needed" decision.
+  deriveOnce,
 };

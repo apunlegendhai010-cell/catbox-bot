@@ -842,6 +842,26 @@
     if (mime.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/.test(name)) return 'video';
     return 'file';
   }
+  // Which rendition should the player start with? A phone on 3G cannot fill a
+  // 1080p pipeline, and the quality menu still lets the viewer override. Order
+  // by distance to a target height derived from the connection and the display.
+  function preferredRenditions(list) {
+    if (!Array.isArray(list) || list.length < 2) return list || [];
+    const conn = navigator.connection || {};
+    const type = String(conn.effectiveType || '');
+    const screenHeight = (window.innerHeight || 0) * (window.devicePixelRatio || 1);
+    let target;
+    if (conn.saveData || type === 'slow-2g' || type === '2g') target = 360;
+    else if (type === '3g') target = 720;
+    else target = screenHeight >= 1600 ? 1440 : screenHeight >= 900 ? 1080 : 720;
+    return [...list].sort((a, b) => {
+      const da = Math.abs((Number(a.height) || 0) - target);
+      const db = Math.abs((Number(b.height) || 0) - target);
+      if (da !== db) return da - db;
+      return (Number(a.height) || 0) - (Number(b.height) || 0);
+    });
+  }
+
   function mediaPreview(file, { controls = false } = {}) {
     const kind = mediaKind(file);
     // Videos read metadata from the byte URL (versioned), images from the share
@@ -936,7 +956,7 @@
     closeMediaPlayer();
     const wrap = document.createElement('div');
     wrap.className = 'media-modal';
-    wrap.innerHTML = `<div class="media-modal-backdrop" data-close></div><figure class="media-modal-box" role="dialog" aria-modal="true" aria-label="${esc(title || 'Video player')}">${Array.isArray(file?.renditions) && file.renditions.length > 1 ? `<video class="plyr-player" controls playsinline preload="auto">${file.renditions.map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="plyr-player" controls playsinline preload="auto" src="${esc(url)}"></video>`}<figcaption><span>${esc(title || '')}</span><button type="button" class="icon-button" data-close aria-label="Close player">${icon('x', true)}</button></figcaption></figure>`;
+    wrap.innerHTML = `<div class="media-modal-backdrop" data-close></div><figure class="media-modal-box" role="dialog" aria-modal="true" aria-label="${esc(title || 'Video player')}">${Array.isArray(file?.renditions) && file.renditions.length > 1 ? `<video class="plyr-player" controls playsinline preload="auto">${preferredRenditions(file.renditions).map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="plyr-player" controls playsinline preload="auto" src="${esc(url)}"></video>`}<figcaption><span>${esc(title || '')}</span><button type="button" class="icon-button" data-close aria-label="Close player">${icon('x', true)}</button></figcaption></figure>`;
     document.body.appendChild(wrap);
     document.body.style.overflow = 'hidden';
     const video = wrap.querySelector('video');
@@ -1665,7 +1685,7 @@
       if (!response.ok) { const body = (await response.text()).trim(); throw new Error(response.status === 404 ? 'This album may have moved, or the link might be mistyped.' : (friendlyServerMessage(body, response) || 'This album may have moved, or the link might be mistyped.')); }
       let data; try { data = await response.json(); } catch { throw new Error(UNEXPECTED_RESPONSE_MESSAGE); }
       document.title = `${data.album.title} · MewPocket`;
-      app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div></section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file">${mediaKind(file) === 'video' ? `${Array.isArray(file.renditions) && file.renditions.length > 1 ? `<video class="album-image plyr-player" controls playsinline preload="metadata">${file.renditions.map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="album-image plyr-player" src="${esc(file.streamUrl || file.url)}" controls playsinline preload="metadata"></video>`}<p class="album-caption"><a href="${esc(file.url)}" target="_blank" rel="noopener">${esc(file.originalName)}</a><span class="album-duration" data-duration hidden></span></p>` : `<a href="${esc(file.url)}" target="_blank" rel="noopener">${mediaKind(file) === 'image' ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a>`}</article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
+      app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div></section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file">${mediaKind(file) === 'video' ? `${Array.isArray(file.renditions) && file.renditions.length > 1 ? `<video class="album-image plyr-player" controls playsinline preload="metadata">${preferredRenditions(file.renditions).map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="album-image plyr-player" src="${esc(file.streamUrl || file.url)}" controls playsinline preload="metadata"></video>`}<p class="album-caption"><a href="${esc(file.url)}" target="_blank" rel="noopener">${esc(file.originalName)}</a><span class="album-duration" data-duration hidden></span></p>` : `<a href="${esc(file.url)}" target="_blank" rel="noopener">${mediaKind(file) === 'image' ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a>`}</article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
       syncRenderedTheme();
       initVideoPlayers(app);
       fitCardMedia(app);

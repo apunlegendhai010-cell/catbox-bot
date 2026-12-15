@@ -91,7 +91,7 @@ function register(app) {
     const plan = derivativePlan({ mime, originalName, size, expiresAt });
     if (!plan) return false;
     enqueueDerive({
-      account, key, name, plan,
+      account, key, name, plan, size,
       // A file deleted/expired while its derivative was rendering must not
       // leave an orphan object behind.
       stillExists: async () => {
@@ -106,6 +106,14 @@ function register(app) {
         } catch (err) {
           console.error('derivative save failed:', err);
         }
+      },
+      // The inspector found nothing to fix (already faststart and small enough
+      // to stream). Mark it terminal so the boot sweep does not retry it.
+      onSkip: async () => {
+        try {
+          await db.setFilePreview(name, { status: 'skipped' });
+          await mediaCache.invalidate(name);
+        } catch { /* best-effort */ }
       },
       onFail: async () => {
         try {
