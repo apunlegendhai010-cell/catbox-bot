@@ -810,6 +810,7 @@ async function proxyBytes(sourceUrl, req, res, mime, expiresAt, extraHeaders = n
   }
   if (!res.getHeader('content-type')) res.type(mime || 'application/octet-stream');
   res.setHeader('Cache-Control', cacheControl || fileCacheControl(expiresAt));
+  res.setHeader('Vary', 'Accept');
   res.status(upstream.status);
 
   if (req.method === 'HEAD' || !upstream.body) {
