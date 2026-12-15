@@ -183,3 +183,28 @@ test('mediaPaths stays versioned and encoded', () => {
   assert.equal(paths.length, 1);
   assert.match(paths[0], /^\/files\/a%20b\.mp4\?stream=1&v=[0-9a-f]{8}$/);
 });
+
+test('the warm queue is bounded, so a thousand-file burst cannot pile up', () => {
+  assert.equal(edgeWarm.canQueue(0, 32), true);
+  assert.equal(edgeWarm.canQueue(31, 32), true);
+  assert.equal(edgeWarm.canQueue(32, 32), false);
+  assert.equal(edgeWarm.canQueue(999, 32), false);
+  const saved = process.env.EDGE_WARM_QUEUE_MAX;
+  try {
+    process.env.EDGE_WARM_QUEUE_MAX = '4';
+    assert.equal(edgeWarm.queueMax(), 4);
+    delete process.env.EDGE_WARM_QUEUE_MAX;
+    assert.equal(edgeWarm.queueMax(), 32);
+  } finally {
+    if (saved === undefined) delete process.env.EDGE_WARM_QUEUE_MAX;
+    else process.env.EDGE_WARM_QUEUE_MAX = saved;
+  }
+});
+
+test('the stats endpoint exposes queue depth for capacity checks', () => {
+  const stats = edgeWarm.stats();
+  assert.equal(typeof stats.queued, 'number');
+  assert.equal(typeof stats.active, 'number');
+  assert.equal(typeof stats.dropped, 'number');
+  assert.ok(stats.max > 0);
+});

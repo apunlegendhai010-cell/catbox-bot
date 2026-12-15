@@ -150,6 +150,39 @@ Details that matter:
   size), so a phone does not open with 1440p while a desktop does not degrade to
   360p. The quality menu still lists everything.
 
+## Capacity: 1000 uploads at once
+
+What a burst of 1000 × 20 MiB uploads actually asks of the box, and which parts
+are bounded:
+
+| stage | 1000-upload burst | bounded by |
+| --- | --- | --- |
+| ingress | ~20 GB through 3 tunnel connectors | `MAX_FILE_SIZE` (20 MiB), `UPLOAD_MAX_PER_MIN` per IP |
+| disk staging | ~19.5 GiB peak on `D:` | released as soon as Discord confirms |
+| Discord message creates | ≥ ~200 s floor (rate limit per channel) | bot fleet + 429 journal (pre-existing backpressure) |
+| **derivative queue** | **capped at 24 pending** (MP4 only) | `DERIVATIVE_QUEUE_MAX` |
+| **edge warm-up** | 2 in flight, **32 queued**, rest dropped | `EDGE_WARM_QUEUE_MAX`, `EDGE_WARM_BYTES` |
+| edge cache itself | free — Cloudflare absorbs repeats | Cache Rule |
+
+Two deliberate policies:
+
+1. **Only MP4 work is droppable.** Past the cap an MP4 job is dropped and the
+   row marked `skipped`: the file already plays as delivered, it just gets no
+   ladder. A `.mov`/HEIC job is never dropped, because for those the derivative
+   *is* what makes the file playable.
+2. **A dropped warm-up is not a loss.** The first real viewer warms that file,
+   which is exactly what the Cache Rule does anyway; warming is an optimisation
+   for the first viewer, not a correctness requirement.
+
+Without the cap, the numbers are the argument: 1000 MP4 jobs on a queue that
+runs one ffmpeg at a time is 17 h at a minute each (83 h at five), and 2000 warm
+requests are ~4 GiB of self-traffic competing with the uploads themselves.
+
+Both queues are visible at `/api/metrics` (`derivative.queued`,
+`edgeWarmQueue.queued/dropped`) so saturation is measurable instead of guessed.
+Tuning knobs: `DERIVATIVE_QUEUE_MAX`, `EDGE_WARM_QUEUE_MAX`, `EDGE_WARM_BYTES`,
+`EDGE_WARM=off`.
+
 ## Cloudflare setup (applied)
 
 The zone has one Cache Rule, created with the Rulesets API:

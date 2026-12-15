@@ -564,6 +564,29 @@ async function deriveOnce(job) {
 const queue = [];
 let pumping = false;
 
+// A burst of bulk uploads must not turn into a multi-day encode backlog. Each
+// MP4 job costs a download plus an ffmpeg pass, and this queue is sequential:
+// 1000 uploads would be ~17 hours at a minute each. Past this depth an *MP4*
+// job is dropped (the file already plays as delivered) and marked skipped.
+//
+// QuickTime and HEIC jobs are never dropped here: for those the derivative is
+// what makes the file playable at all, so they go to the queue regardless.
+const DEFAULT_MAX_PENDING = 24;
+let droppedForCapacity = 0;
+
+function maxPending() {
+  const configured = Number(process.env.DERIVATIVE_QUEUE_MAX);
+  return Number.isFinite(configured) && configured >= 0 ? configured : DEFAULT_MAX_PENDING;
+}
+
+function canEnqueue(pending, max) {
+  return pending < max;
+}
+
+function queueDepth() {
+  return queue.length;
+}
+
 async function pump() {
   if (pumping) return;
   pumping = true;
@@ -597,8 +620,26 @@ async function pump() {
 }
 
 function enqueueDerive(job) {
+  const droppable = Boolean(job && job.plan && job.plan.container === 'mp4');
+  if (droppable && !canEnqueue(queue.length, maxPending())) {
+    droppedForCapacity += 1;
+    // Only noisy on the first drop, then every 25th: a burst would otherwise
+    // write a thousand identical lines.
+    if (droppedForCapacity === 1 || droppedForCapacity % 25 === 0) {
+      console.warn(`[derivative] queue full (${queue.length}/${maxPending()}), skipping MP4 work for ${job.name || job.key} (${droppedForCapacity} dropped)`);
+    }
+    // Terminal, so the boot-time sweep does not retry it: the original bytes
+    // are already playable, there is just no ladder for this file.
+    if (job.onSkip) {
+      Promise.resolve()
+        .then(() => job.onSkip({ reason: 'queue-full', dropped: droppedForCapacity }))
+        .catch(() => {});
+    }
+    return false;
+  }
   queue.push(job);
   void pump();
+  return true;
 }
 
 module.exports = {
@@ -607,4 +648,6 @@ module.exports = {
   moovBeforeMdat, readSourceHead, MP4_PLAN_MIN_BYTES, FASTSTART_SKIP_BYTES,
   // Exported for the integration test that pins the "no work needed" decision.
   deriveOnce,
+  // Queue visibility for /api/metrics and for the capacity rules' tests.
+  queueDepth, maxPending, canEnqueue, droppedCount: () => droppedForCapacity,
 };

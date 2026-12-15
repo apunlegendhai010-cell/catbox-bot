@@ -23,11 +23,18 @@ const MIN_FILE_BYTES = 512 * 1024;
 const MIN_LIFETIME_MS = 15 * 60 * 1000;
 const TIMEOUT_MS = 20_000;
 const MAX_CONCURRENT = 2;
+// Bounded on purpose: a thousand-file burst would otherwise queue ~2000 warm
+// requests (≈4 GiB of self-traffic) and compete with the uploads it is meant to
+// help. Anything dropped is warmed by its first real viewer instead — which is
+// exactly what the Cache Rule already does.
+const DEFAULT_QUEUE_MAX = 32;
 
 const WARMABLE = /^(video|image)\//i;
 
 let active = 0;
 const waiting = [];
+let droppedForCapacity = 0;
+let lastDropWarn = 0;
 
 function enabled() {
   return String(process.env.EDGE_WARM || 'on').toLowerCase() !== 'off';
@@ -88,6 +95,15 @@ async function warmOne(url, bytes) {
   }
 }
 
+function queueMax() {
+  const configured = Number(process.env.EDGE_WARM_QUEUE_MAX);
+  return Number.isFinite(configured) && configured >= 0 ? configured : DEFAULT_QUEUE_MAX;
+}
+
+function canQueue(waiting, max) {
+  return waiting < max;
+}
+
 function schedule(task) {
   return new Promise(resolve => {
     const run = async () => {
@@ -100,9 +116,27 @@ function schedule(task) {
         if (next) next();
       }
     };
-    if (active < MAX_CONCURRENT) void run();
-    else waiting.push(run);
+    if (active < MAX_CONCURRENT) {
+      void run();
+      return;
+    }
+    if (!canQueue(waiting.length, queueMax())) {
+      droppedForCapacity += 1;
+      // At most one line a minute: a burst must not flood the log.
+      const now = Date.now();
+      if (now - lastDropWarn > 60_000) {
+        lastDropWarn = now;
+        console.warn(`[warm] queue full (${waiting.length}), dropping warm-ups (${droppedForCapacity} dropped so far)`);
+      }
+      resolve(false);
+      return;
+    }
+    waiting.push(run);
   });
+}
+
+function stats() {
+  return { queued: waiting.length, active, dropped: droppedForCapacity, max: queueMax() };
 }
 
 async function warm(urls) {
@@ -149,4 +183,4 @@ async function warmByName(name, loadRow) {
   }
 }
 
-module.exports = { enabled, warmUrls, warmOne, warm, warmByName, bytesPerUrl };
+module.exports = { enabled, warmUrls, warmOne, warm, warmByName, bytesPerUrl, stats, canQueue, queueMax };

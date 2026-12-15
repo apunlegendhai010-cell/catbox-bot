@@ -29,6 +29,7 @@ const nodeRouting = require('./src/nodeRouting');
 const mediaCache = require('./src/mediaCache');
 const { mediaVersion } = require('./src/mediaVersion');
 const edgeWarm = require('./src/edgeWarm');
+const derivative = require('./src/derivative');
 const cache = require('./src/cache');
 const edgePurge = require('./src/edgePurge');
 
@@ -367,6 +368,8 @@ app.get('/api/metrics', asyncRoute(async (req, res) => {
     cache: cache.health(),
     edgePurge: edgePurge.configured(),
     edgeWarm: edgeWarm.enabled(),
+    edgeWarmQueue: edgeWarm.stats(),
+    derivative: { queued: derivative.queueDepth(), max: derivative.maxPending(), dropped: derivative.droppedCount() },
     jobs,
     journal,
     discord: storageStats,

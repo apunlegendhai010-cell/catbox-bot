@@ -6,6 +6,7 @@ const {
   derivativePlan, previewKeyFor, buildFfmpegArgs,
   ladderHeights, renditionKeyFor, buildLadderArgs,
   moovBeforeMdat, hasFfmpeg, MP4_PLAN_MIN_BYTES, deriveOnce,
+  canEnqueue, maxPending,
 } = require('../src/derivative');
 
 const MB = 1024 * 1024;
@@ -347,5 +348,24 @@ test('a non-faststart MP4 is remuxed to faststart and laddered (real ffmpeg)', {
   } finally {
     server.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the derivative queue admits work up to its cap and explains the cap', () => {
+  assert.equal(canEnqueue(0, 24), true);
+  assert.equal(canEnqueue(23, 24), true);
+  assert.equal(canEnqueue(24, 24), false);
+  const saved = process.env.DERIVATIVE_QUEUE_MAX;
+  try {
+    process.env.DERIVATIVE_QUEUE_MAX = '5';
+    assert.equal(maxPending(), 5);
+    delete process.env.DERIVATIVE_QUEUE_MAX;
+    assert.equal(maxPending(), 24);
+    process.env.DERIVATIVE_QUEUE_MAX = '0';
+    assert.equal(maxPending(), 0);
+    assert.equal(canEnqueue(0, maxPending()), false);
+  } finally {
+    if (saved === undefined) delete process.env.DERIVATIVE_QUEUE_MAX;
+    else process.env.DERIVATIVE_QUEUE_MAX = saved;
   }
 });
