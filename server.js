@@ -637,6 +637,82 @@ app.all('/user/api.php', spokeAuth, safeUpload, trackActiveUploads((req, res) =>
 
 const NAME_RE = /^[a-z0-9]{1,12}(\.[a-z0-9]{1,8})?$/i;
 
+const BOT_UA_RE = /(bot|crawler|spider|discord|twitter|facebookexternalhit|telegram|whatsapp|slack|linkedin|skype|embedly|pinterest)/i;
+
+function escHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function mediaKindOf(row) {
+  const mime = String(row.mime || '').toLowerCase();
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('image/')) return 'image';
+  const ext = String(row.name || '').split('.').pop().toLowerCase();
+  if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) return 'video';
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'avif', 'svg'].includes(ext)) return 'image';
+  return null;
+}
+
+// Browsers navigating straight to a media link get a watch page with the
+// Plyr player. Embed crawlers and non-HTML clients keep the direct
+// redirect/proxy delivery below (Discord unfurl depends on it), and
+// ?stream=1 always forces the raw bytes.
+function isWatchPageRequest(req, row) {
+  if (!mediaKindOf(row)) return false;
+  if (!String(req.headers.accept || '').includes('text/html')) return false;
+  if (BOT_UA_RE.test(String(req.headers['user-agent'] || ''))) return false;
+  return true;
+}
+
+function sendWatchPage(req, res, row) {
+  const kind = mediaKindOf(row);
+  const title = escHtml(row.original_name || row.name);
+  const streamUrl = `/files/${encodeURIComponent(row.name)}?stream=1`;
+  const media = kind === 'video'
+    ? `<video class="plyr-player" controls playsinline preload="metadata" src="${streamUrl}"></video>`
+    : `<img class="watch-image" src="${streamUrl}" alt="${title}">`;
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#221d27">
+<title>${title} · MewPocket</title>
+<link rel="stylesheet" href="/vendor/plyr.css?v=3.7.8">
+<style>
+body{margin:0;background:#14101d;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh}
+main{width:min(960px,94vw);padding:24px 0 40px}
+.plyr{--plyr-color-main:#d81b60;border-radius:12px;overflow:hidden;background:#000}
+.watch-image{max-width:100%;max-height:82vh;display:block;margin:0 auto;border-radius:12px}
+figcaption{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:14px 2px 0;flex-wrap:wrap}
+figcaption .name{word-break:break-all}
+figcaption nav a{color:#f8bbd0;text-decoration:none;margin-left:16px}
+figcaption nav a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<main>
+<figure style="margin:0">
+${media}
+<figcaption><span class="name">${title}</span><nav><a href="/files/${encodeURIComponent(row.name)}?original=1&amp;stream=1">Original file</a><a href="/">MewPocket home</a></nav></figcaption>
+</figure>
+</main>
+<script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
+<script>
+document.addEventListener('DOMContentLoaded',function(){
+  if(!window.Plyr)return;
+  document.querySelectorAll('video.plyr-player').forEach(function(v){
+    try{new Plyr(v,{controls:['play-large','restart','play','progress','current-time','duration','mute','volume','settings','pip','airplay','fullscreen'],speed:{selected:1,options:[0.5,0.75,1,1.25,1.5,2]},keyboard:{global:false},tooltips:{controls:true,seek:true},invertTime:false});}catch(e){}
+  });
+});
+</script>
+</body>
+</html>`;
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  return res.status(200).type('text/html; charset=utf-8').send(html);
+}
+
 async function serveFile(req, res) {
   const name = String(req.params.name || '');
   if (!NAME_RE.test(name)) return res.status(404).type('text/plain').send('Not found.');
@@ -646,6 +722,9 @@ async function serveFile(req, res) {
   }
   if (!row.cdn_url) {
     return res.status(503).type('text/plain').send('This file is still being uploaded. Try again shortly.');
+  }
+  if (req.method === 'GET' && req.query.stream !== '1' && !req.query.original && isWatchPageRequest(req, row)) {
+    return sendWatchPage(req, res, row);
   }
   let resolved;
   try {

@@ -563,6 +563,8 @@
     image: '<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>',
     file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10z"/><path d="M13 3v7h7M8 15h8m-8 4h8"/>',
     external: '<path d="M14 3h7v7m0-7-10 10"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+    play: '<path d="M8 5.5v13l11-6.5z"/>',
+    x: '<path d="M6 6l12 12M18 6L6 18"/>',
     trash: '<path d="M3 6h18m-2 0-.9 14H5.9L5 6m4 0V4h6v2m-5 4v6m4-6v6"/>',
     menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
     lock: '<rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/>',
@@ -863,6 +865,36 @@
       } catch { /* keep native controls */ }
     });
   }
+  let mediaModalState = null;
+  function openMediaPlayer(url, title, opener) {
+    closeMediaPlayer();
+    const wrap = document.createElement('div');
+    wrap.className = 'media-modal';
+    wrap.innerHTML = `<div class="media-modal-backdrop" data-close></div><figure class="media-modal-box" role="dialog" aria-modal="true" aria-label="${esc(title || 'Video player')}"><video class="plyr-player" controls playsinline preload="metadata" src="${esc(url)}"></video><figcaption><span>${esc(title || '')}</span><button type="button" class="icon-button" data-close aria-label="Close player">${icon('x', true)}</button></figcaption></figure>`;
+    document.body.appendChild(wrap);
+    document.body.style.overflow = 'hidden';
+    const video = wrap.querySelector('video');
+    initVideoPlayers(wrap);
+    mediaModalState = { wrap, video, opener: opener || null };
+    wrap.addEventListener('click', event => {
+      if (event.target.closest('[data-close]')) closeMediaPlayer();
+    });
+    wrap.querySelector('[data-close]').focus();
+    if (video) video.play().catch(() => {});
+  }
+  function closeMediaPlayer() {
+    if (!mediaModalState) return;
+    const { wrap, video, opener } = mediaModalState;
+    mediaModalState = null;
+    try { if (video && video.plyr) video.plyr.destroy(); } catch { /* already gone */ }
+    if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
+    wrap.remove();
+    document.body.style.overflow = '';
+    if (opener) opener.focus();
+  }
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeMediaPlayer();
+  });
   function embedHint(file) {
     const name = String((file && (file.name || file.originalName)) || '').toLowerCase();
     return /\.(mov|heic|heif)$/.test(name)
@@ -894,7 +926,7 @@
   }
   function fileRow(file) {
     const originalName = file.originalName || file.name;
-    return `<article class="file-row" data-file-name="${esc(originalName.toLowerCase())}"><div class="file-main">${mediaPreview(file) ? `<span class="file-thumb">${mediaPreview(file)}</span>` : `<span class="file-type">${icon(fileKind(file))}</span>`}<div class="file-labels"><div class="file-name" title="${esc(originalName)}">${esc(originalName)}</div><div class="file-sub">${esc(file.name)}</div></div></div><span class="file-size">${fileSize(file.size)}</span><span class="file-date">${dateShort(file.uploadedAt)}</span><div class="row-actions"><button class="icon-button" type="button" data-copy="${esc(file.url)}" aria-label="Copy link for ${esc(originalName)}">${icon('copy', true)}</button><a class="icon-button" href="${esc(file.url)}" target="_blank" rel="noopener" aria-label="Open ${esc(originalName)}">${icon('external', true)}</a><button class="icon-button" type="button" data-delete="${esc(file.name)}" aria-label="Delete ${esc(originalName)}">${icon('trash', true)}</button></div></article>`;
+    return `<article class="file-row" data-file-name="${esc(originalName.toLowerCase())}"><div class="file-main">${mediaPreview(file) ? `<span class="file-thumb">${mediaPreview(file)}</span>` : `<span class="file-type">${icon(fileKind(file))}</span>`}<div class="file-labels"><div class="file-name" title="${esc(originalName)}">${esc(originalName)}</div><div class="file-sub">${esc(file.name)}</div></div></div><span class="file-size">${fileSize(file.size)}</span><span class="file-date">${dateShort(file.uploadedAt)}</span><div class="row-actions">${mediaKind(file) === 'video' ? `<button class="icon-button" type="button" data-play="${esc(file.url)}" data-title="${esc(originalName)}" aria-label="Play ${esc(originalName)}">${icon('play', true)}</button>` : ''}<button class="icon-button" type="button" data-copy="${esc(file.url)}" aria-label="Copy link for ${esc(originalName)}">${icon('copy', true)}</button><a class="icon-button" href="${esc(file.url)}" target="_blank" rel="noopener" aria-label="Open ${esc(originalName)}">${icon('external', true)}</a><button class="icon-button" type="button" data-delete="${esc(file.name)}" aria-label="Delete ${esc(originalName)}">${icon('trash', true)}</button></div></article>`;
   }
   function renderFileList(files) {
     const target = $('#file-list');
@@ -921,6 +953,8 @@
       $('#file-search').oninput = applySearch;
       initLibraryUpload(data, applySearch);
       $('#file-list').onclick = async event => {
+        const play = event.target.closest('[data-play]');
+        if (play) { openMediaPlayer(play.dataset.play, play.dataset.title || '', play); return; }
         const copy = event.target.closest('[data-copy]');
         const remove = event.target.closest('[data-delete]');
         if (copy) await copyText(copy.dataset.copy);
