@@ -829,6 +829,29 @@
   }
   function dateShort(value) { return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(new Date(Number(value))); }
   function fileKind(file) { return file.mime?.startsWith('image/') ? 'image' : 'file'; }
+  function mediaKind(file) {
+    const name = String((file && (file.originalName || file.name)) || '').toLowerCase();
+    const mime = String((file && file.mime) || '').toLowerCase();
+    // HEIC/HEIF cannot be decoded by Chrome/Discord desktop; don't render a broken <img>.
+    if (/\.(heic|heif)$/.test(name) || mime.includes('heic') || mime.includes('heif')) return 'file';
+    if (mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|avif|svg)$/.test(name)) return 'image';
+    if (mime.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/.test(name)) return 'video';
+    return 'file';
+  }
+  function mediaPreview(file, { controls = false } = {}) {
+    const kind = mediaKind(file);
+    const url = esc((file && file.url) || '');
+    if (!url) return '';
+    if (kind === 'image') return `<img class="previewimg" src="${url}" alt="${esc(file.originalName || file.name || '')}" loading="lazy">`;
+    if (kind === 'video') return `<video class="previewimg" src="${url}" preload="metadata"${controls ? ' controls' : ' muted playsinline'}></video>`;
+    return '';
+  }
+  function embedHint(file) {
+    const name = String((file && (file.name || file.originalName)) || '').toLowerCase();
+    return /\.(mov|heic|heif)$/.test(name)
+      ? ' Note: QuickTime/HEIC files may not play inline in Discord or Chrome — MP4/JPG embeds best.'
+      : '';
+  }
   async function getDashboard() {
     const response = await fetch('/api/dashboard');
     if (response.status === 401) { location.assign('/user/login.php'); throw new Error('Please sign in.'); }
@@ -854,7 +877,7 @@
   }
   function fileRow(file) {
     const originalName = file.originalName || file.name;
-    return `<article class="file-row" data-file-name="${esc(originalName.toLowerCase())}"><div class="file-main"><span class="file-type">${icon(fileKind(file))}</span><div class="file-labels"><div class="file-name" title="${esc(originalName)}">${esc(originalName)}</div><div class="file-sub">${esc(file.name)}</div></div></div><span class="file-size">${fileSize(file.size)}</span><span class="file-date">${dateShort(file.uploadedAt)}</span><div class="row-actions"><button class="icon-button" type="button" data-copy="${esc(file.url)}" aria-label="Copy link for ${esc(originalName)}">${icon('copy', true)}</button><a class="icon-button" href="${esc(file.url)}" target="_blank" rel="noopener" aria-label="Open ${esc(originalName)}">${icon('external', true)}</a><button class="icon-button" type="button" data-delete="${esc(file.name)}" aria-label="Delete ${esc(originalName)}">${icon('trash', true)}</button></div></article>`;
+    return `<article class="file-row" data-file-name="${esc(originalName.toLowerCase())}"><div class="file-main">${mediaPreview(file) ? `<span class="file-thumb">${mediaPreview(file)}</span>` : `<span class="file-type">${icon(fileKind(file))}</span>`}<div class="file-labels"><div class="file-name" title="${esc(originalName)}">${esc(originalName)}</div><div class="file-sub">${esc(file.name)}</div></div></div><span class="file-size">${fileSize(file.size)}</span><span class="file-date">${dateShort(file.uploadedAt)}</span><div class="row-actions"><button class="icon-button" type="button" data-copy="${esc(file.url)}" aria-label="Copy link for ${esc(originalName)}">${icon('copy', true)}</button><a class="icon-button" href="${esc(file.url)}" target="_blank" rel="noopener" aria-label="Open ${esc(originalName)}">${icon('external', true)}</a><button class="icon-button" type="button" data-delete="${esc(file.name)}" aria-label="Delete ${esc(originalName)}">${icon('trash', true)}</button></div></article>`;
   }
   function renderFileList(files) {
     const target = $('#file-list');
@@ -1015,7 +1038,7 @@
           $('#file-count').textContent = data.files.length;
           renderFileList(data.files);
           applySearch();
-          status.textContent = 'Upload complete. Your file is now in My files.';
+          status.textContent = 'Upload complete. Your file is now in My files.' + embedHint(file);
           status.dataset.kind = 'success';
           result.innerHTML = `<div class="result-link"><a href="${esc(url)}" target="_blank" rel="noopener">Open uploaded file</a><button class="classic-copy" type="button" data-upload-copy>Copy link</button></div>`;
           $('[data-upload-copy]', result).addEventListener('click', () => copyText(url));
@@ -1402,7 +1425,7 @@
               clearSession(file);
             }
           }
-          setStatus(isLitterbox ? 'Upload complete. This file will expire as selected.' : 'Upload complete.', 'success');
+          setStatus((isLitterbox ? 'Upload complete. This file will expire as selected.' : 'Upload complete.') + embedHint(file), 'success');
           showLink(url);
         } catch (error) {
           if (progress) progress.hidden = true;
@@ -1512,7 +1535,7 @@
       if (!response.ok) { const body = (await response.text()).trim(); throw new Error(response.status === 404 ? 'This album may have moved, or the link might be mistyped.' : (friendlyServerMessage(body, response) || 'This album may have moved, or the link might be mistyped.')); }
       let data; try { data = await response.json(); } catch { throw new Error(UNEXPECTED_RESPONSE_MESSAGE); }
       document.title = `${data.album.title} · MewPocket`;
-      app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div></section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file"><a href="${esc(file.url)}" target="_blank" rel="noopener">${file.mime.startsWith('image/') ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a></article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
+      app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div></section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file">${mediaKind(file) === 'video' ? `<video class="album-image" src="${esc(file.url)}" controls playsinline preload="metadata"></video><p><a href="${esc(file.url)}" target="_blank" rel="noopener">${esc(file.originalName)}</a></p>` : `<a href="${esc(file.url)}" target="_blank" rel="noopener">${mediaKind(file) === 'image' ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a>`}</article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
       syncRenderedTheme();
     } catch (error) { const msg = messageForError(error, 'This album may have moved, or the link might be mistyped.'); app.innerHTML = `${header()}<main id="main" class="wrap page-404"><span class="eyebrow">NOT FOUND</span><h1>This album is taking a break.</h1><p class="muted">${esc(msg)}</p><a class="button button-primary" href="/">Back to the upload page ${icon('arrow', true)}</a></main>${footer()}`; syncRenderedTheme(); }
   }
