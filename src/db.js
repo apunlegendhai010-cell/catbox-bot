@@ -161,6 +161,7 @@ function migrateFilesTable() {
     preview_mime: 'TEXT',
     preview_status: 'TEXT',
     preview_url: 'TEXT',
+    preview_size: 'INTEGER',
   };
   for (const [name, type] of Object.entries(additions)) {
     if (!columns.has(name)) db.exec(`ALTER TABLE files ADD COLUMN ${name} ${type}`);
@@ -307,12 +308,13 @@ function findFileByObjectKey(objectKey) {
 
 // Derivative lifecycle for one file. Only fields explicitly provided are
 // written, so partial updates (e.g. status-only on failure) keep the rest.
-function setFilePreview(name, { previewKey, previewMime, previewUrl, status } = {}) {
+function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, status } = {}) {
   const sets = [];
   const values = [];
   if (previewKey !== undefined) { sets.push('preview_key = ?'); values.push(previewKey || null); }
   if (previewMime !== undefined) { sets.push('preview_mime = ?'); values.push(previewMime || null); }
   if (previewUrl !== undefined) { sets.push('preview_url = ?'); values.push(previewUrl || null); }
+  if (previewSize !== undefined) { sets.push('preview_size = ?'); values.push(Number(previewSize) || 0); }
   if (status !== undefined) { sets.push('preview_status = ?'); values.push(status || null); }
   if (!sets.length) return;
   values.push(name);
@@ -332,7 +334,7 @@ function findFilesByPreviewStatus(status, limit = 20) {
 // provider exposes no quota endpoint, so our own rows are the source of truth.
 function storageUsage() {
   return getDb().prepare(
-    `SELECT account_id, SUM(size) AS bytes, COUNT(*) AS files
+    `SELECT account_id, SUM(size + COALESCE(preview_size, 0)) AS bytes, COUNT(*) AS files
        FROM files
       WHERE storage = 'hf' AND account_id IS NOT NULL
       GROUP BY account_id`

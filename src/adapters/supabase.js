@@ -240,11 +240,12 @@ async function findFileByObjectKey(objectKey) {
 
 // Derivative lifecycle for one file; only explicitly provided fields are
 // written (see src/db.js for the same contract).
-async function setFilePreview(name, { previewKey, previewMime, previewUrl, status } = {}) {
+async function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, status } = {}) {
   const row = {};
   if (previewKey !== undefined) row.preview_key = previewKey || null;
   if (previewMime !== undefined) row.preview_mime = previewMime || null;
   if (previewUrl !== undefined) row.preview_url = previewUrl || null;
+  if (previewSize !== undefined) row.preview_size = Number(previewSize) || 0;
   if (status !== undefined) row.preview_status = status || null;
   if (!Object.keys(row).length) return;
   await patch('files', { name: `eq.${name}` }, row);
@@ -262,13 +263,13 @@ async function findFilesByPreviewStatus(status, limit = 20) {
 // rows are summed here. Only large-path rows are fetched, which is a small set
 // even at hobby scale.
 async function storageUsage() {
-  const rows = await rawSelect('files', 'select=account_id,size&storage=eq.hf&account_id=not.is.null');
+  const rows = await rawSelect('files', 'select=account_id,size,preview_size&storage=eq.hf&account_id=not.is.null');
   const totals = new Map();
   for (const row of rows) {
     const id = String(row.account_id || '');
     if (!id) continue;
     const entry = totals.get(id) || { account_id: id, bytes: 0, files: 0 };
-    entry.bytes += Number(row.size) || 0;
+    entry.bytes += (Number(row.size) || 0) + (Number(row.preview_size) || 0);
     entry.files += 1;
     totals.set(id, entry);
   }

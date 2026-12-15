@@ -110,9 +110,9 @@ function getStorage() {
       if (row && row.storage === 'hf') {
         await hf.removeObject(row.account_id, row.object_key, row.size);
         if (row.preview_key) {
-          // Derivative bytes are not counted in pool usage (size 0); a failure
+          // Derivative bytes count toward pool usage like originals; a failure
           // here must not block deleting the original or its metadata row.
-          try { await hf.removeObject(row.account_id, row.preview_key, 0); } catch { /* best-effort */ }
+          try { await hf.removeObject(row.account_id, row.preview_key, Number(row.preview_size) || 0); } catch { /* best-effort */ }
         }
         return;
       }

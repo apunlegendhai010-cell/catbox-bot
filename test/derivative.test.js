@@ -26,6 +26,14 @@ test('already-playable formats are not planned', () => {
   assert.equal(derivativePlan({ mime: 'image/jpeg', originalName: 'photo.jpg', size: 50 * MB }), null);
 });
 
+test('files expiring soon are not planned', () => {
+  assert.equal(
+    derivativePlan({ mime: 'video/quicktime', originalName: 'a.mov', size: 1000, expiresAt: Date.now() + 5 * 60 * 1000 }),
+    null,
+  );
+  assert.ok(derivativePlan({ mime: 'video/quicktime', originalName: 'a.mov', size: 1000, expiresAt: Date.now() + 60 * 60 * 1000 }));
+});
+
 test('oversize originals are not planned', () => {
   assert.equal(derivativePlan({ mime: 'video/quicktime', originalName: 'huge.mov', size: 600 * MB }), null);
   assert.equal(derivativePlan({ mime: 'video/quicktime', originalName: 'huge.mov', size: 0 }), null);

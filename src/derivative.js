@@ -6,7 +6,7 @@
 // The large-upload path sends bytes browser -> bucket, so the server only
 // learns a derivative is needed at completion time. This module then, as a
 // background job (never blocking the upload response):
-//   1. downloads the original object,
+//   1. downloads the original object (stall-guarded),
 //   2. converts it with ffmpeg — remux-only when the video is already
 //      H.264 (bitstream copy, audio transcoded only if needed), otherwise
 //      hardware encode when available, else ultrafast software encode,
@@ -14,7 +14,8 @@
 //   4. reports back so the caller can mark the row ready.
 // Serving prefers the derivative once ready; the original object is kept
 // untouched (reachable with ?original=1). Any failure leaves the original
-// serving exactly as before.
+// serving exactly as before. Every stage has a timeout so one bad file can
+// never wedge the (sequential) queue.
 
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -23,9 +24,13 @@ const os = require('os');
 const path = require('path');
 const { config } = require('./config');
 
-function derivativePlan({ mime, originalName, size } = {}) {
+const MINUTE = 60 * 1000;
+
+function derivativePlan({ mime, originalName, size, expiresAt } = {}) {
   if (!config.large.derivativesEnabled) return null;
   if (!Number.isFinite(size) || size <= 0 || size > config.large.derivativeMaxBytes) return null;
+  // Transcoding a file that is about to expire buys nothing.
+  if (expiresAt && Number(expiresAt) - Date.now() < 15 * MINUTE) return null;
   const name = String(originalName || '').toLowerCase();
   const type = String(mime || '').toLowerCase();
   const ext = name.includes('.') ? name.split('.').pop() : '';
@@ -114,14 +119,19 @@ function detectVideoEncoder() {
 function probeMedia(input) {
   return new Promise(resolve => {
     const child = spawn(ffprobePath(), [
-      '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height', '-of', 'json', input,
+      '-v', 'error',
+      '-show_entries', 'stream=codec_type,codec_name,width,height:format=duration',
+      '-of', 'json', input,
     ], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(null); }, 60 * 1000);
     let out = '';
     child.stdout.on('data', d => { out += d; });
-    child.on('error', () => resolve(null));
+    child.on('error', () => { clearTimeout(timer); resolve(null); });
     child.on('close', () => {
+      clearTimeout(timer);
       try {
-        const streams = (JSON.parse(out).streams || []).map(s => ({
+        const parsed = JSON.parse(out);
+        const streams = (parsed.streams || []).map(s => ({
           type: s.codec_type, codec: s.codec_name, width: s.width, height: s.height,
         }));
         const video = streams.find(s => s.type === 'video');
@@ -129,6 +139,7 @@ function probeMedia(input) {
           videoCodec: video ? video.codec : null,
           width: video ? video.width : null,
           height: video ? video.height : null,
+          duration: parsed.format && Number(parsed.format.duration) || null,
           audioCodecs: streams.filter(s => s.type === 'audio').map(s => s.codec),
         });
       } catch {
@@ -138,12 +149,39 @@ function probeMedia(input) {
   });
 }
 
-function runFfmpegArgs(args) {
+function runFfmpegArgs(args, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const child = spawn(config.large.ffmpegPath, args, { stdio: 'ignore' });
-    child.on('error', reject);
-    child.on('close', code => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}`))));
+    const child = spawn(config.large.ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let tail = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      reject(new Error(`ffmpeg timed out after ${Math.round(timeoutMs / 1000)}s: ${tail.slice(-300)}`));
+    }, timeoutMs);
+    child.stderr.on('data', d => {
+      tail = (tail + d.toString()).slice(-8192);
+    });
+    child.on('error', err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited ${code}: ${tail.slice(-300)}`));
+    });
   });
+}
+
+function attemptBudgetMs(sizeBytes, msPerMb, minMs, maxMs) {
+  const mb = (Number(sizeBytes) || 0) / (1024 * 1024);
+  return Math.max(minMs, Math.min(maxMs, Math.round(mb * msPerMb)));
 }
 
 // Fast conversion strategy, in order:
@@ -152,24 +190,33 @@ function runFfmpegArgs(args) {
 //   2. Hardware encode (NVENC/QSV/AMF) when the ffmpeg build offers it and
 //      the machine has the GPU; failure falls through automatically.
 //   3. Software libx264 ultrafast (4K sources keep their resolution).
-async function transcodeVideo(input, output) {
+async function transcodeVideo(input, output, sizeBytes) {
   const probe = await probeMedia(input).catch(() => null);
   const copyAudio = Boolean(probe && probe.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
   if (probe && probe.videoCodec === 'h264') {
-    await runFfmpegArgs(buildFfmpegArgs('video', input, output, { encoder: 'remux', copyAudio }));
+    const args = buildFfmpegArgs('video', input, output, { encoder: 'remux', copyAudio });
+    await runFfmpegArgs(args, attemptBudgetMs(sizeBytes, 600, 2 * MINUTE, 15 * MINUTE));
     return 'remux';
   }
   const preferred = await detectVideoEncoder();
   const attempts = [];
   if (preferred !== 'libx264') {
-    attempts.push(buildFfmpegArgs('video', input, output, { encoder: preferred, hwaccel: true, copyAudio }));
+    attempts.push({
+      label: preferred,
+      args: buildFfmpegArgs('video', input, output, { encoder: preferred, hwaccel: true, copyAudio }),
+      timeoutMs: attemptBudgetMs(sizeBytes, 2000, 5 * MINUTE, 30 * MINUTE),
+    });
   }
-  attempts.push(buildFfmpegArgs('video', input, output, { encoder: 'libx264', copyAudio }));
+  attempts.push({
+    label: 'libx264',
+    args: buildFfmpegArgs('video', input, output, { encoder: 'libx264', copyAudio }),
+    timeoutMs: attemptBudgetMs(sizeBytes, 4000, 5 * MINUTE, 45 * MINUTE),
+  });
   let lastErr = null;
-  for (const args of attempts) {
+  for (const attempt of attempts) {
     try {
-      await runFfmpegArgs(args);
-      return preferred;
+      await runFfmpegArgs(attempt.args, attempt.timeoutMs);
+      return attempt.label;
     } catch (err) {
       lastErr = err;
       await fsp.rm(output, { force: true }).catch(() => {});
@@ -181,7 +228,8 @@ async function transcodeVideo(input, output) {
 async function download(account, key, dest) {
   // Public buckets download anonymously; header-signed GETs against the HF
   // gateway can stall on the redirect chain, so only private buckets use
-  // the signed request. Manual reader loop (stream pipeline hung in tests).
+  // the signed request. Manual reader loop with a stall watchdog (stream
+  // pipeline hung in tests).
   let url;
   let headers = {};
   if (account.visibility === 'public') {
@@ -191,19 +239,32 @@ async function download(account, key, dest) {
     url = signed.url;
     headers = signed.headers;
   }
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(15 * 60 * 1000) });
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(15 * MINUTE) });
   if (!res.ok || !res.body) throw new Error(`derivative source fetch failed (${res.status})`);
   const ws = fs.createWriteStream(dest);
   const finished = new Promise((resolve, reject) => {
     ws.once('finish', resolve);
     ws.once('error', reject);
   });
+  const STALL_MS = 90 * 1000;
   try {
     const reader = res.body.getReader();
     for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!ws.write(value)) await new Promise(r => ws.once('drain', r));
+      let stallTimer = null;
+      const stall = new Promise((_, reject) => {
+        stallTimer = setTimeout(() => reject(new Error('derivative download stalled')), STALL_MS);
+      });
+      let chunk;
+      try {
+        chunk = await Promise.race([reader.read(), stall]);
+      } catch (err) {
+        reader.cancel().catch(() => {});
+        throw err;
+      } finally {
+        clearTimeout(stallTimer);
+      }
+      if (chunk.done) break;
+      if (!ws.write(chunk.value)) await new Promise(r => ws.once('drain', r));
     }
   } catch (err) {
     ws.destroy();
@@ -231,7 +292,7 @@ async function uploadFile(account, key, mime, localPath) {
         method: 'PUT',
         headers: { 'Content-Type': 'application/octet-stream' },
         body: buf,
-        signal: AbortSignal.timeout(10 * 60 * 1000),
+        signal: AbortSignal.timeout(10 * MINUTE),
       });
       if (res.status !== 200) throw new Error(`derivative part ${number} failed (${res.status})`);
       parts.push({ number, etag: res.headers.get('etag') });
@@ -240,27 +301,35 @@ async function uploadFile(account, key, mime, localPath) {
     await handle.close();
   }
   await account.complete(key, uploadId, parts);
+  return size;
 }
 
 async function deriveOnce(job) {
   const { account, key, plan } = job;
-  if (!(await hasFfmpeg())) throw new Error('ffmpeg is not available on this server');
+  if (!(await hasFfmpeg())) {
+    const err = new Error('ffmpeg is not available on this server');
+    err.code = 'NO_FFMPEG';
+    throw err;
+  }
   const previewKey = previewKeyFor(key, plan);
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'catbox-deriv-'));
   try {
     const input = path.join(dir, plan.kind === 'video' ? 'source.mov' : 'source.heic');
     const output = path.join(dir, `out.${plan.previewExt}`);
     await download(account, key, input);
+    const { size: inputBytes } = await fsp.stat(input);
+    if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
     let mode;
     if (plan.kind === 'video') {
-      mode = await transcodeVideo(input, output);
+      mode = await transcodeVideo(input, output, inputBytes);
     } else {
-      await runFfmpegArgs(buildFfmpegArgs('image', input, output));
+      await runFfmpegArgs(buildFfmpegArgs('image', input, output), attemptBudgetMs(inputBytes, 2000, 2 * MINUTE, 10 * MINUTE));
       mode = 'image';
     }
-    await uploadFile(account, previewKey, plan.previewMime, output);
+    if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
+    const previewSize = await uploadFile(account, previewKey, plan.previewMime, output);
     console.log(`[derivative] ${job.name || key} via ${mode}`);
-    return { previewKey, previewMime: plan.previewMime, previewUrl: account.publicUrl(previewKey), mode };
+    return { previewKey, previewMime: plan.previewMime, previewUrl: account.publicUrl(previewKey), previewSize, mode };
   } finally {
     await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -281,8 +350,14 @@ async function pump() {
         const result = await deriveOnce(job);
         if (job.onReady) await job.onReady(result);
       } catch (err) {
-        console.warn(`[derivative] ${job.name || job.key} failed: ${err.message}`);
-        try { if (job.onFail) await job.onFail(err); } catch { /* best-effort */ }
+        // Missing ffmpeg is an environment gap, not a file failure: leave the
+        // row pending so a later session (with ffmpeg) retries it.
+        if (err.code !== 'NO_FFMPEG') {
+          console.warn(`[derivative] ${job.name || job.key} failed: ${err.message}`);
+          try { if (job.onFail) await job.onFail(err); } catch { /* best-effort */ }
+        } else {
+          console.warn(`[derivative] skipped, ffmpeg unavailable: ${job.name || job.key}`);
+        }
       }
     }
   } finally {

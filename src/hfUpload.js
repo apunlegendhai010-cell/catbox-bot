@@ -86,14 +86,19 @@ function register(app) {
 
   // Background derivative transcode (.mov -> MP4, HEIC -> JPG). Fire-and-forget:
   // the upload response never waits on ffmpeg, and failures only mark the row.
-  function queueDerivative(account, key, name, mime, originalName, size) {
-    const plan = derivativePlan({ mime, originalName, size });
+  function queueDerivative(account, key, name, mime, originalName, size, expiresAt) {
+    const plan = derivativePlan({ mime, originalName, size, expiresAt });
     if (!plan) return false;
     enqueueDerive({
       account, key, name, plan,
-      onReady: async ({ previewKey, previewMime, previewUrl }) => {
+      // A file deleted/expired while its derivative was rendering must not
+      // leave an orphan object behind.
+      stillExists: async () => {
+        try { return Boolean(await db.getFile(name)); } catch { return false; }
+      },
+      onReady: async ({ previewKey, previewMime, previewUrl, previewSize }) => {
         try {
-          await db.setFilePreview(name, { previewKey, previewMime, previewUrl, status: 'ready' });
+          await db.setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, status: 'ready' });
         } catch (err) {
           console.error('derivative save failed:', err);
         }
@@ -107,13 +112,20 @@ function register(app) {
 
   // Re-queue derivatives that were pending when a previous session ended
   // mid-job (the runner is ephemeral, so in-memory queues do not survive).
+  // Rows that can no longer be queued (account retired, file expired) are
+  // marked failed so they do not reappear on every boot.
   if (typeof db.findFilesByPreviewStatus === 'function') {
     (async () => {
       try {
         const stuck = await db.findFilesByPreviewStatus('pending', 10);
         for (const row of stuck || []) {
           const account = pool.get(row.account_id);
-          if (account) queueDerivative(account, row.object_key, row.name, row.mime, row.original_name, row.size);
+          const queued = account
+            ? queueDerivative(account, row.object_key, row.name, row.mime, row.original_name, row.size, row.expires_at)
+            : false;
+          if (!queued) {
+            try { await db.setFilePreview(row.name, { status: 'failed' }); } catch { /* best-effort */ }
+          }
         }
       } catch { /* sweep is best-effort */ }
     })();
@@ -387,13 +399,13 @@ function register(app) {
             // then works without rewriting rows.
             cdnUrl: account.publicUrl(payload.k),
             status: 'ready',
-            previewStatus: derivativePlan({ mime: payload.m, originalName: payload.n, size: payload.s }) ? 'pending' : null,
+            previewStatus: derivativePlan({ mime: payload.m, originalName: payload.n, size: payload.s, expiresAt: payload.x || null }) ? 'pending' : null,
           });
           row = { name };
         }
         pool.commit(payload.k);
         if (createdNow || !row.preview_status) {
-          queueDerivative(account, payload.k, row.name, payload.m, payload.n, payload.s);
+          queueDerivative(account, payload.k, row.name, payload.m, payload.n, payload.s, payload.x || null);
         }
         return res.status(202).json({
           status: 'ready',
