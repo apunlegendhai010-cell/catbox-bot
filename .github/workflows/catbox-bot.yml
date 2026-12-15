@@ -1,4 +1,4 @@
-﻿name: Catbox Bot (Supabase metadata)
+name: Catbox Bot (Supabase metadata)
 
 # Runs on a windows-latest GitHub-hosted runner. This workflow exists only to
 # keep the Catbox control plane online. Supabase/Redis are hosted by a SEPARATE
