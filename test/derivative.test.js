@@ -613,3 +613,92 @@ test('a HEIC object is converted to JPEG and uploaded under its own key (real ff
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a pure container rewrite reports the original as redundant, an audio fix does not (real ffmpeg)', { skip: !hasFfmpeg() }, async () => {
+  const http = require('node:http');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { spawn } = require('node:child_process');
+
+  const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catbox-mkv-'));
+  const run = (args) => new Promise((resolve, reject) => {
+    const child = spawn(ffmpeg, args, { stdio: 'ignore' });
+    child.on('error', reject);
+    child.on('close', code => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}`))));
+  });
+  const video = ['-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=15:duration=1'];
+  const audio = ['-f', 'lavfi', '-i', 'sine=frequency=440:duration=1'];
+
+  const withAac = path.join(dir, 'aac.mkv');
+  const withOpus = path.join(dir, 'opus.mkv');
+  await run([...video, ...audio, '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', '-shortest', withAac]);
+  await run([...video, ...audio, '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'libopus', '-shortest', withOpus]);
+
+  const serve = async (name) => {
+    const body = fs.readFileSync(path.join(dir, name));
+    const state = { body, objects: new Map([[name, body]]), parts: new Map() };
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const key = url.searchParams.get('key');
+      if (req.method === 'PUT') {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => { state.parts.set(`${key}#${url.searchParams.get('part')}`, Buffer.concat(chunks)); res.writeHead(200, { etag: '"p"' }); res.end(); });
+        return;
+      }
+      if (!key) {
+        const match = /bytes=(\d+)-(\d*)/.exec(req.headers.range || '');
+        const start = match ? Number(match[1]) : 0;
+        const end = match && match[2] ? Math.min(Number(match[2]), state.body.length - 1) : state.body.length - 1;
+        res.writeHead(match ? 206 : 200, {
+          'content-type': 'video/x-matroska',
+          'content-range': `bytes ${start}-${end}/${state.body.length}`,
+          'content-length': String(end - start + 1),
+        });
+        return res.end(state.body.subarray(start, end + 1));
+      }
+      const body = state.objects.get(key);
+      if (!body) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(body.length) });
+      res.end(body);
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    state.account = {
+      visibility: 'public',
+      publicUrl: key => `${base}/get?key=${encodeURIComponent(key)}`,
+      createMultipart: async () => ({ uploadId: '1' }),
+      presignPart: (key, uploadId, number) => `${base}/put?key=${encodeURIComponent(key)}&part=${number}`,
+      complete: async (key) => {
+        state.objects.set(key, Buffer.concat([...state.parts].filter(([k]) => k.startsWith(`${key}#`)).map(([, v]) => v)));
+      },
+    };
+    state.server = server;
+    servers.push(server);
+    return state;
+  };
+
+  const servers = [];
+  try {
+    // H.264 + AAC: the MP4 carries exactly the same streams, so the mkv is a
+    // duplicate and may go.
+    const aac = await serve('aac.mkv');
+    const aacPlan = derivativePlan({ mime: 'video/x-matroska', originalName: 'aac.mkv', size: aac.body.length });
+    const aacResult = await deriveOnce({ account: aac.account, key: 'aac.mkv', name: 'aac.mkv', plan: aacPlan, size: aac.body.length });
+    assert.equal(aacResult.mode, 'remux', 'the video bitstream is copied');
+    assert.equal(aacResult.dropOriginal, true, 'nothing unique is left in the mkv');
+
+    // H.264 + Opus: the audio had to be rebuilt, so the original still holds
+    // bytes that exist nowhere else.
+    const opus = await serve('opus.mkv');
+    const opusPlan = derivativePlan({ mime: 'video/x-matroska', originalName: 'opus.mkv', size: opus.body.length });
+    const opusResult = await deriveOnce({ account: opus.account, key: 'opus.mkv', name: 'opus.mkv', plan: opusPlan, size: opus.body.length });
+    assert.equal(opusResult.mode, 'remux');
+    assert.equal(opusResult.dropOriginal, false, 'the original audio is unrecoverable, so keep it');
+  } finally {
+    for (const server of servers) server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

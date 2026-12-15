@@ -667,6 +667,13 @@ async function deriveOnce(job) {
       height: probe && probe.height ? probe.height : null,
       key: previewKey, mime: plan.previewMime, size: primarySize, url: account.publicUrl(previewKey),
     }];
+    // A pure container rewrite copies the video bitstream and every audio
+    // track, so the "original" is now a second copy of the same streams in a
+    // container nothing could play. That is storage for nothing. A remux that
+    // had to re-encode the audio keeps the original: those bytes are unique.
+    const audioCopied = !probe || !probe.audioCodecs || probe.audioCodecs.length === 0
+      || probe.audioCodecs.every(c => c === 'aac' || c === 'mp3');
+    const dropOriginal = mode === 'remux' && audioCopied;
     let totalSize = primarySize;
     if (decision.ladder.length) {
       try {
@@ -681,8 +688,16 @@ async function deriveOnce(job) {
       }
     }
     renditions.sort((a, b) => (b.height || 0) - (a.height || 0));
-    console.log(`[derivative] ${job.name || key} via ${mode} (${decision.reason}, crf ${decision.crf || '-'}, ${renditions.length} rendition(s), ${Math.round(outputBytes / 1024)} KiB)`);
-    return { previewKey, previewMime: plan.previewMime, previewUrl: account.publicUrl(previewKey), previewSize: totalSize, renditions, mode };
+    console.log(`[derivative] ${job.name || key} via ${mode} (${decision.reason}, crf ${decision.crf || '-'}, ${renditions.length} rendition(s), ${Math.round(outputBytes / 1024)} KiB${dropOriginal ? ', original redundant' : ''})`);
+    return {
+      previewKey,
+      previewMime: plan.previewMime,
+      previewUrl: account.publicUrl(previewKey),
+      previewSize: totalSize,
+      renditions,
+      mode,
+      dropOriginal,
+    };
   } finally {
     await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
   }

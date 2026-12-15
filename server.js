@@ -396,7 +396,14 @@ app.get('/api/metrics', asyncRoute(async (req, res) => {
       return pool ? pool.snapshot() : { enabled: false, available: false, accounts: [] };
     })(),
     edgeWarmQueue: edgeWarm.stats(),
-    derivative: { queued: derivative.queueDepth(), max: derivative.maxPending(), dropped: derivative.droppedCount() },
+    derivative: {
+      queued: derivative.queueDepth(),
+      max: derivative.maxPending(),
+      dropped: derivative.droppedCount(),
+      // Bytes not spent because a duplicate original was removed after a
+      // lossless remux, and how many files that was.
+      storageEconomy: hfUpload.storageEconomy ? hfUpload.storageEconomy() : null,
+    },
     jobs,
     journal,
     discord: storageStats,
@@ -760,7 +767,7 @@ figcaption nav a:hover{text-decoration:underline}
 <main>
 <figure style="margin:0">
 ${media}
-<figcaption><span class="name">${title}</span><nav><a href="/files/${encodeURIComponent(row.name)}?original=1&amp;stream=1">Original file</a><a href="/">MewPocket home</a></nav></figcaption>
+<figcaption><span class="name">${title}</span><nav><a href="/files/${encodeURIComponent(row.name)}?original=1&amp;stream=1">${row.original_dropped ? 'Download' : 'Original file'}</a><a href="/">MewPocket home</a></nav></figcaption>
 </figure>
 </main>
 <script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
@@ -863,7 +870,7 @@ async function serveFile(req, res) {
   // The bytes decide the type, not the name the user uploaded. A .mkv/.webm
   // served from its MP4 preview must not claim video/x-matroska: Safari refuses
   // to play a file whose type contradicts its contents.
-  const servingPreview = req.query.original !== '1'
+  const servingPreview = (req.query.original !== '1' || row.original_dropped)
     && row.preview_status === 'ready' && row.preview_key;
   const servedMime = (servingPreview && row.preview_mime) ? row.preview_mime : row.mime;
 

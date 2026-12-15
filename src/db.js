@@ -163,6 +163,10 @@ function migrateFilesTable() {
     preview_url: 'TEXT',
     preview_size: 'INTEGER',
     preview_renditions: 'TEXT',
+    // Set when the stored original was deleted because the derivative is the
+    // same bitstream (a pure container rewrite). ?original=1 falls back to the
+    // preview instead of 404ing.
+    original_dropped: 'INTEGER NOT NULL DEFAULT 0',
   };
   for (const [name, type] of Object.entries(additions)) {
     if (!columns.has(name)) db.exec(`ALTER TABLE files ADD COLUMN ${name} ${type}`);
@@ -309,7 +313,7 @@ function findFileByObjectKey(objectKey) {
 
 // Derivative lifecycle for one file. Only fields explicitly provided are
 // written, so partial updates (e.g. status-only on failure) keep the rest.
-function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, previewRenditions, status } = {}) {
+function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, previewRenditions, status, originalDropped } = {}) {
   const sets = [];
   const values = [];
   if (previewKey !== undefined) { sets.push('preview_key = ?'); values.push(previewKey || null); }
@@ -321,6 +325,7 @@ function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize
     values.push(Array.isArray(previewRenditions) ? JSON.stringify(previewRenditions) : (previewRenditions || null));
   }
   if (status !== undefined) { sets.push('preview_status = ?'); values.push(status || null); }
+  if (originalDropped !== undefined) { sets.push('original_dropped = ?'); values.push(originalDropped ? 1 : 0); }
   if (!sets.length) return;
   values.push(name);
   getDb().prepare(`UPDATE files SET ${sets.join(', ')} WHERE name = ?`).run(...values);

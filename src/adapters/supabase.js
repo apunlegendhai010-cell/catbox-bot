@@ -240,7 +240,7 @@ async function findFileByObjectKey(objectKey) {
 
 // Derivative lifecycle for one file; only explicitly provided fields are
 // written (see src/db.js for the same contract).
-async function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, previewRenditions, status } = {}) {
+async function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, previewRenditions, status, originalDropped } = {}) {
   const row = {};
   if (previewKey !== undefined) row.preview_key = previewKey || null;
   if (previewMime !== undefined) row.preview_mime = previewMime || null;
@@ -250,6 +250,9 @@ async function setFilePreview(name, { previewKey, previewMime, previewUrl, previ
     row.preview_renditions = Array.isArray(previewRenditions) ? JSON.stringify(previewRenditions) : (previewRenditions || null);
   }
   if (status !== undefined) row.preview_status = status || null;
+  // Only sent when asked for, so a deploy that lands before the SQL migration
+  // cannot break ordinary derivative updates.
+  if (originalDropped !== undefined) row.original_dropped = Boolean(originalDropped);
   if (!Object.keys(row).length) return;
   await patch('files', { name: `eq.${name}` }, row);
 }

@@ -112,6 +112,9 @@ function getStorage() {
     // header-signed request the caller must fetch itself (proxy mode).
     async resolveRequest(row, { range, method, original, quality } = {}) {
       const verb = method === 'HEAD' ? 'HEAD' : 'GET';
+      // When the original was removed after a pure container rewrite there is
+      // nothing left to fetch: the preview IS the file.
+      original = Boolean(original) && !(row && row.original_dropped);
       if (row && row.storage === 'hf') {
         const account = hf && hf.get(row.account_id);
         if (account && account.visibility === 'private'
@@ -149,6 +152,7 @@ function getStorage() {
     // original (MP4/JPG plays inline where QuickTime/HEIC does not), unless
     // the caller asks for the original bytes.
     resolve(row, { original, quality } = {}) {
+      original = Boolean(original) && !(row && row.original_dropped);
       if (row && row.storage === 'hf') {
         const rendition = !original ? renditionFor(row, quality) : null;
         const usePreview = !original && row.preview_status === 'ready' && row.preview_key;

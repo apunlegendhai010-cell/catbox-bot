@@ -11,8 +11,8 @@ have to**. This file is the rulebook for those trade-offs. The code lives in
 |---|---|---|---|
 | 1 | MP4 + H.264 8-bit 4:2:0 + AAC/MP3 + index at the front, ≤ 120 MiB | **skip** | 0 |
 | 2 | as above but larger, or a source whose rungs are worth having | **ladder only** | 2 rungs, capped |
-| 3 | as above but the index is at the end | **remux** | ~0 (same bitstream) |
-| 4 | H.264 8-bit 4:2:0 in any other container (`.mkv`, `.mov`, …) | **remux** | ~0 |
+| 3 | as above but the index is at the end | **remux** | ~0 (same bitstream), original deleted |
+| 4 | H.264 8-bit 4:2:0 in any other container (`.mkv`, `.mov`, …) | **remux** | ~0, original deleted |
 | 5 | H.264 but the audio is Opus/Vorbis/AC-3/DTS | **remux + audio-only encode** | a few hundred KB |
 | 6 | HEVC, VP9, AV1, MPEG-4, VC-1/WMV, MPEG-2, H.264 High 10 / 4:2:2 / 4:4:4 | **encode** | bounded by a bitrate ceiling |
 | 7 | anything above 1.5 GiB that still needs to be converted | **left as uploaded** | 0 |
@@ -82,16 +82,32 @@ gets none, and no source gets more than two.
 | HDR (PQ/HLG) | tonemapped to BT.709 before encoding |
 | queue under pressure | only work on an **already playable** MP4 may be dropped; a file that cannot play is never dropped |
 
-## Not done yet, on purpose
+## The original is deleted when it becomes a duplicate
 
-1. **Dropping the original after a lossless remux.** The MP4 *is* the same
-   bitstream, so the `.mkv` next to it is pure duplicate storage. It needs one
-   column (`original_dropped`) so `?original=1` falls back to the preview, and a
-   migration in both the SQLite and Supabase adapters. Worth roughly a 2× saving
-   on every remuxed file; deliberately not bolted on with a hack.
-2. **Content-hash dedup.** Re-uploading the same file stores it twice today. A
+A pure container rewrite copies the video bitstream **and** every audio track,
+so after it succeeds the stored original is a second copy of the same streams in
+a container nothing could play. That is storage spent for nothing, and it is
+removed:
+
+- **Only for a pure rewrite.** If the audio had to be rebuilt (Opus/Vorbis/
+  AC-3/DTS), those bytes exist nowhere else and the original is kept. The rule
+  is `mode === 'remux' && every audio codec was copied`.
+- **Metadata first.** `original_dropped` is written before the object is
+  deleted, so a crash between the two steps leaves a row that already points at
+  the preview — never a dead link.
+- **Readers follow it.** `?original=1` resolves to the preview when the flag is
+  set (and the `Content-Type` follows the preview too, not the old extension),
+  the watch page relabels the link "Download", and the boot-time sweep skips
+  rows whose original is gone instead of retrying a download that cannot work.
+- **A failed delete is not fatal.** The file keeps serving; the duplicate is
+  simply still there and the failure is logged.
+- **Visible cost saving.** `/api/metrics.derivative.storageEconomy` reports
+  `originalsDropped` and `bytesFreed` for the running process.
+
+## Not done yet, on purpose
+1. **Content-hash dedup.** Re-uploading the same file stores it twice today. A
    `content_hash` column with reference counting before delete would remove that
    entirely, but delete (user, admin, expiry) has to become refcount-aware first.
-3. **AV1 as a second `<source>`.** 30–50% smaller at equal quality, but ~4× the
+2. **AV1 as a second `<source>`.** 30–50% smaller at equal quality, but ~4× the
    encode time, and Safari only decodes it on hardware. The watch page already
    emits multiple sources, so this is a contained change when it becomes worth it.

@@ -81,6 +81,40 @@ function isRetryableCompletion(err) {
   );
 }
 
+// Delete the stored original once a lossless remux made it redundant.
+// Metadata first: if the object delete fails, the row still points callers at
+// the preview, so nothing 404s. A failure is logged, never thrown — the file
+// keeps working either way, we just pay for the duplicate.
+async function dropRedundantOriginal(pool, name, objectKey, accountId = null) {
+  // The SQLite adapter returns the row directly and the Supabase one returns a
+  // promise, so wrap before awaiting: calling .catch on a plain row throws.
+  const row = await Promise.resolve().then(() => db.getFile(name)).catch(() => null);
+  if (!row) return { dropped: false, bytesFreed: 0 };
+  await db.setFilePreview(name, { originalDropped: true });
+  originalsDropped += 1;
+  const bytes = Number(row.size) || 0;
+  try {
+    // The caller knows which bucket it just wrote to; the row is only a
+    // fallback in case it was written by another session.
+    await pool.removeObject(accountId || row.account_id, objectKey, bytes);
+    redundantBytesFreed += bytes;
+    console.log(`[derivative] ${name} original dropped (${Math.round(bytes / 1024)} KiB freed)`);
+    return { dropped: true, bytesFreed: bytes };
+  } catch (err) {
+    console.warn(`[derivative] ${name} original could not be removed: ${err.message}`);
+    return { dropped: true, bytesFreed: 0, error: err.message };
+  }
+}
+
+// Storage economy: duplicates removed rather than kept. Only counts what this
+// process actually freed, so a restart resets it — it is a live signal, not a
+// lifetime total.
+let originalsDropped = 0;
+let redundantBytesFreed = 0;
+function storageEconomy() {
+  return { originalsDropped, bytesFreed: redundantBytesFreed };
+}
+
 function register(app) {
   const pool = getStorage().hfPool();
   if (!pool || !pool.enabled) return;
@@ -112,12 +146,18 @@ function register(app) {
       stillExists: async () => {
         try { return Boolean(await db.getFile(name)); } catch { return false; }
       },
-      onReady: async ({ previewKey, previewMime, previewUrl, previewSize, renditions }) => {
+      onReady: async ({ previewKey, previewMime, previewUrl, previewSize, renditions, dropOriginal }) => {
         try {
           await db.setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, previewRenditions: renditions, status: 'ready' });
           // The serving cache still holds the pre-derivative row: drop it so
           // the player picks up the new renditions on the next request.
           await mediaCache.invalidate(name);
+          // A pure container rewrite left two copies of the same streams. Keep
+          // the one that plays. The row is marked first so ?original=1 already
+          // falls back to the preview if the delete below fails.
+          if (dropOriginal) {
+            await dropRedundantOriginal(pool, name, key, account.id);
+          }
           // The version (and therefore every URL) changed: warm the new ones.
           edgeWarm.warmByName(name, () => db.getFile(name)).catch(() => {});
         } catch (err) {
@@ -151,6 +191,12 @@ function register(app) {
       try {
         const stuck = await db.findFilesByPreviewStatus('pending', 10);
         for (const row of stuck || []) {
+          // The original may already be gone (a remux made it redundant and the
+          // delete landed, but the status write did not). Nothing to convert.
+          if (row.original_dropped) {
+            try { await db.setFilePreview(row.name, { status: 'skipped' }); } catch { /* best-effort */ }
+            continue;
+          }
           const account = pool.get(row.account_id);
           const queued = account
             ? queueDerivative(account, row.object_key, row.name, row.mime, row.original_name, row.size, row.expires_at)
@@ -564,4 +610,6 @@ function startSweeper(pool) {
   return timer;
 }
 
-module.exports = { register, startSweeper, sign, unpack };
+module.exports = {
+  register, startSweeper, sign, unpack, storageEconomy, dropRedundantOriginal,
+};
