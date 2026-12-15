@@ -3553,3 +3553,21 @@ html[data-theme="light"] {
   transition:transform .22s linear;
 }
 :root[data-theme="dark"] .batch-bar { background:rgba(255,255,255,.12); }
+
+/* Conversion status in the library -----------------------------------------
+   A video that is still being converted is not playable yet, and the upload
+   finished minutes ago, so the row has to say what is happening right now. */
+.file-status {
+  display:inline-flex; align-items:center; gap:6px; margin-top:4px;
+  font-size:11.5px; line-height:1.2; color:#7a4a63;
+  background:rgba(216,27,96,.08); border:1px solid rgba(216,27,96,.18);
+  padding:2px 8px; border-radius:999px; white-space:nowrap;
+}
+.file-status.is-busy { color:#a0195a; background:rgba(216,27,96,.13); }
+.file-status-dot {
+  width:6px; height:6px; border-radius:50%; background:currentColor;
+  animation:status-pulse 1.4s ease-in-out infinite;
+}
+@keyframes status-pulse { 50% { opacity:.25; transform:scale(.8); } }
+@media (prefers-reduced-motion: reduce) { .file-status-dot { animation:none; } }
+:root[data-theme="dark"] .file-status { color:#f0c6d9; background:rgba(216,27,96,.22); border-color:rgba(216,27,96,.4); }

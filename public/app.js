@@ -1426,9 +1426,87 @@
     }
     return data;
   }
+  // What the transcoder is doing with a file, in the words a person needs.
+  function processingLabel(state) {
+    if (!state) return '';
+    const pct = Number.isFinite(state.percent) ? ` ${Math.round(state.percent)}%` : '';
+    if (state.phase === 'queued') return 'Waiting to convert';
+    if (state.phase === 'download') return `Fetching the original${pct}`;
+    if (state.phase === 'probe') return 'Analysing the video';
+    if (state.phase === 'remux') return `Repackaging${pct}`;
+    if (state.phase === 'encode') return `Converting${pct}`;
+    if (state.phase === 'upload') return 'Finishing the converted file';
+    if (state.phase === 'done') return 'Ready to play';
+    if (state.phase === 'skipped') return 'Ready to play';
+    if (state.phase === 'failed') return 'Original kept, conversion failed';
+    return '';
+  }
+
+  function processingChip(file) {
+    const state = file && file.processing;
+    const text = processingLabel(state);
+    if (!text) return '';
+    // "Ready to play" is a confirmation for the first half minute; after that
+    // the row goes back to being an ordinary file.
+    const settled = state.phase === 'done' || state.phase === 'skipped';
+    if (settled && Number(state.ageMs) > 30 * 1000) return '';
+    const busy = state.phase !== 'done' && state.phase !== 'skipped';
+    return `<span class="file-status${busy ? ' is-busy' : ''}" data-status="${esc(file.name)}"${busy ? ' role="status"' : ''}>${busy ? '<i class="file-status-dot" aria-hidden="true"></i>' : ''}${esc(text)}</span>`;
+  }
+
+  // The library keeps its own copy of the rows, so a status can be refreshed in
+  // place instead of re-rendering the list under the pointer.
+  let processingPoll = 0;
+
+  // A finished conversion changes the bytes behind the URL, so the list is
+  // rebuilt once instead of leaving a stale thumbnail in place.
+  async function refreshLibrary() {
+    const data = await getDashboard();
+    renderFileList(data.files);
+    const query = $('#file-search');
+    if (query && query.value.trim()) query.dispatchEvent(new Event('input'));
+  }
+
+  function startProcessingPoll(files) {
+    const names = (files || []).filter(f => f && f.processing && f.processing.phase !== 'done' && f.processing.phase !== 'skipped').map(f => f.name);
+    if (processingPoll) { clearTimeout(processingPoll); processingPoll = 0; }
+    if (!names.length) return;
+    const tick = async () => {
+      let jobs = {};
+      try {
+        const response = await fetch(`/api/progress?names=${encodeURIComponent(names.join(','))}`, { cache: 'no-store' });
+        if (response.ok) jobs = (await response.json()).jobs || {};
+      } catch { /* the next tick tries again */ }
+      let stillBusy = false;
+      for (const name of names) {
+        const slot = document.querySelector(`[data-status="${name}"]`);
+        const state = jobs[name];
+        if (!slot) { if (state && state.busy) stillBusy = true; continue; }
+        const text = processingLabel(state);
+        const busy = Boolean(state && (state.busy || state.phase === 'queued'));
+        if (!text) { slot.remove(); continue; }
+        slot.classList.toggle('is-busy', busy);
+        slot.textContent = text;
+        if (busy) {
+          stillBusy = true;
+          if (!slot.firstElementChild) slot.insertAdjacentHTML('afterbegin', '<i class="file-status-dot" aria-hidden="true"></i>');
+        }
+      }
+      if (stillBusy) processingPoll = setTimeout(tick, 4000);
+      else {
+        processingPoll = setTimeout(() => { refreshLibrary().catch(() => {}); }, 3000);
+        // …and once more later, so the "Ready to play" confirmation clears
+        // itself instead of waiting for a reload.
+        setTimeout(() => { if (!processingPoll) refreshLibrary().catch(() => {}); }, 34 * 1000);
+        processingPoll = 0;
+      }
+    };
+    processingPoll = setTimeout(tick, 4000);
+  }
+
   function fileRow(file) {
     const originalName = file.originalName || file.name;
-    return `<article class="file-row" data-file-name="${esc(originalName.toLowerCase())}"><div class="file-main">${mediaPreview(file) ? `<span class="file-thumb"${mediaKind(file) === 'video' ? ` data-play="${esc(file.streamUrl || file.url)}" data-title="${esc(originalName)}" aria-label="Play ${esc(originalName)}"` : ''}>${mediaPreview(file)}</span>` : `<span class="file-type">${icon(fileKind(file))}</span>`}<div class="file-labels"><div class="file-name" title="${esc(originalName)}">${esc(originalName)}</div><div class="file-sub">${esc(file.name)}</div></div></div><span class="file-size">${fileSize(file.size)}</span><span class="file-date">${dateShort(file.uploadedAt)}</span><div class="row-actions">${mediaKind(file) === 'video' ? `<button class="icon-button" type="button" data-play="${esc(file.streamUrl || file.url)}" data-title="${esc(originalName)}" aria-label="Play ${esc(originalName)}">${icon('play', true)}</button>` : ''}<button class="icon-button" type="button" data-copy="${esc(file.url)}" aria-label="Copy link for ${esc(originalName)}">${icon('copy', true)}</button><a class="icon-button" href="${esc(file.url)}" target="_blank" rel="noopener" aria-label="Open ${esc(originalName)}">${icon('external', true)}</a><button class="icon-button" type="button" data-delete="${esc(file.name)}" aria-label="Delete ${esc(originalName)}">${icon('trash', true)}</button></div></article>`;
+    return `<article class="file-row" data-file-name="${esc(originalName.toLowerCase())}"><div class="file-main">${mediaPreview(file) ? `<span class="file-thumb"${mediaKind(file) === 'video' ? ` data-play="${esc(file.streamUrl || file.url)}" data-title="${esc(originalName)}" aria-label="Play ${esc(originalName)}"` : ''}>${mediaPreview(file)}</span>` : `<span class="file-type">${icon(fileKind(file))}</span>`}<div class="file-labels"><div class="file-name" title="${esc(originalName)}">${esc(originalName)}</div><div class="file-sub">${esc(file.name)}</div>${processingChip(file)}</div></div><span class="file-size">${fileSize(file.size)}</span><span class="file-date">${dateShort(file.uploadedAt)}</span><div class="row-actions">${mediaKind(file) === 'video' ? `<button class="icon-button" type="button" data-play="${esc(file.streamUrl || file.url)}" data-title="${esc(originalName)}" aria-label="Play ${esc(originalName)}">${icon('play', true)}</button>` : ''}<button class="icon-button" type="button" data-copy="${esc(file.url)}" aria-label="Copy link for ${esc(originalName)}">${icon('copy', true)}</button><a class="icon-button" href="${esc(file.url)}" target="_blank" rel="noopener" aria-label="Open ${esc(originalName)}">${icon('external', true)}</a><button class="icon-button" type="button" data-delete="${esc(file.name)}" aria-label="Delete ${esc(originalName)}">${icon('trash', true)}</button></div></article>`;
   }
   function renderFileList(files) {
     const target = $('#file-list');
@@ -1436,6 +1514,7 @@
     if (!files.length) {
       target.innerHTML = `<div class="empty-state"><span class="upload-glyph">${icon('folder')}</span><h3>Your library is ready when you are.</h3><p>Uploads you make while signed in will appear here. Keep this little space for the files you want to find again.</p><button class="button button-quiet button-small" type="button" data-open-library-upload aria-expanded="false" aria-controls="library-upload-panel">Upload your first file ${icon('arrow', true)}</button></div>`;
     } else target.innerHTML = files.map(fileRow).join('');
+    startProcessingPoll(files);
   }
   async function initLibrary() {
     signOut($('[data-logout]'));
@@ -1639,6 +1718,10 @@
         triggers().forEach(button => { button.disabled = false; });
         dropzone.removeAttribute('aria-busy');
         result.querySelector('[data-cancel-upload]')?.remove();
+        // The row was added from the upload response, which cannot know whether
+        // a conversion will follow. Re-reading the library brings the status
+        // with it, so the card says "Converting 12%" instead of nothing.
+        refreshLibrary().catch(() => {});
       }
     }
 

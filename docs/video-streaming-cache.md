@@ -253,6 +253,28 @@ never playing. `HF_DERIV_MAX_SIZE` still overrides both if you want a lower cap.
 `DERIVATIVE_QUEUE_MAX`, and only work on an already-playable MP4 is ever dropped
 under pressure — a file that cannot play as uploaded is never dropped.
 
+## You can see it happening
+
+Conversion runs minutes after the upload response, so silence is the wrong
+answer to "why will this not play". `src/derivativeProgress.js` keeps a live
+state per file - `queued`, `download`, `probe`, `encode` (or `remux`), `upload`,
+then `done`, `skipped` or `failed` - and the percentage is real: download comes
+from bytes on disk against the expected size, encoding from ffmpeg's own
+`-progress pipe:1` out-time divided by the source duration, clamped so the bar
+never runs backwards when a codec attempt falls through to another.
+
+Two places read it. The library card shows a chip ("Waiting to convert",
+"Analysing the video", "Converting 33%", then "Ready to play" for half a minute)
+and polls `/api/progress` until the file settles, then refreshes the list so the
+thumbnail and link point at the new bytes. The watch page shows a panel above
+the player with the same wording and a progress bar, and reloads itself onto the
+playable version when the conversion finishes - no page reload by hand, and the
+original stays downloadable meanwhile.
+
+`/api/progress?names=a,b,c` is in-memory only: no storage call, no database
+call, no cache. `/api/metrics.derivative.live` counts the jobs that are still
+working.
+
 ## The bucket side takes care of itself
 
 You should not have to reason about Hugging Face namespaces, tokens or quota.

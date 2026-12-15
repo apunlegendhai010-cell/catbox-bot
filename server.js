@@ -30,6 +30,7 @@ const mediaCache = require('./src/mediaCache');
 const { mediaVersion } = require('./src/mediaVersion');
 const edgeWarm = require('./src/edgeWarm');
 const derivative = require('./src/derivative');
+const derivativeProgress = require('./src/derivativeProgress');
 const cache = require('./src/cache');
 const edgePurge = require('./src/edgePurge');
 
@@ -348,6 +349,14 @@ app.post('/internal/journal/reconcile', (req, res) => {
 // Each data source is isolated: a failure in one (for example a transient
 // Supabase outage) degrades that field instead of 500-ing the whole metrics
 // endpoint.
+// Live conversion status for the files a page is showing. Cheap on purpose:
+// it reads an in-memory map and never touches storage or the database.
+app.get('/api/progress', (req, res) => {
+  const names = String(req.query.names || '').split(',').map(n => n.trim()).filter(Boolean).slice(0, 40);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, jobs: derivativeProgress.snapshot(names) });
+});
+
 app.get('/api/metrics', asyncRoute(async (req, res) => {
   let jobs = null;
   if (db.getDb && db.getDb()) {
@@ -408,6 +417,7 @@ app.get('/api/metrics', asyncRoute(async (req, res) => {
       // The worker pool: how many encodes run at once, how many may, and the
       // thread budget each one gets.
       ...derivative.poolState(),
+      live: derivativeProgress.activeCount(),
       // Bytes not spent because a duplicate original was removed after a
       // lossless remux, and how many files that was.
       storageEconomy: hfUpload.storageEconomy ? hfUpload.storageEconomy() : null,
@@ -512,6 +522,9 @@ app.get('/api/dashboard', asyncRoute(async (req, res) => {
       url: publicUrl(req, `/files/${file.name}`),
       streamUrl: publicUrl(req, `/files/${file.name}?stream=1&v=${mediaVersion(file)}`),
       renditions: renditionUrls(req, file),
+      // A conversion running right now (or one that finished a minute ago) so
+      // the card can say what is happening without a second request per file.
+      processing: derivativeProgress.describe(file.name),
     })),
     albums,
   });
@@ -531,6 +544,9 @@ app.get('/api/albums/:short', asyncRoute(async (req, res) => {
       url: publicUrl(req, `/files/${file.name}`),
       streamUrl: publicUrl(req, `/files/${file.name}?stream=1&v=${mediaVersion(file)}`),
       renditions: renditionUrls(req, file),
+      // A conversion running right now (or one that finished a minute ago) so
+      // the card can say what is happening without a second request per file.
+      processing: derivativeProgress.describe(file.name),
     })),
   });
 }));
@@ -766,6 +782,16 @@ function sendWatchPage(req, res, row) {
     ? `<a href="${downloadHref}">Download</a><a href="${originalHref}">Original${originalExt ? ` (${escHtml(originalExt.slice(1))})` : ''}</a>`
     : `<a href="${downloadHref}">Download</a>`;
   const renditions = kind === 'video' ? renditionUrls(req, row) : [];
+  // A video that is being converted cannot play yet: say so on the page rather
+  // than showing a player that fails silently.
+  const liveState = derivativeProgress.describe(row.name);
+  const pending = row.preview_status === 'pending' || (liveState && liveState.busy);
+  const processing = pending
+    ? {
+      title: 'Converting this video so it plays everywhere',
+      note: 'The original still downloads below. This page updates by itself when the playable version is ready.',
+    }
+    : null;
   const media = kind === 'video'
     ? (renditions.length > 1
       // This page exists to play one file, so ask for the bytes immediately
@@ -791,16 +817,48 @@ figcaption{display:flex;justify-content:space-between;align-items:center;gap:16p
 figcaption .name{word-break:break-all}
 figcaption nav a{color:#f8bbd0;text-decoration:none;margin-left:16px}
 figcaption nav a:hover{text-decoration:underline}
+.processing{display:flex;flex-direction:column;gap:8px;margin:0 0 14px;padding:14px 16px;border-radius:12px;background:rgba(216,27,96,.12);border:1px solid rgba(216,27,96,.35)}
+.processing strong{font-size:15px;font-weight:600}
+.processing span{font-size:13px;opacity:.78}
+.processing-track{height:6px;border-radius:999px;background:rgba(255,255,255,.14);overflow:hidden}
+.processing-track i{display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,#d81b60,#f06292);transition:width .4s ease}
 </style>
 </head>
 <body>
 <main>
 <figure style="margin:0">
+${processing ? `<div class="processing" id="processing" role="status" aria-live="polite"><strong id="processing-title">${escHtml(processing.title)}</strong><span id="processing-note">${escHtml(processing.note)}</span><div class="processing-track"><i id="processing-bar"></i></div></div>` : ''}
 ${media}
 <figcaption><span class="name">${title}</span><nav>${links}<a href="/">MewPocket home</a></nav></figcaption>
 </figure>
 </main>
 <script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
+${pending ? `<script>
+// Poll the conversion until the playable version exists, then reload onto it.
+(function(){
+  var name=${JSON.stringify(row.name)};
+  var box=document.getElementById('processing');
+  var bar=document.getElementById('processing-bar');
+  var note=document.getElementById('processing-note');
+  var reads={queued:'Waiting for its turn',download:'Fetching the original',probe:'Analysing the video',remux:'Repackaging',encode:'Converting',upload:'Finishing the converted file'};
+  function tick(){
+    fetch('/api/progress?names='+encodeURIComponent(name),{cache:'no-store'})
+      .then(function(r){return r.ok?r.json():null;})
+      .then(function(data){
+        var job=data&&data.jobs&&data.jobs[name];
+        if(!job){note.textContent='Waiting for its turn';return setTimeout(tick,4000);}
+        if(job.phase==='done'||job.phase==='skipped'){note.textContent='Ready. Reloading the player…';setTimeout(function(){location.reload();},800);return;}
+        if(job.phase==='failed'){note.textContent='The conversion failed, so the original is served instead.';if(box)box.style.borderColor='rgba(255,180,0,.5)';return;}
+        var label=reads[job.phase]||'Working';
+        note.textContent=Number.isFinite(job.percent)?label+' · '+Math.round(job.percent)+'%':label;
+        if(bar&&Number.isFinite(job.percent))bar.style.width=Math.max(2,job.percent)+'%';
+        setTimeout(tick,3000);
+      })
+      .catch(function(){setTimeout(tick,6000);});
+  }
+  tick();
+})();
+</script>` : ''}
 <script>
 // Start on the rendition that fits this connection instead of always the
 // highest: reorder the <source> elements before the browser picks one. The

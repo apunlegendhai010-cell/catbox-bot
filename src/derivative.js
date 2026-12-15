@@ -21,6 +21,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
+const progress = require('./derivativeProgress');
 const path = require('path');
 const { config } = require('./config');
 const {
@@ -318,18 +319,42 @@ function probeMedia(input) {
 // Every ffmpeg invocation gets an explicit thread budget. Without it each one
 // takes -threads 0 (all cores), and the moment two encodes overlap they fight
 // for the same cores and finish slower than one running alone.
-function withThreadBudget(args) {
+function withThreadBudget(args, { report = false } = {}) {
   const list = Array.isArray(args) ? args.slice() : [];
   if (!list.length) return list;
   const threads = String(threadsPerJob());
   const output = list.pop();
-  return [...list, '-threads', threads, '-filter_threads', threads, output];
+  // -progress writes key=value lines to stdout, which is what a real percentage
+  // needs; -nostats keeps the same numbers out of stderr.
+  const progressArgs = report ? ['-progress', 'pipe:1', '-nostats'] : [];
+  return [...list, ...progressArgs, '-threads', threads, '-filter_threads', threads, output];
 }
 
-function runFfmpegArgs(args, timeoutMs) {
+// ffmpeg reports elapsed output time while it encodes. Divided by the source
+// duration that is an honest percentage, not a guess.
+function parseFfmpegProgress(text) {
+  const match = /(?:out_time_ms|out_time_us)=(\d+)/.exec(String(text || ''));
+  if (!match) return null;
+  const micros = Number(match[1]);
+  return Number.isFinite(micros) ? micros / 1e6 : null;
+}
+
+function runFfmpegArgs(args, timeoutMs, { onOutTime } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(config.large.ffmpegPath, withThreadBudget(args), { stdio: ['ignore', 'ignore', 'pipe'] });
+    const report = typeof onOutTime === 'function';
+    const child = spawn(config.large.ffmpegPath, withThreadBudget(args, { report }), { stdio: ['ignore', report ? 'pipe' : 'ignore', 'pipe'] });
     let tail = '';
+    let outTail = '';
+    if (report) {
+      child.stdout.on('data', d => {
+        outTail = (outTail + d.toString()).slice(-2048);
+        const seconds = parseFfmpegProgress(outTail);
+        if (seconds !== null) {
+          outTail = '';
+          try { onOutTime(seconds); } catch { /* a bad listener must not kill the encode */ }
+        }
+      });
+    }
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
@@ -369,13 +394,17 @@ function attemptBudgetMs(sizeBytes, msPerMb, minMs, maxMs) {
 //      through automatically.
 //   3. Software libx264 at the planner's CRF/preset with a bitrate ceiling, so
 //      the output can never be larger than the source had room for.
-async function transcodeVideo(input, output, sizeBytes, probe, decision) {
+async function transcodeVideo(input, output, sizeBytes, probe, decision, onProgress) {
   const meta = probe || await probeMedia(input).catch(() => null);
   const plan = decision || planCompression({ probe: meta, size: sizeBytes, container: 'other' });
   const copyAudio = Boolean(meta && meta.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
+  const duration = Number(meta && meta.duration) || 0;
+  const reporter = typeof onProgress === 'function' && duration > 0
+    ? seconds => onProgress(Math.min(100, (seconds / duration) * 100))
+    : undefined;
   if (plan.mode === 'remux') {
     const args = buildFfmpegArgs('video', input, output, { encoder: 'remux', copyAudio, audio: plan.audio });
-    await runFfmpegArgs(args, attemptBudgetMs(sizeBytes, 600, 2 * MINUTE, 15 * MINUTE));
+    await runFfmpegArgs(args, attemptBudgetMs(sizeBytes, 600, 2 * MINUTE, 15 * MINUTE), { onOutTime: reporter });
     return 'remux';
   }
   const preferred = await detectVideoEncoder();
@@ -409,7 +438,7 @@ async function transcodeVideo(input, output, sizeBytes, probe, decision) {
   let lastErr = null;
   for (const attempt of attempts) {
     try {
-      await runFfmpegArgs(attempt.args, attempt.timeoutMs);
+      await runFfmpegArgs(attempt.args, attempt.timeoutMs, { onOutTime: reporter });
       return attempt.label;
     } catch (err) {
       lastErr = err;
@@ -615,6 +644,8 @@ async function deriveOnce(job) {
   }
   const access = jobAccess(job);
   const previewKey = previewKeyFor(key, plan);
+  const label = job.name || key;
+  progress.set(label, { phase: 'download', percent: 0, mode: null });
   // A playable MP4 under the skip threshold needs no work at all. Answer that
   // from the first 64 KiB instead of downloading the whole object to find out.
   let faststart = null;
@@ -630,12 +661,26 @@ async function deriveOnce(job) {
   try {
     const input = path.join(dir, plan.kind === 'video' ? 'source.mov' : 'source.heic');
     const output = path.join(dir, `out.${plan.previewExt}`);
-    await access.fetchSource(input);
+    // Bytes on disk against the expected size is an honest download percentage
+    // for both storage paths, without threading a counter through each fetcher.
+    const expected = Number(job.size) || 0;
+    const watch = expected > 0 ? setInterval(() => {
+      fsp.stat(input).then(stat => {
+        progress.set(label, { phase: 'download', percent: progress.fraction(stat.size, expected) });
+      }).catch(() => {});
+    }, 400) : null;
+    if (watch && typeof watch.unref === 'function') watch.unref();
+    try {
+      await access.fetchSource(input);
+    } finally {
+      if (watch) clearInterval(watch);
+    }
     const { size: inputBytes } = await fsp.stat(input);
     if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
 
     if (plan.kind !== 'video') {
       await runFfmpegArgs(buildFfmpegArgs('image', input, output), attemptBudgetMs(inputBytes, 2000, 2 * MINUTE, 10 * MINUTE));
+      progress.set(label, { phase: 'upload', percent: null, mode: 'image' });
       const stored = await access.putObject(previewKey, plan.previewMime, output);
       const renditions = [{ height: null, key: stored.key || previewKey, mime: plan.previewMime, size: stored.size, url: stored.url }];
       console.log(`[derivative] ${job.name || key} via image`);
@@ -651,6 +696,7 @@ async function deriveOnce(job) {
     }
 
     // One probe decides everything: remux, encode, or nothing at all.
+    progress.set(label, { phase: 'probe', percent: null });
     const probe = await probeMedia(input).catch(() => null);
     const decision = planCompression({
       probe,
@@ -689,7 +735,10 @@ async function deriveOnce(job) {
       return { previewKey: null, previewMime: null, previewUrl: null, previewSize: total, renditions, mode: 'ladder-only' };
     }
 
-    const mode = await transcodeVideo(input, output, inputBytes, probe, decision);
+    progress.set(label, { phase: decision.mode === 'remux' ? 'remux' : 'encode', percent: 0, mode: decision.mode });
+    const mode = await transcodeVideo(input, output, inputBytes, probe, decision, percent => {
+      progress.set(label, { phase: decision.mode === 'remux' ? 'remux' : 'encode', percent });
+    });
     const outputBytes = (await fsp.stat(output)).size;
 
     // Never replace something that already works with something that is not
@@ -706,6 +755,7 @@ async function deriveOnce(job) {
       return { skip: true, reason: verdict.reason };
     }
 
+    progress.set(label, { phase: 'upload', percent: null, mode });
     const primary = await access.putObject(previewKey, plan.previewMime, output);
     const primarySize = primary.size;
     const renditions = [{
@@ -821,6 +871,12 @@ function jobKey(job) {
   return String((job && (job.name || job.key)) || '');
 }
 
+// Terminal state for the status readers: a finished job keeps answering for a
+// few minutes so a page that is already polling sees "ready" instead of nothing.
+function settle(name, phase, patch = {}) {
+  try { progress.set(name, { phase, percent: phase === 'done' ? 100 : null, ...patch }); } catch { /* best-effort */ }
+}
+
 // Test seam: the pool's scheduling rules (slots, priority, dedupe) are worth
 // testing without four real transcodes, so the worker function is swappable.
 let deriveRunner = job => deriveOnce(job);
@@ -832,10 +888,12 @@ async function runJob(job) {
       // Terminal, not retryable: without this the boot-time sweep would
       // re-queue the same already-fine file on every session forever.
       console.log(`[derivative] ${job.name || job.key} left as uploaded (${result.reason})`);
+      settle(job.name || job.key, 'skipped', { reason: result.reason });
       if (job.onSkip) await job.onSkip(result);
       completedJobs += 1;
     } else if (job.onReady) {
       await job.onReady(result);
+      settle(job.name || job.key, 'done', { mode: result && result.mode });
       completedJobs += 1;
     }
   } catch (err) {
@@ -844,6 +902,7 @@ async function runJob(job) {
     // pending so a later session (with ffmpeg) retries it.
     if (err.code !== 'NO_FFMPEG') {
       console.warn(`[derivative] ${job.name || job.key} failed: ${err.message}`);
+      settle(job.name || job.key, 'failed', { reason: 'conversion-failed' });
       try { if (job.onFail) await job.onFail(err); } catch { /* best-effort */ }
     } else {
       console.warn(`[derivative] skipped, ffmpeg unavailable: ${job.name || job.key}`);
@@ -894,6 +953,7 @@ function enqueueDerive(job) {
   // opens and one that does not.
   if (droppable) optQueue.push(job);
   else mustQueue.push(job);
+  try { progress.set(key, { phase: 'queued' }); } catch { /* best-effort */ }
   pump();
   return true;
 }
