@@ -206,7 +206,10 @@ app.use(express.static(path.join(__dirname, 'public'), {
     // sw.js is in this list too: a stale media service worker would keep
     // answering range requests from an old cache policy.
     if (name === 'index.html' || name === 'app.js' || name === 'sw.js' || name === 'upload-queue.js' || name === 'batch-ui.js') {
-      res.setHeader('Cache-Control', 'no-cache');
+      // no-transform asks the CDN to deliver the document as written. Cloudflare
+      // otherwise appends its own analytics beacon and bot-detection script to
+      // the HTML, and both show up in the console as failed resources.
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
       return;
     }
     // Hashed/versioned static assets can be cached longer.
@@ -874,7 +877,12 @@ async function serveFile(req, res) {
   // to play a file whose type contradicts its contents.
   const servingPreview = (req.query.original !== '1' || row.original_dropped)
     && row.preview_status === 'ready' && row.preview_key;
-  const servedMime = (servingPreview && row.preview_mime) ? row.preview_mime : row.mime;
+  // Rows recorded before the type fix carry application/octet-stream for files
+  // whose name (or preview) says exactly what they are. Recover the type at
+  // serve time so an older video plays instead of downloading as a blob.
+  const servedMime = (servingPreview && row.preview_mime)
+    ? row.preview_mime
+    : util.resolveMime(row.mime, row.original_name, row.name);
 
   if (row && row.storage === 'hf') {
     if (resolved.headers) {
@@ -1018,7 +1026,11 @@ if (config.discord.transport === 'mock') {
 /* ----------------------------- browser pages --------------------------- */
 
 const browserPages = ['/', '/nofun.php', '/faq.php', '/tools.php', '/legal.php', '/contact.php', '/credits.php', '/litterbox.php', '/a/:short', '/user/login.php', '/user/register.php', '/user/forgotpassword.php', '/user/index.php', '/user/albums.php'];
-app.get(browserPages, (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+app.get(browserPages, (req, res) => {
+  // Same reason as the static handler: keep the CDN from rewriting the shell.
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
 app.get('/ops', (req, res) => res.sendFile(path.join(__dirname, 'public', 'ops.html')));
 
 /* ------------------------------ contact -------------------------------- */

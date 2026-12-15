@@ -33,10 +33,19 @@ function extOf(filename) {
 
 // Keep a display-friendly version of the client-supplied name (extension
 // matters, the rest is cosmetic). Never used for storage paths.
+//
+// Truncation keeps the extension: "Watch some long title.mp4" cut to 100
+// characters used to lose the ".mp4", and a name with no extension is what
+// made uploads land as "<id>.bin" - a file the browser then refused to play.
 function sanitizeOriginalName(filename) {
   const base = String(filename || '').split(/[\\/]/).pop();
-  const cleaned = base.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 100);
-  return cleaned || 'file';
+  const cleaned = base.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '');
+  if (cleaned.length <= 100) return cleaned || 'file';
+  const dot = cleaned.lastIndexOf('.');
+  const suffix = dot > 0 && cleaned.length - dot <= 9 ? cleaned.slice(dot) : '';
+  const stem = suffix ? cleaned.slice(0, dot) : cleaned;
+  const room = Math.max(1, 100 - suffix.length);
+  return (stem.slice(0, room) || 'file') + suffix;
 }
 
 function isBlockedUpload(filename, mimetype) {
@@ -56,6 +65,8 @@ const MIME_BY_EXT = {
   // video
   mp4: 'video/mp4', webm: 'video/webm', mkv: 'video/x-matroska', mov: 'video/quicktime',
   avi: 'video/x-msvideo', m4v: 'video/x-m4v', mpg: 'video/mpeg', mpeg: 'video/mpeg',
+  ts: 'video/mp2t', m2ts: 'video/mp2t', mts: 'video/mp2t', ogv: 'video/ogg',
+  flv: 'video/x-flv', wmv: 'video/x-ms-wmv', '3gp': 'video/3gpp', '3g2': 'video/3gpp2',
   // audio
   mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', flac: 'audio/flac',
   m4a: 'audio/mp4', aac: 'audio/aac', wma: 'audio/x-ms-wma', opus: 'audio/opus',
@@ -72,9 +83,18 @@ const MIME_BY_EXT = {
 const EXT_BY_MIME = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp',
   'image/bmp': 'bmp', 'image/svg+xml': 'svg', 'image/x-icon': 'ico', 'image/avif': 'avif',
+  'image/heic': 'heic', 'image/heif': 'heif',
   'video/mp4': 'mp4', 'video/webm': 'webm', 'video/x-matroska': 'mkv', 'video/quicktime': 'mov',
-  'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/ogg': 'ogg', 'audio/flac': 'flac',
-  'audio/mp4': 'm4a', 'application/pdf': 'pdf', 'application/json': 'json',
+  'video/x-msvideo': 'avi', 'video/x-m4v': 'm4v', 'video/mpeg': 'mpg',
+  // Browser/add-on spellings of the same containers. "video/vnd.dlna.mpeg-tts"
+  // is what Chrome reports for a .ts file; without these an upload landed as
+  // "<id>.bin" even though the bytes are a known container.
+  'video/mp2t': 'ts', 'video/vnd.dlna.mpeg-tts': 'ts', 'video/x-flv': 'flv',
+  'video/x-ms-wmv': 'wmv', 'video/ogg': 'ogv', 'video/3gpp': '3gp', 'video/3gpp2': '3g2',
+  'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/ogg': 'ogg',
+  'audio/flac': 'flac', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/aac': 'aac',
+  'audio/opus': 'opus',
+  'application/pdf': 'pdf', 'application/json': 'json',
   'text/plain': 'txt', 'text/html': 'html', 'application/zip': 'zip',
 };
 
@@ -82,8 +102,43 @@ function mimeFor(name) {
   return MIME_BY_EXT[extOf(name) || ''] || 'application/octet-stream';
 }
 
+// Container names a fallback may return. Anything else stays "bin": inventing
+// an extension from an arbitrary subtype token produces names like "clip.odd".
+const CONTAINER_TOKENS = new Set([
+  'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'mpg', 'mpeg', 'ts', 'm2ts', 'mts',
+  'flv', 'wmv', 'ogv', '3gp', '3g2', 'divx', 'rmvb',
+  'mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus', 'wma',
+  'heic', 'heif', 'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'tif', 'tiff',
+]);
+
 function extForMime(mime) {
-  return EXT_BY_MIME[String(mime || '').split(';')[0].trim().toLowerCase()] || 'bin';
+  const clean = String(mime || '').split(';')[0].trim().toLowerCase();
+  const known = EXT_BY_MIME[clean];
+  if (known) return known;
+  // "video/*" that is not in the table still names a container in most cases:
+  // keep the last token when it looks like one instead of throwing the type
+  // away and calling the file ".bin".
+  const family = clean.split('/')[0];
+  const subtype = clean.split('/')[1] || '';
+  if (family === 'video' || family === 'audio' || family === 'image') {
+    const token = subtype.split(/[.+-]/).filter(Boolean).pop() || '';
+    if (CONTAINER_TOKENS.has(token)) return token;
+  }
+  return 'bin';
+}
+
+// The media type a request/record should carry. Browsers send
+// "application/octet-stream" when they do not know a container, which used to
+// beat the extension and left playable videos served as a generic download.
+function resolveMime(reported, ...names) {
+  const candidate = String(reported || '').split(';')[0].trim().toLowerCase();
+  const generic = !candidate || candidate === 'application/octet-stream' || candidate === 'binary/octet-stream';
+  if (!generic) return candidate;
+  for (const name of names) {
+    const guessed = MIME_BY_EXT[extOf(name) || ''];
+    if (guessed) return guessed;
+  }
+  return 'application/octet-stream';
 }
 
 function isImageMime(mime) { return /^image\//.test(mime); }
@@ -170,7 +225,7 @@ function limitMessage() {
 module.exports = {
   randomName, randomUserhash,
   extOf, sanitizeOriginalName, isBlockedUpload,
-  mimeFor, extForMime, isImageMime, isVideoMime, isAudioMime,
+  mimeFor, extForMime, resolveMime, isImageMime, isVideoMime, isAudioMime,
   hashPassword, verifyPassword,
   parseCookies, serializeCookie,
   escapeHtml, isValidEmail, humanSize, hashFile, limitMessage,

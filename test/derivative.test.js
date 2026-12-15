@@ -107,8 +107,15 @@ test('files expiring soon are not planned', () => {
 });
 
 test('oversize originals are not planned', () => {
-  assert.equal(derivativePlan({ mime: 'video/quicktime', originalName: 'huge.mov', size: 600 * MB }), null);
+  const { config } = require('../src/config');
+  // "Oversize" follows the same ceiling conversion obeys. It used to be a
+  // separate 500 MiB limit, which silently left every larger video unconverted
+  // (and therefore unplayable).
+  const over = config.large.derivativeMaxBytes + MB;
+  assert.equal(derivativePlan({ mime: 'video/quicktime', originalName: 'huge.mov', size: over }), null);
   assert.equal(derivativePlan({ mime: 'video/quicktime', originalName: 'huge.mov', size: 0 }), null);
+  assert.ok(derivativePlan({ mime: 'video/quicktime', originalName: 'ok.mov', size: 600 * MB }),
+    '600 MB is inside the conversion budget and must be planned');
 });
 
 test('video ffmpeg args produce a universal, faststart H.264 MP4', () => {

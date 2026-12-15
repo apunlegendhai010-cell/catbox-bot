@@ -25,7 +25,7 @@ const { getStorage } = require('./storage');
 const mediaCache = require('./mediaCache');
 const edgeWarm = require('./edgeWarm');
 const {
-  randomName, extOf, extForMime, sanitizeOriginalName, isBlockedUpload, mimeFor,
+  randomName, extOf, extForMime, sanitizeOriginalName, isBlockedUpload, mimeFor, resolveMime,
   hashFile, limitMessage,
 } = require('./util');
 
@@ -53,10 +53,14 @@ async function allocateName(originalName, mime) {
 async function commitUpload(context, tmpPath, originalName, mime, size, expiresAt = null, idempotencyKey = null) {
   const name = await allocateName(originalName, mime);
   const sha256 = await hashFile(tmpPath);
+  // A browser that does not know a container sends application/octet-stream.
+  // Trusting that literally left playable videos served as generic blobs, so an
+  // unknown type now defers to the extension of the name the user uploaded.
+  const finalMime = resolveMime(mime, originalName, name);
   const stored = await getStorage().upload({
     filePath: tmpPath,
     originalName: sanitizeOriginalName(originalName),
-    mime: mime || mimeFor(name),
+    mime: finalMime,
     size,
     idempotencyKey,
   });
@@ -64,7 +68,7 @@ async function commitUpload(context, tmpPath, originalName, mime, size, expiresA
     name,
     ownerHash: context.ownerHash || null,
     originalName: sanitizeOriginalName(originalName),
-    mime: mime || mimeFor(name),
+    mime: finalMime,
     size,
     sha256,
     expiresAt,

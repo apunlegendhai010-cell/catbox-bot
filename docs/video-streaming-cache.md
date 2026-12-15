@@ -199,7 +199,10 @@ CRF and with what bitrate ceiling, is the compression policy: see
 
 **Bounded work.** `DERIVATIVE_MAX_SOURCE_BYTES` (1.5 GiB) is the point where a
 conversion would cost more than it is worth; above it the original is served
-unchanged, which still plays in Chrome and VLC. The queue is capped by
+unchanged, which still plays in Chrome and VLC. The planning ceiling
+(`derivativeMaxBytes`) uses the same number: it was 500 MiB, so any video over
+half a gigabyte was never planned and never converted — which is the same as
+never playing. `HF_DERIV_MAX_SIZE` still overrides both if you want a lower cap. The queue is capped by
 `DERIVATIVE_QUEUE_MAX`, and only work on an already-playable MP4 is ever dropped
 under pressure — a file that cannot play as uploaded is never dropped.
 
