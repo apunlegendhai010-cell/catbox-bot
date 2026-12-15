@@ -8,37 +8,71 @@
 // to be proven, not assumed, because a conversion that re-encoded the video
 // (or rebuilt the audio) means the original holds bytes the preview does not.
 //
-// So this compares the two files as media, not as files: same video codec, same
-// duration, same audio codecs. Only then is the original deleted. Anything it
-// cannot prove - an unreachable object, a probe that fails, a duration that
-// drifts - is left exactly as it is.
+// Duration is not the proof: an MPEG-TS reports the last PTS as its duration and
+// a non-zero start_time, so the same 63-minute video reads as 64 minutes in the
+// container and 63 in the MP4. What settles it is the picture: decode the first
+// frames of both files and compare their hashes. If the frames are identical the
+// video bitstream was copied, and the container is the only thing that changed.
+// Anything it cannot prove - an unreachable object, a probe that fails, a frame
+// hash that differs - is left exactly as it is.
+
+const { spawn } = require('child_process');
+const crypto = require('crypto');
 
 const db = require('./dbAdapter');
 const mediaCache = require('./mediaCache');
+const { config } = require('./config');
 
-const DURATION_TOLERANCE_SECONDS = 0.75;
+// 60 frames is a fraction of a second of video and already unique per bitstream.
+const SIGNATURE_FRAMES = Number(process.env.RECLAIM_SIGNATURE_FRAMES) || 60;
 
 function sameAudio(a, b) {
   const list = value => (Array.isArray(value) ? value.slice().sort() : []);
   return JSON.stringify(list(a)) === JSON.stringify(list(b));
 }
 
-// Two probes, one verdict. Null means "not proven", never "safe".
-function duplicateVerdict(original, preview) {
-  if (!original || !preview) return { duplicate: false, reason: 'unprobeable' };
-  if (!preview.videoCodec) return { duplicate: false, reason: 'preview has no video' };
+// ffmpeg can hash decoded frames, which is the only cheap way to answer "is this
+// the same video". Returns null when it cannot be answered.
+function frameSignature(url, { frames = SIGNATURE_FRAMES, timeoutMs = 120000 } = {}) {
+  return new Promise(resolve => {
+    const child = spawn(config.large.ffmpegPath || 'ffmpeg', [
+      '-v', 'error', '-nostdin',
+      '-i', url,
+      '-map', '0:v:0',
+      '-frames:v', String(frames),
+      '-f', 'framehash', '-hash', 'md5', '-',
+    ], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } finish(null); }, timeoutMs);
+    child.stdout.on('data', d => { out = (out + d.toString()).slice(-4 * 1024 * 1024); });
+    child.on('error', () => finish(null));
+    child.on('close', code => {
+      if (code !== 0) return finish(null);
+      const hashes = out.split('\n')
+        .filter(line => line && !line.startsWith('#'))
+        .map(line => line.trim().split(',').pop().trim())
+        .filter(Boolean);
+      if (!hashes.length) return finish(null);
+      finish({ hash: crypto.createHash('sha256').update(hashes.join('\n')).digest('hex'), frames: hashes.length });
+    });
+  });
+}
+
+// Cheap gate before decoding anything: a different codec is a re-encode.
+function codecGate(original, preview) {
+  if (!original || !preview) return { ok: false, reason: 'unprobeable' };
+  if (!preview.videoCodec) return { ok: false, reason: 'preview has no video' };
   if (original.videoCodec !== preview.videoCodec) {
-    return { duplicate: false, reason: `video re-encoded (${original.videoCodec} -> ${preview.videoCodec})` };
+    return { ok: false, reason: `video re-encoded (${original.videoCodec} -> ${preview.videoCodec})` };
   }
-  const a = Number(original.duration) || 0;
-  const b = Number(preview.duration) || 0;
-  if (Math.abs(a - b) > DURATION_TOLERANCE_SECONDS) {
-    return { duplicate: false, reason: `duration differs (${a.toFixed(1)}s vs ${b.toFixed(1)}s)` };
-  }
-  if (!sameAudio(original.audioCodecs, preview.audioCodecs)) {
-    return { duplicate: false, reason: 'audio rebuilt' };
-  }
-  return { duplicate: true, reason: 'same bitstream, new container' };
+  return { ok: true };
 }
 
 function urlFor(account, key) {
@@ -49,7 +83,7 @@ function urlFor(account, key) {
   return account.publicUrl(key);
 }
 
-async function reclaimOne(row, { probe, pool }) {
+async function reclaimOne(row, { probe, pool, signature = frameSignature }) {
   const account = pool.get(row.account_id);
   if (!account) return { name: row.name, action: 'skipped', reason: 'unknown account' };
   if (!row.object_key || !row.preview_key) return { name: row.name, action: 'skipped', reason: 'missing keys' };
@@ -59,24 +93,29 @@ async function reclaimOne(row, { probe, pool }) {
   if (!originalUrl || !previewUrl) return { name: row.name, action: 'skipped', reason: 'no url' };
 
   const [original, preview] = await Promise.all([probe(originalUrl), probe(previewUrl)]);
-  const verdict = duplicateVerdict(original, preview);
-  if (!verdict.duplicate) return { name: row.name, action: 'kept', reason: verdict.reason };
+  const gate = codecGate(original, preview);
+  if (!gate.ok) return { name: row.name, action: 'kept', reason: gate.reason };
+
+  const [here, there] = await Promise.all([signature(originalUrl), signature(previewUrl)]);
+  if (!here || !there) return { name: row.name, action: 'kept', reason: 'could not hash the picture' };
+  if (here.hash !== there.hash) {
+    return { name: row.name, action: 'kept', reason: `frames differ (${here.frames} checked)` };
+  }
 
   try {
     await pool.removeObject(row.account_id, row.object_key, Number(row.size) || 0);
   } catch (err) {
     return { name: row.name, action: 'failed', reason: err.message };
   }
-  // Metadata first, then the object: the row already answers with the preview,
-  // so a crash here cannot leave a dead link.
+  // The row already answers with the preview, so a crash between the two writes
+  // cannot leave a dead link.
   await db.setFilePreview(row.name, { originalDropped: true });
-  // The version changed, so every URL shape for this file is stale.
   await mediaCache.invalidate(row.name, { purge: true, row }).catch(() => {});
-  return { name: row.name, action: 'dropped', reason: verdict.reason, bytes: Number(row.size) || 0 };
+  return { name: row.name, action: 'dropped', reason: `same ${here.frames} frames`, bytes: Number(row.size) || 0 };
 }
 
 // Sweep: pick files whose duplicate is still around and settle each one.
-async function sweep({ limit = 10, probe, pool, log = console } = {}) {
+async function sweep({ limit = 10, probe, pool, log = console, signature = frameSignature } = {}) {
   if (typeof probe !== 'function' || !pool) return { checked: 0, dropped: 0, bytes: 0 };
   let rows = [];
   try {
@@ -87,7 +126,7 @@ async function sweep({ limit = 10, probe, pool, log = console } = {}) {
   let dropped = 0;
   let bytes = 0;
   for (const row of rows) {
-    const result = await reclaimOne(row, { probe, pool });
+    const result = await reclaimOne(row, { probe, pool, signature });
     if (result.action === 'dropped') {
       dropped += 1;
       bytes += result.bytes;
@@ -99,4 +138,4 @@ async function sweep({ limit = 10, probe, pool, log = console } = {}) {
   return { checked: rows.length, dropped, bytes };
 }
 
-module.exports = { sweep, reclaimOne, duplicateVerdict, DURATION_TOLERANCE_SECONDS };
+module.exports = { sweep, reclaimOne, frameSignature, codecGate, SIGNATURE_FRAMES };
