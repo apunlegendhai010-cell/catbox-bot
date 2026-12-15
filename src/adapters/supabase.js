@@ -168,6 +168,7 @@ async function recordFile({
   name, ownerHash, originalName, mime, size, sha256, expiresAt,
   botId, channelId, messageId, attachmentId, cdnUrl, cdnExpiresAt, status = 'ready',
   storage = 'discord', accountId, objectKey,
+  previewKey, previewMime, previewStatus, previewUrl,
 }) {
   // Idempotent replay after a lost acknowledgement; see src/db.js.
   const row = {
@@ -194,6 +195,14 @@ async function recordFile({
     row.storage = storage || 'discord';
     row.account_id = accountId || null;
     row.object_key = objectKey || null;
+  }
+  // Derivative columns arrive with the transcode migration; send them only
+  // when a derivative is actually planned, for the same reason as above.
+  if (previewKey || previewMime || previewStatus || previewUrl) {
+    row.preview_key = previewKey || null;
+    row.preview_mime = previewMime || null;
+    row.preview_status = previewStatus || null;
+    row.preview_url = previewUrl || null;
   }
   await upsert('files', row);
 }
@@ -227,6 +236,26 @@ async function filesByOwner(ownerHash) {
 async function findFileByObjectKey(objectKey) {
   if (!objectKey) return null;
   return first('files', { object_key: `eq.${objectKey}`, limit: 1 });
+}
+
+// Derivative lifecycle for one file; only explicitly provided fields are
+// written (see src/db.js for the same contract).
+async function setFilePreview(name, { previewKey, previewMime, previewUrl, status } = {}) {
+  const row = {};
+  if (previewKey !== undefined) row.preview_key = previewKey || null;
+  if (previewMime !== undefined) row.preview_mime = previewMime || null;
+  if (previewUrl !== undefined) row.preview_url = previewUrl || null;
+  if (status !== undefined) row.preview_status = status || null;
+  if (!Object.keys(row).length) return;
+  await patch('files', { name: `eq.${name}` }, row);
+}
+
+async function findFilesByPreviewStatus(status, limit = 20) {
+  const bounded = Math.max(1, Math.min(100, Number(limit) || 20));
+  return rawSelect(
+    'files',
+    `preview_status=eq.${encodeURIComponent(status)}&order=uploaded_at.asc&limit=${bounded}`,
+  );
 }
 
 // PostgREST has no portable GROUP BY aggregate through this thin client, so the
@@ -641,7 +670,7 @@ module.exports = {
   createUser, findUserByName, findUserByEmail, findUserByHash, findUserById, setUserRole, setPassword,
   createSession, getSession, destroySession,
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
-  findFileByObjectKey, storageUsage, hfBytesForOwner,
+  findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
   expiredFiles, deleteFileRows, purgeExpiredFiles,
   createAlbum, getAlbum, deleteAlbum, setAlbumMeta, albumFileNames, albumFiles,
   setAlbumFiles, addToAlbum, removeFromAlbum, albumCount, albumsByOwner,

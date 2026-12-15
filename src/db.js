@@ -155,6 +155,12 @@ function migrateFilesTable() {
     storage: "TEXT NOT NULL DEFAULT 'discord'",
     account_id: 'TEXT',
     object_key: 'TEXT',
+    // Transcoded preview derivative (MP4/JPG) for inline playback; see
+    // src/derivative.js. NULL status = not applicable / not planned.
+    preview_key: 'TEXT',
+    preview_mime: 'TEXT',
+    preview_status: 'TEXT',
+    preview_url: 'TEXT',
   };
   for (const [name, type] of Object.entries(additions)) {
     if (!columns.has(name)) db.exec(`ALTER TABLE files ADD COLUMN ${name} ${type}`);
@@ -254,6 +260,7 @@ function recordFile({
   name, ownerHash, originalName, mime, size, sha256, expiresAt,
   botId, channelId, messageId, attachmentId, cdnUrl, cdnExpiresAt, status = 'ready',
   storage = 'discord', accountId, objectKey,
+  previewKey, previewMime, previewStatus, previewUrl,
 }) {
   // Idempotent: a node may replay metadata after a lost acknowledgement. If the
   // row already exists the first write won, so keep it and do not throw.
@@ -261,13 +268,14 @@ function recordFile({
     `INSERT OR IGNORE INTO files
       (name, owner_hash, original_name, mime, size, sha256, uploaded_at, expires_at,
        bot_id, channel_id, message_id, attachment_id, cdn_url, cdn_expires_at, status,
-       storage, account_id, object_key)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       storage, account_id, object_key, preview_key, preview_mime, preview_status, preview_url)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     name, ownerHash || null, originalName, mime, size, sha256 || null, Date.now(), expiresAt || null,
     botId || null, channelId || null, messageId || null, attachmentId || null,
     cdnUrl || null, cdnExpiresAt || null, status, storage || 'discord',
-    accountId || null, objectKey || null
+    accountId || null, objectKey || null,
+    previewKey || null, previewMime || null, previewStatus || null, previewUrl || null
   );
 }
 
@@ -295,6 +303,29 @@ function findFileBySha256(sha256, ownerHash) {
 function findFileByObjectKey(objectKey) {
   if (!objectKey) return null;
   return getDb().prepare('SELECT * FROM files WHERE object_key = ? LIMIT 1').get(String(objectKey)) || null;
+}
+
+// Derivative lifecycle for one file. Only fields explicitly provided are
+// written, so partial updates (e.g. status-only on failure) keep the rest.
+function setFilePreview(name, { previewKey, previewMime, previewUrl, status } = {}) {
+  const sets = [];
+  const values = [];
+  if (previewKey !== undefined) { sets.push('preview_key = ?'); values.push(previewKey || null); }
+  if (previewMime !== undefined) { sets.push('preview_mime = ?'); values.push(previewMime || null); }
+  if (previewUrl !== undefined) { sets.push('preview_url = ?'); values.push(previewUrl || null); }
+  if (status !== undefined) { sets.push('preview_status = ?'); values.push(status || null); }
+  if (!sets.length) return;
+  values.push(name);
+  getDb().prepare(`UPDATE files SET ${sets.join(', ')} WHERE name = ?`).run(...values);
+}
+
+// Rows whose derivative was planned but never finished (e.g. the session
+// restarted mid-job). Re-queued on startup by the HF upload module.
+function findFilesByPreviewStatus(status, limit = 20) {
+  const bounded = Math.max(1, Math.min(100, Number(limit) || 20));
+  return getDb().prepare(
+    'SELECT * FROM files WHERE preview_status = ? ORDER BY uploaded_at ASC LIMIT ?'
+  ).all(status, bounded);
 }
 
 // Confirmed bytes per bucket account. This is what the pool starts from: the
@@ -747,7 +778,7 @@ module.exports = {
   createSession, getSession, destroySession,
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
   expiredFiles, deleteFileRows, purgeExpiredFiles,
-  findFileByObjectKey, storageUsage, hfBytesForOwner,
+  findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
   createAlbum, getAlbum, deleteAlbum, setAlbumMeta, albumFileNames, albumFiles,
   setAlbumFiles, addToAlbum, removeFromAlbum, albumCount, albumsByOwner,
   addMessage,

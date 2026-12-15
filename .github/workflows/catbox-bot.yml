@@ -433,6 +433,26 @@ jobs:
             -OutFile $dest -UseBasicParsing -TimeoutSec 180
           & $dest --version
 
+      - name: Install ffmpeg (derivative transcoding)
+        shell: pwsh
+        run: |
+          # Derivative MP4/JPG transcoding for .mov/HEIC uploads. Best-effort:
+          # a failed install only disables derivatives, never the session.
+          try {
+            if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
+              ffmpeg -version | Select-Object -First 1
+            } else {
+              $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
+              Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip -UseBasicParsing -TimeoutSec 600
+              Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ffmpeg-build" -Force
+              $bin = (Get-ChildItem "$env:RUNNER_TEMP\ffmpeg-build" -Directory | Select-Object -First 1).FullName + '\bin'
+              $bin >> $env:GITHUB_PATH
+              & "$bin\ffmpeg.exe" -version | Select-Object -First 1
+            }
+          } catch {
+            Write-Host "::notice::ffmpeg install failed; derivative transcoding disabled this session."
+          }
+
       - name: Start control plane and keep alive
         shell: pwsh
         env:

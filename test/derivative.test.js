@@ -1,0 +1,62 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { derivativePlan, previewKeyFor, buildFfmpegArgs } = require('../src/derivative');
+
+const MB = 1024 * 1024;
+
+test('mov uploads plan an MP4 derivative', () => {
+  const plan = derivativePlan({ mime: 'video/quicktime', originalName: 'clip.mov', size: 50 * MB });
+  assert.equal(plan.kind, 'video');
+  assert.equal(plan.previewMime, 'video/mp4');
+  assert.equal(previewKeyFor('f/ab/cd/0123456789abcdef0123.mov', plan), 'f/ab/cd/0123456789abcdef0123.mp4');
+});
+
+test('heic uploads plan a JPEG derivative', () => {
+  const plan = derivativePlan({ mime: 'image/heic', originalName: 'photo.heic', size: 8 * MB });
+  assert.equal(plan.kind, 'image');
+  assert.equal(plan.previewMime, 'image/jpeg');
+  assert.equal(previewKeyFor('f/ab/cd/0123456789abcdef0123.heic', plan), 'f/ab/cd/0123456789abcdef0123.jpg');
+});
+
+test('already-playable formats are not planned', () => {
+  assert.equal(derivativePlan({ mime: 'video/mp4', originalName: 'clip.mp4', size: 50 * MB }), null);
+  assert.equal(derivativePlan({ mime: 'application/octet-stream', originalName: 'data.bin', size: 50 * MB }), null);
+  assert.equal(derivativePlan({ mime: 'image/jpeg', originalName: 'photo.jpg', size: 50 * MB }), null);
+});
+
+test('oversize originals are not planned', () => {
+  assert.equal(derivativePlan({ mime: 'video/quicktime', originalName: 'huge.mov', size: 600 * MB }), null);
+  assert.equal(derivativePlan({ mime: 'video/quicktime', originalName: 'huge.mov', size: 0 }), null);
+});
+
+test('video ffmpeg args produce a faststart H.264 MP4 preserving up to 4K', () => {
+  const args = buildFfmpegArgs('video', 'in.mov', 'out.mp4');
+  assert.ok(args.includes('libx264'));
+  assert.ok(args.includes('ultrafast'));
+  assert.ok(args.includes('+faststart'));
+  assert.ok(args.includes("scale='min(3840,iw)':-2"));
+  assert.equal(args[args.length - 1], 'out.mp4');
+});
+
+test('remux args stream-copy the video without filters', () => {
+  const args = buildFfmpegArgs('video', 'in.mov', 'out.mp4', { encoder: 'remux', copyAudio: false });
+  const copyAt = args.indexOf('copy');
+  assert.ok(copyAt > args.indexOf('-c:v'));
+  assert.ok(!args.includes('-vf'));
+  assert.ok(args.includes('aac'));
+  assert.equal(args[args.length - 1], 'out.mp4');
+});
+
+test('hardware encoder args are available', () => {
+  const args = buildFfmpegArgs('video', 'in.mov', 'out.mp4', { encoder: 'h264_nvenc', hwaccel: true });
+  assert.ok(args.includes('h264_nvenc'));
+  assert.ok(args.includes('-hwaccel'));
+});
+
+test('image ffmpeg args produce a JPEG', () => {
+  const args = buildFfmpegArgs('image', 'in.heic', 'out.jpg');
+  assert.ok(args.includes('-q:v'));
+  assert.equal(args[args.length - 1], 'out.jpg');
+});

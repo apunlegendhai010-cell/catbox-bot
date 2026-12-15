@@ -1,0 +1,298 @@
+'use strict';
+
+// Derivative transcoding for formats that browsers and Discord clients
+// cannot play inline (QuickTime .mov, HEIC/HEIF photos).
+//
+// The large-upload path sends bytes browser -> bucket, so the server only
+// learns a derivative is needed at completion time. This module then, as a
+// background job (never blocking the upload response):
+//   1. downloads the original object,
+//   2. converts it with ffmpeg — remux-only when the video is already
+//      H.264 (bitstream copy, audio transcoded only if needed), otherwise
+//      hardware encode when available, else ultrafast software encode,
+//   3. uploads the derivative next to the original in the same bucket,
+//   4. reports back so the caller can mark the row ready.
+// Serving prefers the derivative once ready; the original object is kept
+// untouched (reachable with ?original=1). Any failure leaves the original
+// serving exactly as before.
+
+const { spawn } = require('child_process');
+const fs = require('fs');
+const fsp = fs.promises;
+const os = require('os');
+const path = require('path');
+const { config } = require('./config');
+
+function derivativePlan({ mime, originalName, size } = {}) {
+  if (!config.large.derivativesEnabled) return null;
+  if (!Number.isFinite(size) || size <= 0 || size > config.large.derivativeMaxBytes) return null;
+  const name = String(originalName || '').toLowerCase();
+  const type = String(mime || '').toLowerCase();
+  const ext = name.includes('.') ? name.split('.').pop() : '';
+  if (ext === 'mov' || type === 'video/quicktime') {
+    return { kind: 'video', previewMime: 'video/mp4', previewExt: 'mp4' };
+  }
+  if (ext === 'heic' || ext === 'heif' || type.includes('heic') || type.includes('heif')) {
+    return { kind: 'image', previewMime: 'image/jpeg', previewExt: 'jpg' };
+  }
+  return null;
+}
+
+function previewKeyFor(key, plan) {
+  const clean = String(key || '');
+  return /\.[a-z0-9]{1,8}$/i.test(clean)
+    ? clean.replace(/\.[a-z0-9]{1,8}$/i, `.${plan.previewExt}`)
+    : `${clean}.${plan.previewExt}`;
+}
+
+const HW_ENCODERS = ['h264_nvenc', 'h264_qsv', 'h264_amf'];
+
+function buildFfmpegArgs(kind, input, output, { encoder = 'libx264', hwaccel = false, copyAudio = false } = {}) {
+  if (kind === 'image') return ['-y', '-i', input, '-q:v', '3', output];
+  const args = [];
+  if (hwaccel) args.push('-hwaccel', 'd3d11va');
+  args.push('-y', '-i', input);
+  if (encoder === 'remux') {
+    // Bitstream copy: no decode/encode at all, just a container change.
+    args.push('-c:v', 'copy');
+  } else {
+    args.push('-vf', "scale='min(3840,iw)':-2");
+    if (encoder === 'h264_nvenc') {
+      args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23', '-pix_fmt', 'yuv420p');
+    } else if (encoder === 'h264_qsv') {
+      args.push('-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '23');
+    } else if (encoder === 'h264_amf') {
+      args.push('-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cqp', '-qp', '23');
+    } else {
+      args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-pix_fmt', 'yuv420p');
+    }
+  }
+  if (copyAudio) args.push('-c:a', 'copy');
+  else args.push('-c:a', 'aac', '-b:a', '128k');
+  args.push('-movflags', '+faststart', output);
+  return args;
+}
+
+function ffprobePath() {
+  const p = config.large.ffmpegPath;
+  return /ffmpeg(\.exe)?$/i.test(p)
+    ? p.replace(/ffmpeg(\.exe)?$/i, m => (m.toLowerCase().includes('.exe') ? 'ffprobe.exe' : 'ffprobe'))
+    : p;
+}
+
+let ffmpegPromise = null;
+function hasFfmpeg() {
+  if (!ffmpegPromise) {
+    ffmpegPromise = new Promise(resolve => {
+      const child = spawn(config.large.ffmpegPath, ['-version'], { stdio: 'ignore' });
+      child.on('error', () => resolve(false));
+      child.on('close', code => resolve(code === 0));
+    });
+  }
+  return ffmpegPromise;
+}
+
+let encoderPromise = null;
+function detectVideoEncoder() {
+  if (!encoderPromise) {
+    encoderPromise = new Promise(resolve => {
+      const child = spawn(config.large.ffmpegPath, ['-hide_banner', '-encoders'], { stdio: ['ignore', 'pipe', 'ignore'] });
+      let out = '';
+      child.stdout.on('data', d => { out += d; });
+      child.on('error', () => resolve('libx264'));
+      child.on('close', () => {
+        for (const encoder of HW_ENCODERS) {
+          if (new RegExp(`^\\s*V\\S*\\s+${encoder}\\b`, 'm').test(out)) { resolve(encoder); return; }
+        }
+        resolve('libx264');
+      });
+    });
+  }
+  return encoderPromise;
+}
+
+function probeMedia(input) {
+  return new Promise(resolve => {
+    const child = spawn(ffprobePath(), [
+      '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height', '-of', 'json', input,
+    ], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', d => { out += d; });
+    child.on('error', () => resolve(null));
+    child.on('close', () => {
+      try {
+        const streams = (JSON.parse(out).streams || []).map(s => ({
+          type: s.codec_type, codec: s.codec_name, width: s.width, height: s.height,
+        }));
+        const video = streams.find(s => s.type === 'video');
+        resolve({
+          videoCodec: video ? video.codec : null,
+          width: video ? video.width : null,
+          height: video ? video.height : null,
+          audioCodecs: streams.filter(s => s.type === 'audio').map(s => s.codec),
+        });
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
+function runFfmpegArgs(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(config.large.ffmpegPath, args, { stdio: 'ignore' });
+    child.on('error', reject);
+    child.on('close', code => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}`))));
+  });
+}
+
+// Fast conversion strategy, in order:
+//   1. H.264 source -> stream-copy the video (remux), transcode audio only
+//      when it is not already AAC/MP3. Seconds, lossless video.
+//   2. Hardware encode (NVENC/QSV/AMF) when the ffmpeg build offers it and
+//      the machine has the GPU; failure falls through automatically.
+//   3. Software libx264 ultrafast (4K sources keep their resolution).
+async function transcodeVideo(input, output) {
+  const probe = await probeMedia(input).catch(() => null);
+  const copyAudio = Boolean(probe && probe.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
+  if (probe && probe.videoCodec === 'h264') {
+    await runFfmpegArgs(buildFfmpegArgs('video', input, output, { encoder: 'remux', copyAudio }));
+    return 'remux';
+  }
+  const preferred = await detectVideoEncoder();
+  const attempts = [];
+  if (preferred !== 'libx264') {
+    attempts.push(buildFfmpegArgs('video', input, output, { encoder: preferred, hwaccel: true, copyAudio }));
+  }
+  attempts.push(buildFfmpegArgs('video', input, output, { encoder: 'libx264', copyAudio }));
+  let lastErr = null;
+  for (const args of attempts) {
+    try {
+      await runFfmpegArgs(args);
+      return preferred;
+    } catch (err) {
+      lastErr = err;
+      await fsp.rm(output, { force: true }).catch(() => {});
+    }
+  }
+  throw lastErr || new Error('transcode failed');
+}
+
+async function download(account, key, dest) {
+  // Public buckets download anonymously; header-signed GETs against the HF
+  // gateway can stall on the redirect chain, so only private buckets use
+  // the signed request. Manual reader loop (stream pipeline hung in tests).
+  let url;
+  let headers = {};
+  if (account.visibility === 'public') {
+    url = account.publicUrl(key);
+  } else {
+    const signed = account.signedGetRequest(key);
+    url = signed.url;
+    headers = signed.headers;
+  }
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(15 * 60 * 1000) });
+  if (!res.ok || !res.body) throw new Error(`derivative source fetch failed (${res.status})`);
+  const ws = fs.createWriteStream(dest);
+  const finished = new Promise((resolve, reject) => {
+    ws.once('finish', resolve);
+    ws.once('error', reject);
+  });
+  try {
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!ws.write(value)) await new Promise(r => ws.once('drain', r));
+    }
+  } catch (err) {
+    ws.destroy();
+    await finished.catch(() => {});
+    throw err;
+  }
+  ws.end();
+  await finished;
+}
+
+async function uploadFile(account, key, mime, localPath) {
+  const { size } = await fsp.stat(localPath);
+  if (!size) throw new Error('derivative output is empty');
+  const uploadId = await account.createMultipart(key, { mime });
+  const partSize = config.large.partSize;
+  const parts = [];
+  const handle = await fsp.open(localPath, 'r');
+  try {
+    for (let offset = 0, number = 1; offset < size; offset += partSize, number++) {
+      const len = Math.min(partSize, size - offset);
+      const buf = Buffer.alloc(len);
+      await handle.read(buf, 0, len, offset);
+      const url = account.presignPart(key, uploadId, number);
+      const res = await fetch(url, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: buf,
+        signal: AbortSignal.timeout(10 * 60 * 1000),
+      });
+      if (res.status !== 200) throw new Error(`derivative part ${number} failed (${res.status})`);
+      parts.push({ number, etag: res.headers.get('etag') });
+    }
+  } finally {
+    await handle.close();
+  }
+  await account.complete(key, uploadId, parts);
+}
+
+async function deriveOnce(job) {
+  const { account, key, plan } = job;
+  if (!(await hasFfmpeg())) throw new Error('ffmpeg is not available on this server');
+  const previewKey = previewKeyFor(key, plan);
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'catbox-deriv-'));
+  try {
+    const input = path.join(dir, plan.kind === 'video' ? 'source.mov' : 'source.heic');
+    const output = path.join(dir, `out.${plan.previewExt}`);
+    await download(account, key, input);
+    let mode;
+    if (plan.kind === 'video') {
+      mode = await transcodeVideo(input, output);
+    } else {
+      await runFfmpegArgs(buildFfmpegArgs('image', input, output));
+      mode = 'image';
+    }
+    await uploadFile(account, previewKey, plan.previewMime, output);
+    console.log(`[derivative] ${job.name || key} via ${mode}`);
+    return { previewKey, previewMime: plan.previewMime, previewUrl: account.publicUrl(previewKey), mode };
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// Sequential queue: transcoding is CPU-heavy and the runner is also the web
+// server, so derivatives run one at a time in the background.
+const queue = [];
+let pumping = false;
+
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  try {
+    while (queue.length) {
+      const job = queue.shift();
+      try {
+        const result = await deriveOnce(job);
+        if (job.onReady) await job.onReady(result);
+      } catch (err) {
+        console.warn(`[derivative] ${job.name || job.key} failed: ${err.message}`);
+        try { if (job.onFail) await job.onFail(err); } catch { /* best-effort */ }
+      }
+    }
+  } finally {
+    pumping = false;
+  }
+}
+
+function enqueueDerive(job) {
+  queue.push(job);
+  void pump();
+}
+
+module.exports = { derivativePlan, previewKeyFor, buildFfmpegArgs, enqueueDerive, hasFfmpeg, probeMedia, detectVideoEncoder };

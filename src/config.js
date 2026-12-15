@@ -165,6 +165,12 @@ const config = {
     //   redirect - 302 to a presigned GET. Faster (bytes come from the HF CDN)
     //              but presigned *downloads* are not covered by HF's S3 docs.
     privateDelivery: process.env.HF_PRIVATE_DELIVERY === 'redirect' ? 'redirect' : 'proxy',
+    // Derivative transcoding for formats browsers/Discord cannot play inline
+    // (.mov -> MP4, HEIC/HEIF -> JPEG). Runs in the background after upload;
+    // needs an ffmpeg binary on PATH (or HF_FFMPEG_PATH). Off with HF_DERIVATIVES=off.
+    derivativesEnabled: process.env.HF_DERIVATIVES !== 'off',
+    ffmpegPath: process.env.HF_FFMPEG_PATH || 'ffmpeg',
+    derivativeMaxBytes: parseSize(process.env.HF_DERIV_MAX_SIZE, 500 * 1024 ** 2),
     publicBase: process.env.HF_PUBLIC_BASE || 'https://huggingface.co/buckets',
     presignTtlSeconds: Math.max(300, parseInt(process.env.HF_PRESIGN_TTL || '21600', 10) || 21600),
     // Upload capability lifetime. Longer than a slow 2 GB upload, short enough

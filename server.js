@@ -652,6 +652,7 @@ async function serveFile(req, res) {
     resolved = await getStorage().resolveRequest(row, {
       range: req.headers.range,
       method: req.method,
+      original: req.query.original === '1',
     });
   } catch (err) {
     console.error('file resolve failed:', err);

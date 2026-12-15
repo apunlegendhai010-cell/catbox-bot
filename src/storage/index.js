@@ -45,7 +45,7 @@ function getStorage() {
     // Everything a caller needs to fetch the bytes. Public objects are a plain
     // URL. A private object is either a presigned URL (redirect mode) or a
     // header-signed request the caller must fetch itself (proxy mode).
-    async resolveRequest(row, { range, method } = {}) {
+    async resolveRequest(row, { range, method, original } = {}) {
       const verb = method === 'HEAD' ? 'HEAD' : 'GET';
       if (row && row.storage === 'hf') {
         const account = hf && hf.get(row.account_id);
@@ -55,12 +55,15 @@ function getStorage() {
           // streams them through this origin; redirect mode hands the browser a
           // signature bound to this exact HTTP method (S3 presigned URLs are not
           // method-agnostic, so a HEAD must be signed as HEAD).
+          const key = !original && row.preview_status === 'ready' && row.preview_key
+            ? row.preview_key
+            : row.object_key;
           if (config.large.privateDelivery === 'proxy'
             && typeof account.signedGetRequest === 'function') {
-            return account.signedGetRequest(row.object_key, { range, method: verb });
+            return account.signedGetRequest(key, { range, method: verb });
           }
           return {
-            url: account.signedGetUrl(row.object_key, {
+            url: account.signedGetUrl(key, {
               expires: config.large.presignTtlSeconds,
               method: verb,
             }),
@@ -68,18 +71,23 @@ function getStorage() {
           };
         }
       }
-      return { url: await this.resolve(row), headers: null };
+      return { url: await this.resolve(row, { original }), headers: null };
     },
 
     // A large-path row carries its bucket account and object key. Public
     // buckets resolve to a stable CDN URL; private buckets to a presigned GET.
-    resolve(row) {
+    // Once a transcoded derivative is ready it is served instead of the
+    // original (MP4/JPG plays inline where QuickTime/HEIC does not), unless
+    // the caller asks for the original bytes.
+    resolve(row, { original } = {}) {
       if (row && row.storage === 'hf') {
+        const usePreview = !original && row.preview_status === 'ready' && row.preview_key;
         const account = hf && hf.get(row.account_id);
         if (!account) {
           // The account may have been retired from config after the upload. The
-          // stored CDN URL still works for public buckets, so keep serving the
+          // stored CDN URLs still work for public buckets, so keep serving the
           // file instead of breaking every existing link.
+          if (usePreview && row.preview_url) return row.preview_url;
           if (row.cdn_url) return row.cdn_url;
           throw new Error(`Unknown storage account for ${row.name}`);
         }
@@ -87,10 +95,11 @@ function getStorage() {
           // Private buckets are not anonymously readable, so every request
           // gets a fresh short-lived signature. Flipping a bucket from public
           // to private therefore takes effect immediately, with no backfill.
-          return account.signedGetUrl(row.object_key, {
+          return account.signedGetUrl(usePreview ? row.preview_key : row.object_key, {
             expires: config.large.presignTtlSeconds,
           });
         }
+        if (usePreview) return row.preview_url || account.publicUrl(row.preview_key);
         // Public buckets keep the stable, cacheable URL stored at upload time.
         return row.cdn_url || account.publicUrl(row.object_key);
       }
@@ -100,6 +109,11 @@ function getStorage() {
     async remove(row) {
       if (row && row.storage === 'hf') {
         await hf.removeObject(row.account_id, row.object_key, row.size);
+        if (row.preview_key) {
+          // Derivative bytes are not counted in pool usage (size 0); a failure
+          // here must not block deleting the original or its metadata row.
+          try { await hf.removeObject(row.account_id, row.preview_key, 0); } catch { /* best-effort */ }
+        }
         return;
       }
       return discord.remove(row);

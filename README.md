@@ -333,6 +333,12 @@ Understand the trade-offs before turning it on:
     served per account visibility: proxied with a signed `GET` by default, or
     redirected to a fresh presigned URL with `HF_PRIVATE_DELIVERY=redirect`.
     Visibility can be set per account, so one pool can hold both.
+  - **Derivatives.** QuickTime (`.mov`) and HEIC/HEIF uploads get a transcoded
+    MP4/JPEG derivative in the same bucket (background ffmpeg job, needs
+    `ffmpeg` on the runner PATH; the workflow installs it). `/files/:name`
+    serves the derivative once ready so Discord/Chrome can play it inline;
+    append `?original=1` for the untouched original. Disable with
+    `HF_DERIVATIVES=off`.
   - Multipart uploads are resumable across a reload: the browser stores the
     signed capability and re-signs only the missing parts.
   - `HF_PART_SIZE` (default 32 MiB) and `HF_MAX_OBJECT_SIZE` (default 2 GiB)

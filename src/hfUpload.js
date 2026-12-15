@@ -19,6 +19,7 @@ const { config, publicUrl } = require('./config');
 const db = require('./dbAdapter');
 const { getStorage } = require('./storage');
 const { HfError, randomObjectKey } = require('./storage/hf');
+const { derivativePlan, enqueueDerive } = require('./derivative');
 const {
   humanSize, extOf, extForMime, sanitizeOriginalName, isBlockedUpload,
 } = require('./util');
@@ -82,6 +83,41 @@ function register(app) {
   const pool = getStorage().hfPool();
   if (!pool || !pool.enabled) return;
   const jsonBody = express.json({ limit: '128kb' });
+
+  // Background derivative transcode (.mov -> MP4, HEIC -> JPG). Fire-and-forget:
+  // the upload response never waits on ffmpeg, and failures only mark the row.
+  function queueDerivative(account, key, name, mime, originalName, size) {
+    const plan = derivativePlan({ mime, originalName, size });
+    if (!plan) return false;
+    enqueueDerive({
+      account, key, name, plan,
+      onReady: async ({ previewKey, previewMime, previewUrl }) => {
+        try {
+          await db.setFilePreview(name, { previewKey, previewMime, previewUrl, status: 'ready' });
+        } catch (err) {
+          console.error('derivative save failed:', err);
+        }
+      },
+      onFail: async () => {
+        try { await db.setFilePreview(name, { status: 'failed' }); } catch { /* best-effort */ }
+      },
+    });
+    return true;
+  }
+
+  // Re-queue derivatives that were pending when a previous session ended
+  // mid-job (the runner is ephemeral, so in-memory queues do not survive).
+  if (typeof db.findFilesByPreviewStatus === 'function') {
+    (async () => {
+      try {
+        const stuck = await db.findFilesByPreviewStatus('pending', 10);
+        for (const row of stuck || []) {
+          const account = pool.get(row.account_id);
+          if (account) queueDerivative(account, row.object_key, row.name, row.mime, row.original_name, row.size);
+        }
+      } catch { /* sweep is best-effort */ }
+    })();
+  }
 
   function authorize(req, res) {
     const token = req.get('X-Upload-Token')
@@ -326,8 +362,10 @@ function register(app) {
       // row instead of allocating a second name.
       const publish = async () => {
         let row = null;
+        let createdNow = false;
         try { row = await db.findFileByObjectKey(payload.k); } catch { row = null; }
         if (!row || !row.name) {
+          createdNow = true;
           const api = require('./api');
           const name = await api.allocateName(payload.n, payload.m);
           await db.recordFile({
@@ -349,10 +387,14 @@ function register(app) {
             // then works without rewriting rows.
             cdnUrl: account.publicUrl(payload.k),
             status: 'ready',
+            previewStatus: derivativePlan({ mime: payload.m, originalName: payload.n, size: payload.s }) ? 'pending' : null,
           });
           row = { name };
         }
         pool.commit(payload.k);
+        if (createdNow || !row.preview_status) {
+          queueDerivative(account, payload.k, row.name, payload.m, payload.n, payload.s);
+        }
         return res.status(202).json({
           status: 'ready',
           name: row.name,
