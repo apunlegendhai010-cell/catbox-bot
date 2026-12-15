@@ -42,7 +42,11 @@
     .then(response => response.ok ? response.json() : null)
     .then(cfg => {
       if (!cfg) return;
-      if (Number(cfg.maxFileSize) > 0) MAX_FILE_BYTES = Number(cfg.maxFileSize);
+      // 0 is a real policy: route every file to the bucket (private storage for
+      // everything), so accept it instead of treating it as "unset".
+      if (cfg.maxFileSize !== undefined && cfg.maxFileSize !== null && Number.isFinite(Number(cfg.maxFileSize))) {
+        MAX_FILE_BYTES = Number(cfg.maxFileSize);
+      }
       if (Number(cfg.maxUploadSize) > 0) MAX_UPLOAD_BYTES = Number(cfg.maxUploadSize);
       else MAX_UPLOAD_BYTES = MAX_FILE_BYTES;
       LARGE_UPLOADS = Boolean(cfg.largeUploads);
