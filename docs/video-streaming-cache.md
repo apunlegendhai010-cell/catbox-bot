@@ -150,6 +150,37 @@ Details that matter:
   size), so a phone does not open with 1440p while a desktop does not degrade to
   360p. The quality menu still lists everything.
 
+## The bucket side takes care of itself
+
+You should not have to reason about Hugging Face namespaces, tokens or quota.
+So the bucket path proves itself at boot and refuses work it cannot do:
+
+- **Boot probe.** Every account gets one cheap authenticated call
+  (`list-type=2&max-keys=1`). A dead token is discovered *before* an upload is
+  accepted, logged in one line
+  (`[hf] 2/2 bucket(s) not answering: pub (network: fetch failed), …`), and that
+  account is cooled down with the existing backoff (401/403 → 10 min minimum,
+  429 → `Retry-After`, 5xx → exponential).
+- **Never promise what it cannot do.** `/api/config.largeUploads` is only true
+  when a bucket can take bytes; with every bucket out the browser stops offering
+  the large path and `POST /api/hf/uploads` answers `503 Large-file storage is
+  temporarily unavailable. Please upload a file under 20 MB…` instead of failing
+  halfway through a 1 GB upload.
+- **Visible state without secrets.** `/api/metrics.large` (and
+  `/api/config.largeStorage`) lists each bucket's `healthy`, `usedBytes`,
+  `headroomBytes`, `failures` and `lastError`. Recovery is automatic: a bucket
+  becomes usable again after its cooldown, and the next successful call clears
+  the failure count.
+- **Forgiving account config.** `HF_ACCOUNTS` accepts strict JSON *and* the
+  hand-written `[{id:pub,namespace:mew,accessKey:…,secret:…}]` form (unquoted
+  keys/values, URL endpoints). The loose form used to parse to nothing and
+  silently disable large uploads; now it is repaired with one warning.
+- **Sensible defaults, chosen for you.** Visibility defaults to `public` because
+  a public bucket is served straight from the HF CDN and through the edge cache
+  (a private object streams through this origin with `private, no-store`).
+  Override per account or with `HF_BUCKET_VISIBILITY=private`. With a single
+  bucket the uploader shows no storage choice at all; with a mixed fleet it does.
+
 ## Where bytes land: Discord up to 20 MiB, bucket above
 
 One number decides the split *and* the account gate, and the server states it in

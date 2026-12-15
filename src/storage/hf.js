@@ -264,6 +264,18 @@ class HfAccount {
     }
   }
 
+  // Cheapest authenticated call the gateway answers: list a single key. Used to
+  // prove a bucket's credentials work before any upload is routed to it, so a
+  // revoked token becomes "this bucket is out" instead of a 500 to the user.
+  async probe({ timeout = 8000 } = {}) {
+    const { status } = await this.send('GET', {
+      key: undefined,
+      query: { 'list-type': '2', 'max-keys': '1' },
+      timeout,
+    });
+    return status === 200;
+  }
+
   // Capacity reconciliation. HF exposes no quota endpoint, so the sum of stored
   // objects is the only ground truth we can compute.
   async listObjects(prefix = '') {

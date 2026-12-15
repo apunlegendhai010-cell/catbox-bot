@@ -148,3 +148,44 @@ test('an unservable visibility never falls back to another bucket', async () => 
     err => err instanceof HfError && err.status === 507,
   );
 });
+
+test('a probe marks dead buckets out and the fleet unavailable', async () => {
+  const good = fakeAccount('good');
+  good.probe = async () => true;
+  const dead = fakeAccount('dead');
+  dead.probe = async () => false;
+  const pool = makePool([good, dead]);
+
+  const results = await pool.probe();
+  assert.deepEqual(results.map(r => [r.id, r.ok]), [['good', true], ['dead', false]]);
+  assert.equal(pool.isUsable('good'), true);
+  assert.equal(pool.isUsable('dead'), false, 'a bucket that cannot answer is not usable');
+  assert.equal(pool.isAvailable(), true, 'one healthy bucket is enough');
+
+  const snap = pool.snapshot();
+  assert.equal(snap.enabled, true);
+  assert.equal(snap.available, true);
+  const byId = Object.fromEntries(snap.accounts.map(a => [a.id, a]));
+  assert.equal(byId.good.healthy, true);
+  assert.equal(byId.dead.healthy, false);
+  assert.ok(byId.dead.lastError);
+  assert.equal(typeof byId.good.headroomBytes, 'number');
+});
+
+test('a throwing probe is contained and cools the bucket down', async () => {
+  const boom = fakeAccount('boom');
+  boom.probe = async () => { throw new HfError('signature mismatch', { status: 403 }); };
+  const pool = makePool([boom]);
+  const results = await pool.probe();
+  assert.deepEqual(results, [{ id: 'boom', ok: false, error: 'signature mismatch' }]);
+  assert.equal(pool.isAvailable(), false, 'nothing usable means the path is unavailable');
+  assert.equal(pool.snapshot().available, false);
+});
+
+test('a full fleet is unavailable even when every bucket is healthy', () => {
+  const tiny = fakeAccount('tiny', { quotaBytes: 1024 });
+  const pool = makePool([tiny]);
+  pool.syncUsage([{ account_id: 'tiny', bytes: 2048 }]);
+  assert.equal(pool.isUsable('tiny'), true);
+  assert.equal(pool.isAvailable(), false, 'no headroom means no large uploads');
+});

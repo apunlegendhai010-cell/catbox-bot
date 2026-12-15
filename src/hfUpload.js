@@ -84,6 +84,20 @@ function isRetryableCompletion(err) {
 function register(app) {
   const pool = getStorage().hfPool();
   if (!pool || !pool.enabled) return;
+
+  // Prove the buckets answer before any upload is routed to them: a revoked
+  // token then shows up as "large uploads unavailable" instead of a 500 after
+  // the user has already picked a 1 GB file. Best effort and non-blocking.
+  Promise.resolve()
+    .then(() => pool.probe())
+    .then(results => {
+      const bad = results.filter(r => !r.ok);
+      if (bad.length) {
+        console.warn(`[hf] ${bad.length}/${results.length} bucket(s) not answering: ${bad.map(b => `${b.id} (${b.error})`).join(', ')}`);
+      }
+    })
+    .catch(() => {});
+  Promise.resolve().then(() => pool.refreshUsage()).catch(() => {});
   const jsonBody = express.json({ limit: '128kb' });
 
   // Background derivative transcode (.mov -> MP4, HEIC -> JPG). Fire-and-forget:
@@ -198,6 +212,11 @@ function register(app) {
       const body = req.body || {};
       const size = Number(body.size);
       if (!Number.isFinite(size) || size <= 0) return text(res, 400, 'That file is empty.');
+      if (!pool.isAvailable()) {
+        // Every bucket is out (dead credentials, full, or cooling down): say so
+        // plainly instead of accepting parts that will fail at completion.
+        return text(res, 503, 'Large-file storage is temporarily unavailable. Please upload a file under 20 MB or try again shortly.');
+      }
       if (size > config.large.maxObjectSize) return text(res, 413, limitMessage());
 
       const originalName = sanitizeOriginalName(String(body.originalName || ''));

@@ -101,6 +101,66 @@ class HfPool {
     }
   }
 
+  // Ask every bucket whether it still answers. One broken token used to fail at
+  // upload time (500 to the user, after the browser had already uploaded
+  // nothing); now it is discovered up front and the account is marked draining.
+  async probe({ timeout = 8000 } = {}) {
+    const results = [];
+    for (const account of this.accounts) {
+      let ok = false;
+      let error = '';
+      try {
+        ok = typeof account.probe === 'function'
+          ? await account.probe({ timeout })
+          : true; // a fake/mock account in tests has nothing to prove
+        if (ok) {
+          this.noteSuccess(account.id);
+        } else {
+          error = 'bucket did not answer with 200';
+          this.noteFailure(account.id, Object.assign(new Error(error), { status: 0 }));
+        }
+      } catch (err) {
+        ok = false;
+        error = err && err.message ? err.message : 'probe failed';
+        this.noteFailure(account.id, err);
+      }
+      results.push({ id: account.id, ok, error });
+    }
+    this.probedAt = Date.now();
+    return results;
+  }
+
+  // Is the large-upload path worth offering at all right now?
+  isAvailable() {
+    if (!this.enabled) return false;
+    const now = Date.now();
+    return this.accounts.some(account => this.isUsable(account.id, now) && this.headroom(account) > 0);
+  }
+
+  // Non-secret view for /api/metrics and /api/config.
+  snapshot() {
+    const now = Date.now();
+    return {
+      enabled: this.enabled,
+      available: this.isAvailable(),
+      probedAt: this.probedAt || 0,
+      accounts: this.accounts.map(account => {
+        const health = this.health.get(account.id) || {};
+        return {
+          id: account.id,
+          visibility: normaliseVisibility(account.visibility),
+          quotaBytes: account.quotaBytes,
+          usedBytes: this.used(account.id),
+          headroomBytes: Math.max(0, this.headroom(account)),
+          healthy: this.isUsable(account.id, now),
+          draining: Boolean(health.draining),
+          failures: health.failures || 0,
+          lastError: health.lastError || '',
+        };
+      }),
+    };
+  }
+
   isUsable(accountId, now = Date.now()) {
     const health = this.health.get(accountId);
     if (!health || health.draining) return false;

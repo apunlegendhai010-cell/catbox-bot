@@ -232,13 +232,20 @@ app.get('/api/config', (req, res) => {
     // exists at all, so it can show the right message instead of guessing.
     maxUploadSize: config.maxUploadSize,
     maxUploadSizeHuman: util.humanSize(config.maxUploadSize),
-    largeUploads: config.large.enabled && !config.nodeMode,
+    // Reflects a real bucket, not just configuration: if every account is out
+    // the browser should not offer the path at all.
+    largeUploads: Boolean(config.large.enabled && !config.nodeMode && (hfPoolState() ? hfPoolState().isAvailable() : false)),
     largeUploadRequiresAccount: true,
     largeUploadAccountThreshold: config.large.requireAccountAbove,
     largeUserQuota: config.large.userQuotaBytes,
     // One description of the storage split, used by the uploader copy and by
     // API clients that route on size themselves.
     routing: config.routing,
+    // Non-secret view of the bucket fleet: who is healthy, who is full.
+    largeStorage: (() => {
+      const pool = hfPoolState();
+      return pool ? pool.snapshot() : { enabled: false, available: false, accounts: [] };
+    })(),
     largeUploadVisibility: {
       options: config.large.visibilityOptions,
       default: config.large.defaultVisibility,
@@ -384,6 +391,10 @@ app.get('/api/metrics', asyncRoute(async (req, res) => {
     cache: cache.health(),
     edgePurge: edgePurge.configured(),
     edgeWarm: edgeWarm.enabled(),
+    large: (() => {
+      const pool = hfPoolState();
+      return pool ? pool.snapshot() : { enabled: false, available: false, accounts: [] };
+    })(),
     edgeWarmQueue: edgeWarm.stats(),
     derivative: { queued: derivative.queueDepth(), max: derivative.maxPending(), dropped: derivative.droppedCount() },
     jobs,
@@ -952,6 +963,20 @@ async function proxyBytes(sourceUrl, req, res, mime, expiresAt, extraHeaders = n
   } finally {
     res.off('close', onClose);
     res.end();
+  }
+}
+
+// The large path is only "available" when a bucket can actually take bytes.
+// /api/config and /api/metrics quote this so the UI never promises 2 GB uploads
+// to a fleet whose credentials are dead.
+function hfPoolState() {
+  try {
+    const storage = getStorage();
+    const pool = typeof storage.hfPool === 'function' ? storage.hfPool() : null;
+    if (!pool || !pool.enabled) return null;
+    return pool;
+  } catch {
+    return null;
   }
 }
 

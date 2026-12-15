@@ -41,12 +41,35 @@ function parseBots() {
 //                 "accessKey":"HFAK...","secret":"...","quotaBytes":268435456000}]
 // The single-account form below is convenient for the first live check. No
 // account is auto-provisioned: provisioning stays an operator action.
+// Accepts the JSON the docs show, and also the shape people actually paste:
+// `[{id:pub,namespace:mew...,accessKey:...,secret:...}]` — unquoted keys and
+// values. The second form used to parse as `undefined` and silently disable the
+// whole large-upload path with no message at all.
+function repairJson(text) {
+  return String(text)
+    .replace(/([{,\[]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:/g, '$1"$2":')
+    // Values may be plain words or URLs (endpoint, publicBase), which is the
+    // part that used to leave a hand-written account list unparseable.
+    .replace(/:\s*([A-Za-z0-9_\-\./:@"']+)(?=\s*[,}\]])/g, ': "$1"');
+}
+
 function parseHfAccounts() {
   const raw = process.env.HF_ACCOUNTS;
   const accounts = [];
   if (raw) {
+    let parsed = null;
     try {
-      const parsed = JSON.parse(raw);
+      parsed = JSON.parse(raw);
+    } catch {
+      try {
+        parsed = JSON.parse(repairJson(raw));
+        console.warn('[hf] HF_ACCOUNTS was not strict JSON; interpreted it as {key:value} pairs. Quote the keys and values to silence this.');
+      } catch {
+        console.warn('[hf] HF_ACCOUNTS could not be parsed as JSON; large uploads are disabled.');
+        parsed = null;
+      }
+    }
+    if (parsed) {
       if (Array.isArray(parsed)) {
         for (const entry of parsed) {
           if (!entry || !entry.namespace) continue;
@@ -66,7 +89,7 @@ function parseHfAccounts() {
           });
         }
       }
-    } catch { /* fall through to the single-account form */ }
+    }
   }
   if (!accounts.length) {
     const namespace = process.env.HF_NAMESPACE;
@@ -90,6 +113,10 @@ function parseHfAccounts() {
     return true;
   });
 }
+
+// Bucket accounts are parsed once: the large-upload gate and the account list
+// must agree, and parsing is what emits the "your JSON is loose" warning.
+const hfAccounts = parseHfAccounts();
 
 const config = {
   // TCP port the HTTP server listens on.
@@ -136,13 +163,16 @@ const config = {
   // be added later without changing callers.
   maxFileSize: parseSize(process.env.MAX_FILE_SIZE, 20 * 1024 * 1024),
 
+
   // Uploads above maxFileSize are stored as single objects in an S3-compatible
   // bucket (Hugging Face Storage Buckets by default). The browser uploads
   // straight to the bucket with presigned multipart URLs, so Cloudflare's
   // 100 MB request cap and the ephemeral runner never see the bytes.
   large: {
-    enabled: process.env.STORAGE_PROVIDER !== 'discord' && parseHfAccounts().length > 0,
-    accounts: parseHfAccounts(),
+    // Parsed once: parsing twice used to log the same repair warning twice and
+    // is pure work either way.
+    enabled: process.env.STORAGE_PROVIDER !== 'discord' && hfAccounts.length > 0,
+    accounts: hfAccounts,
     // Hard per-file ceiling for the large path. The provider allows 500 GB;
     // 2 GB is the product decision and the client enforces the same number.
     maxObjectSize: parseSize(process.env.HF_MAX_OBJECT_SIZE, 2 * 1024 ** 3),
