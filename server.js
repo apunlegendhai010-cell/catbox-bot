@@ -953,10 +953,16 @@ async function proxyBytes(sourceUrl, req, res, mime, expiresAt, extraHeaders = n
     // storage-side etags differ per backend and would break If-None-Match
     // revalidation across a migration.
     if (name === 'etag' && res.getHeader('etag')) continue;
+    // The stored type wins over the storage host's guess. Discord types an
+    // attachment by its file name, and .ts is Qt Linguist to that lookup, so a
+    // forwarded type turned a video into text/vnd.trolltech.linguist and the
+    // browser refused to play it.
+    if (name === 'content-type' && mime) continue;
     const value = upstream.headers.get(name);
     if (value) res.setHeader(name, value);
   }
-  if (!res.getHeader('content-type')) res.type(mime || 'application/octet-stream');
+  if (mime) res.setHeader('Content-Type', mime);
+  else if (!res.getHeader('content-type')) res.type('application/octet-stream');
   res.setHeader('Cache-Control', cacheControl || fileCacheControl(expiresAt));
   if (!res.getHeader('accept-ranges')) res.setHeader('Accept-Ranges', 'bytes');
   // Only the bare /files/<name> URL can answer with either the watch page or
