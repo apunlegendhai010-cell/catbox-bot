@@ -252,13 +252,17 @@
   // never teleports, and derives speed and time remaining from a short window.
   function createProgressMeter({ track, bar, status, label = 'Uploading', setStatus } = {}) {
     let total = 0;
-    let sent = 0;
-    let shown = 0;
-    let goal = 0;
+    let sent = 0;        // bytes the transport has confirmed
+    let flow = 0;        // percent actually painted (monotonic)
+    let goal = 0;        // percent to settle on outside the uploading phase
     let phase = 'uploading';
     let raf = 0;
-    let painted = 0;
+    let lastFrame = 0;
     let lastText = 0;
+    let lastAria = 0;
+    let lastByteAt = 0;
+    let rate = 0;        // bytes per second, smoothed
+    let wave = 0;        // seconds spent in the "no percentage yet" state
     const samples = [];
 
     const writeText = text => {
@@ -266,37 +270,75 @@
       else if (status) status.textContent = text;
     };
 
-    function rate() {
-      if (samples.length < 2) return 0;
-      const first = samples[0];
-      const last = samples[samples.length - 1];
-      const dt = (last.t - first.t) / 1000;
-      if (dt <= 0) return 0;
-      return Math.max(0, (last.bytes - first.bytes) / dt);
+    function measure(bytes, at) {
+      const previous = samples[samples.length - 1];
+      if (!previous) { samples.push({ t: at, bytes }); return; }
+      const dt = (at - previous.t) / 1000;
+      if (dt <= 0.008) return;
+      const instant = Math.max(0, (bytes - previous.bytes) / dt);
+      rate = rate > 0 ? rate * 0.72 + instant * 0.28 : instant;
+      samples.push({ t: at, bytes });
+      while (samples.length > 2 && at - samples[0].t > 2000) samples.shift();
+      if (bytes > previous.bytes) lastByteAt = at;
     }
 
+    // The bar is driven by requestAnimationFrame through transform: scaleX,
+    // which the compositor handles on its own thread. Width would force a
+    // layout every frame, and a CSS transition would fight the loop - that
+    // combination is what made the old fill look like it was stepping between
+    // progress events instead of flowing.
     function render(now) {
+      const dt = Math.min(0.12, Math.max(0.001, (now - (lastFrame || now)) / 1000));
+      lastFrame = now;
       const target = phase === 'uploading' && total > 0
         ? Math.min((sent / total) * 100, 99.4) // never claim 100% before the server confirms
         : goal;
-      // Ease toward the target so bursts read as continuous motion.
-      shown += (target - shown) * 0.14;
-      if (target - shown < 0.05) shown = target;
-      bar.style.width = `${shown.toFixed(2)}%`;
-      if (track) track.setAttribute('aria-valuenow', String(Math.round(shown)));
+      if (target > flow) {
+        // Fill at the rate bytes are actually arriving: a fast link pours in
+        // quickly, a slow one creeps. The easing term smooths the bursts, and
+        // the max() lets a big jump catch up instead of crawling to it.
+        const perSecond = total > 0 ? (rate / total) * 100 * dt : 0;
+        flow = Math.min(target, flow + Math.max(perSecond, (target - flow) * 0.16));
+      } else {
+        flow = target;
+      }
+      if (phase !== 'uploading' && Math.abs(goal - flow) > 0.05) {
+        flow += (goal - flow) * 0.15;
+        if (Math.abs(goal - flow) < 0.05) flow = goal;
+      }
+      if (track && track.classList.contains('is-indeterminate')) {
+        // Nothing to measure yet: slide a fixed-width bar across the track so it
+        // reads as "working", driven by this loop rather than a CSS animation.
+        wave += dt;
+        const width = 0.34;
+        const position = ((wave / 1.25) % 1) * (1 + width) - width;
+        bar.style.transform = `translateX(${(position * 100).toFixed(2)}%) scaleX(${width})`;
+      } else {
+        bar.style.transform = `scaleX(${(Math.max(0, Math.min(100, flow)) / 100).toFixed(4)})`;
+      }
+
+      if (track) {
+        // A stall is "no bytes moved for a while". Acknowledgements alone are
+        // too coarse to decide this (a 4 MiB chunk on a slow link only answers
+        // every few seconds), so both signals count as movement.
+        const idle = phase === 'uploading' && !track.classList.contains('is-indeterminate')
+          && lastByteAt > 0 && now - lastByteAt > 2500 && flow < 99;
+        track.classList.toggle('is-filling', phase === 'uploading' && !idle);
+        track.classList.toggle('is-stalled', idle);
+      }
+      // A screen reader does not need sixty announcements a second.
+      if (track && now - lastAria > 700) {
+        lastAria = now;
+        track.setAttribute('aria-valuenow', String(Math.round(flow)));
+      }
       if (now - lastText > 160) {
         lastText = now;
         writeText(describe());
       }
-      raf = showsMotion() ? requestAnimationFrame(render) : 0;
-    }
-
-    function showsMotion() {
-      return phase === 'uploading' ? Math.abs(goalTarget() - shown) > 0.05 : Math.abs(goal - shown) > 0.05;
-    }
-
-    function goalTarget() {
-      return phase === 'uploading' && total > 0 ? Math.min((sent / total) * 100, 99.4) : goal;
+      const moving = track && track.classList.contains('is-indeterminate')
+        ? true
+        : (phase === 'uploading' || phase === 'finalizing' || Math.abs(target - flow) > 0.05);
+      raf = moving ? requestAnimationFrame(render) : 0;
     }
 
     function describe() {
@@ -307,61 +349,71 @@
       if (phase === 'done') return 'Upload complete.';
       if (!total) return `${label}…`;
       const percent = Math.min(99, Math.floor((sent / total) * 100));
-      const speed = rate();
       const parts = [`${label} · ${percent}%`, `${formatBytes(sent)} of ${formatBytes(total)}`];
-      if (speed > 0) {
-        parts.push(`${formatBytes(speed)}/s`);
-        const remaining = Math.max(0, total - sent) / speed;
+      if (rate > 0) {
+        parts.push(`${formatBytes(rate)}/s`);
+        const remaining = Math.max(0, total - sent) / rate;
         if (remaining >= 1) parts.push(remaining < 60 ? `${Math.round(remaining)}s left` : `${Math.ceil(remaining / 60)} min left`);
       }
       return parts.join(' · ');
     }
 
     function start() {
+      if (!bar.style.transform) bar.style.transform = 'scaleX(0)';
       if (track) {
         track.hidden = false;
-        track.classList.toggle('is-indeterminate', phase !== 'uploading');
+        track.classList.toggle('is-indeterminate', phase !== 'uploading' && phase !== 'done');
       }
-      if (!raf) raf = requestAnimationFrame(render);
+      wave = 0;
+      if (!raf) {
+        lastFrame = 0;
+        raf = requestAnimationFrame(render);
+      }
     }
 
     return {
-      // Byte counts from the transport. Never moves the bar backwards, even
-      // when a retried part rewinds its own counter.
+      // Byte counts from the transport. Never moves backwards, even when a
+      // retried part rewinds its own counter.
       update(nextSent, nextTotal) {
         const bytes = Math.max(0, Number(nextSent) || 0);
         const size = Number(nextTotal) || 0;
         if (size > 0) total = size;
         sent = Math.max(sent, Math.min(bytes, total || bytes));
-        samples.push({ t: performance.now(), bytes: sent });
-        while (samples.length > 2 && performance.now() - samples[0].t > 2500) samples.shift();
+        measure(sent, performance.now());
+        if (!lastByteAt) lastByteAt = performance.now();
         start();
+      },
+      // The server acknowledged bytes. Byte-level progress alone cannot tell a
+      // fast link from a socket swallowing a retry into a dead connection, so
+      // "is data still moving" is measured on acknowledgements.
+      ack(bytes) {
+        const at = performance.now();
+        lastByteAt = at;
+        measure(Math.max(sent, Math.min(Number(bytes) || 0, total || Number(bytes) || 0)), at);
       },
       // preparing | hashing | uploading | finalizing | processing | done
       setPhase(next) {
         phase = next;
-        if (track) track.classList.toggle('is-indeterminate', next !== 'uploading' && next !== 'done');
-        if (next === 'uploading') {
-          samples.length = 0;
-          sent = Math.max(sent, 0);
+        if (track) {
+          track.classList.toggle('is-indeterminate', next !== 'uploading' && next !== 'done');
+          if (next !== 'uploading') track.classList.remove('is-filling', 'is-stalled');
         }
+        if (next === 'uploading') { samples.length = 0; rate = 0; lastByteAt = performance.now(); }
         if (next === 'finalizing') goal = 99.4;
-        if (next === 'done') {
-          goal = 100;
-          sent = total;
-        }
+        if (next === 'done') { goal = 100; sent = total; }
         start();
       },
       finish() {
         phase = 'done';
         goal = 100;
         sent = total;
-        if (track) track.classList.remove('is-indeterminate');
-        if (!raf) raf = requestAnimationFrame(render);
+        if (track) track.classList.remove('is-indeterminate', 'is-filling', 'is-stalled');
+        start();
       },
       stop() {
         if (raf) cancelAnimationFrame(raf);
         raf = 0;
+        if (track) track.classList.remove('is-filling', 'is-stalled');
       },
     };
   }
@@ -419,7 +471,7 @@
     } catch { return null; }
   }
 
-  async function chunkedUpload(file, { userhash, time, sha256, signal, onProgress, session: existing } = {}) {
+  async function chunkedUpload(file, { userhash, time, sha256, signal, onProgress, onAck, session: existing } = {}) {
     let session = existing;
     if (!session) {
       const init = await fetch('/api/uploads', {
@@ -522,6 +574,7 @@
           sent.delete(start);
           settled = Math.max(settled, Number(body.received) || start + chunk.length);
           reportSent();
+          onAck?.(settled);
           return;
         } catch (error) {
           sent.delete(start);
@@ -624,7 +677,7 @@
     writeHfSessions(readHfSessions().filter(s => s.key !== fileKey(file)));
   }
 
-  async function largeUpload(file, { userhash, time, signal, onProgress } = {}) {
+  async function largeUpload(file, { userhash, time, signal, onProgress, onAck } = {}) {
     if (!LARGE_UPLOADS) throw new Error(`Files larger than ${formatBytes(MAX_FILE_BYTES)} are not enabled on this server.`);
     if (file.size > MAX_UPLOAD_BYTES) throw new Error(tooLargeMessage(file.name));
     if (!userhash) throw new Error(needsAccountMessage());
@@ -772,6 +825,7 @@
           inFlight.delete(number);
           received += blob.size;
           reportBytes();
+          onAck?.(received);
           return;
         } catch (error) {
           // A failed attempt may have sent bytes already; drop them so the next
@@ -1502,7 +1556,7 @@
       result.replaceChildren();
       progress.hidden = false;
       progress.setAttribute('aria-valuenow', '0');
-      progressBar.style.width = '0%';
+      progressBar.style.transform = 'scaleX(0)';
       const meter = createProgressMeter({
         track: progress,
         bar: progressBar,
@@ -1530,6 +1584,7 @@
               userhash: getCookie('userhash'),
               signal: controller.signal,
               onProgress: (sent, total) => meter.update(sent, total),
+              onAck: bytes => meter.ack(bytes),
             });
             meter.setPhase('finalizing');
           } else {
@@ -1541,6 +1596,7 @@
               userhash: getCookie('userhash'), sha256, session: existing,
               signal: controller.signal,
               onProgress: (sent, total) => meter.update(sent, total),
+              onAck: bytes => meter.ack(bytes),
             });
             meter.setPhase('finalizing');
             if (session.url) {
@@ -1591,7 +1647,7 @@
       status.dataset.kind = stats.failed ? 'error' : '';
       progress.hidden = false;
       progress.setAttribute('aria-valuenow', String(stats.percent));
-      progressBar.style.width = `${stats.percent}%`;
+      progressBar.style.transform = `scaleX(${(stats.percent / 100).toFixed(4)})`;
       result.innerHTML = batchUI.actionsMarkup()
         + `<ul class="batch-list" aria-label="Upload queue">${items.map(item => {
         const label = item.label.length > 42 ? `${item.label.slice(0, 39)}…` : item.label;
@@ -1600,7 +1656,11 @@
           : item.status === 'processing' ? 'Saving to storage…'
           : item.status === 'cancelled' ? 'Cancelled'
           : item.status === 'uploading' ? `${item.sent}/${item.total} bytes` : 'Waiting…';
-        return `<li class="batch-item" data-status="${item.status}"><span class="batch-name">${esc(label)}</span><span class="batch-detail">${detail}</span></li>`;
+        const pct = item.total > 0 ? Math.min(100, (item.sent / item.total) * 100) : 0;
+        const fill = item.status === 'uploading' || item.status === 'done'
+          ? `<span class="batch-bar" aria-hidden="true"><i style="transform:scaleX(${(pct / 100).toFixed(4)})"></i></span>`
+          : '';
+        return `<li class="batch-item" data-status="${item.status}"><span class="batch-name">${esc(label)}</span><span class="batch-detail">${detail}</span>${fill}</li>`;
       }).join('')}</ul>`;
       wireBatchActions(result, items, queue);
     }
@@ -1620,7 +1680,7 @@
       status.dataset.kind = '';
       result.replaceChildren();
       progress.hidden = false;
-      progressBar.style.width = '0%';
+      progressBar.style.transform = 'scaleX(0)';
       input.disabled = true;
       $('#library-upload-close').disabled = true;
       triggers().forEach(button => { button.disabled = true; });
@@ -1835,7 +1895,7 @@
     function renderBatch(stats, items, queue) {
       if (!status || !result || !progress) return;
       setStatus(`Uploading ${stats.done + stats.failed} of ${stats.total} · ${stats.percent}%`, stats.failed ? 'error' : '');
-      bar.style.width = `${stats.percent}%`;
+      bar.style.transform = `scaleX(${(stats.percent / 100).toFixed(4)})`;
       result.innerHTML = batchUI.actionsMarkup()
         + `<ul class="batch-list" aria-label="Upload queue">${items.map(item => {
         const label = item.label.length > 42 ? `${item.label.slice(0, 39)}…` : item.label;
@@ -1846,7 +1906,11 @@
           : item.status === 'cancelled' ? 'Cancelled'
           : item.status === 'uploading' ? `${item.sent}/${item.total} bytes`
           : 'Waiting…';
-        return `<li class="batch-item" data-status="${item.status}"><span class="batch-name">${esc(label)}</span><span class="batch-detail">${detail}</span></li>`;
+        const pct = item.total > 0 ? Math.min(100, (item.sent / item.total) * 100) : 0;
+        const fill = item.status === 'uploading' || item.status === 'done'
+          ? `<span class="batch-bar" aria-hidden="true"><i style="transform:scaleX(${(pct / 100).toFixed(4)})"></i></span>`
+          : '';
+        return `<li class="batch-item" data-status="${item.status}"><span class="batch-name">${esc(label)}</span><span class="batch-detail">${detail}</span>${fill}</li>`;
       }).join('')}</ul>`;
       wireBatchActions(result, items, queue);
     }
@@ -1871,7 +1935,7 @@
       input.disabled = true;
       dropzone?.classList.add('is-uploading');
       dropzone?.setAttribute('aria-busy', 'true');
-      progress.hidden = false; bar.style.width = '0%';
+      progress.hidden = false; bar.style.transform = 'scaleX(0)';
       fileName.textContent = `${files.length} files selected`;
       let queue;
       batchUploadFiles(files, {
@@ -1922,7 +1986,7 @@
       const meter = progress && bar
         ? createProgressMeter({ track: progress, bar, setStatus: text => setStatus(text), label: 'Uploading' })
         : null;
-      if (progress) { progress.hidden = false; bar.style.width = '0%'; progress.setAttribute('aria-valuenow', '0'); }
+      if (progress) { progress.hidden = false; bar.style.transform = 'scaleX(0)'; progress.setAttribute('aria-valuenow', '0'); }
       meter?.setPhase('preparing');
       (async () => {
         try {
@@ -1935,6 +1999,7 @@
               time: isLitterbox ? $('#expiry').value : null,
               signal: controller.signal,
               onProgress: (sent, total) => meter?.update(sent, total),
+              onAck: bytes => meter?.ack(bytes),
             });
             meter?.setPhase('finalizing');
           } else {
@@ -1948,6 +2013,7 @@
               sha256, session: existing,
               signal: controller.signal,
               onProgress: (sent, total) => meter?.update(sent, total),
+              onAck: bytes => meter?.ack(bytes),
             });
             meter?.setPhase('finalizing');
             if (session.url) {

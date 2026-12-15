@@ -1613,15 +1613,15 @@ button:disabled { cursor:not-allowed; opacity:.62; }
 /* Before the first byte arrives (and while the server finishes the upload)
    there is no percentage to show. A sliding bar says "working" instead of
    pretending to be stuck at 0%. */
+/* The travelling bar before the first byte arrives is moved by the same frame
+   loop as the fill (see createProgressMeter), not by a CSS animation: an
+   animation on transform would outrank the inline transform and snap the bar to
+   full width whenever the phase changed. */
 .progress-track.is-indeterminate span {
-  width:38% !important;
   background-image:linear-gradient(90deg, transparent 0%, rgba(255,255,255,.45) 50%, transparent 100%);
-  animation:progress-slide 1.1s linear infinite;
 }
-@keyframes progress-slide { from { transform:translateX(-110%); } to { transform:translateX(310%); } }
 @media (prefers-reduced-motion: reduce) {
   .progress-track span { transition:none; }
-  .progress-track.is-indeterminate span { animation-duration:2.6s; }
 }
 .result-link { display:flex; align-items:center; justify-content:center; gap:10px; margin:12px auto 0; }
 .result-link a { min-width:0; color:#285b66; }
@@ -3506,3 +3506,50 @@ html[data-theme="light"] {
    1440x900 — tighten only this page's top padding and form rhythm. */
 .legacy-page > .legacy-content:has(.contact-form) { padding-top:56px; }
 .contact-form { gap:10px; }
+
+/* Liquid upload fill -------------------------------------------------------
+   The fill is a per-frame transform (see createProgressMeter), never a width,
+   so it composites on its own thread instead of stepping from one progress
+   event to the next. The sheen travels through the filled part and the leading
+   edge glows, which reads as something pouring in rather than a bar jumping. */
+.progress-track { position:relative; }
+.progress-track span {
+  width:100%; height:100%; display:block; border-radius:inherit;
+  transform:scaleX(0); transform-origin:left center;
+  transition:none; will-change:transform;
+  position:relative; overflow:hidden;
+}
+.progress-track span::before {
+  content:""; position:absolute; inset:0; pointer-events:none;
+  background:linear-gradient(180deg, rgba(255,255,255,.35), rgba(255,255,255,0) 65%);
+}
+.progress-track.is-filling span::after {
+  content:""; position:absolute; top:0; bottom:0; width:50%; pointer-events:none;
+  background:linear-gradient(90deg, rgba(255,255,255,0), rgba(255,255,255,.55), rgba(255,255,255,0));
+  animation:liquid-flow 1.4s linear infinite;
+}
+@keyframes liquid-flow { from { transform:translateX(-130%); } to { transform:translateX(330%); } }
+.progress-track.is-filling span { animation:liquid-glow 2.2s ease-in-out infinite; }
+@keyframes liquid-glow { 50% { box-shadow:0 0 12px rgba(89,179,196,.6); } }
+/* No bytes for a moment: hold the level and dim it slightly, the way a
+   filling vessel stops rippling when the pour stops. */
+.progress-track.is-stalled span { animation:liquid-throb 1.3s ease-in-out infinite; }
+@keyframes liquid-throb { 50% { filter:brightness(.82); } }
+@media (prefers-reduced-motion: reduce) {
+  .progress-track span { animation:none !important; }
+  .progress-track span::after { display:none; }
+}
+
+/* Per-file bars in the batch list. The list re-renders on every queue update,
+   so these rely on a short transition rather than a frame loop. */
+.batch-bar {
+  display:block; height:4px; margin-top:6px; border-radius:999px;
+  background:rgba(0,0,0,.1); overflow:hidden;
+}
+.batch-bar i {
+  display:block; height:100%; border-radius:inherit;
+  background:var(--primary, #3f8694);
+  transform-origin:left center; transform:scaleX(0);
+  transition:transform .22s linear;
+}
+:root[data-theme="dark"] .batch-bar { background:rgba(255,255,255,.12); }
