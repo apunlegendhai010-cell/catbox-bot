@@ -48,7 +48,7 @@ function fakeCaches() {
 
 // Minimal origin: serves `bytes` for a path, honouring Range like the Express
 // media route does (206 + Content-Range, or 200 when the whole object fits).
-function originServer(files) {
+function originServer(files, { ignoreRange = false } = {}) {
   const calls = [];
   const fetchImpl = async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.url);
@@ -58,7 +58,7 @@ function originServer(files) {
     if (!entry) return new Response('not found', { status: 404 });
     const file = entry.bytes;
     const total = file.length;
-    const range = /^bytes=(\d+)-(\d*)$/.exec(headers.get('range') || '');
+    const range = ignoreRange ? null : /^bytes=(\d+)-(\d*)$/.exec(headers.get('range') || '');
     if (!range) {
       return new Response(file, { status: 200, headers: { 'content-type': entry.type, 'accept-ranges': 'bytes', 'cache-control': 'public, max-age=31536000, immutable' } });
     }
@@ -86,8 +86,8 @@ function makeFile(bytes, type = 'video/mp4') {
   return { bytes: buffer, type };
 }
 
-async function exercise({ files, request, env = {}, cache = fakeCaches() }) {
-  const { fetchImpl, calls } = originServer(files);
+async function exercise({ files, request, env = {}, cache = fakeCaches(), originOptions = {} }) {
+  const { fetchImpl, calls } = originServer(files, originOptions);
   const realFetch = globalThis.fetch;
   const realCaches = globalThis.caches;
   globalThis.fetch = fetchImpl;
@@ -198,6 +198,22 @@ test('a missing file falls back to the origin status instead of inventing bytes'
     request: new Request('https://mew-pocket.de5.net/files/gone.mp4', { headers: { range: 'bytes=0-' } }),
   });
   assert.equal(response.status, 404);
+});
+
+test('an origin that ignores Range never splices the wrong bytes', async () => {
+  const file = makeFile(6 * MIB);
+  const { response, body } = await exercise({
+    files: { '/files/norange.mp4': file },
+    originOptions: { ignoreRange: true },
+    request: new Request('https://mew-pocket.de5.net/files/norange.mp4', { headers: { range: 'bytes=1048576-' } }),
+  });
+  // Either the whole object comes back (200) or a correct 206 slice of it.
+  assert.ok([200, 206].includes(response.status));
+  if (response.status === 206) {
+    assert.deepEqual(Buffer.from(body), file.bytes.subarray(MIB));
+  } else {
+    assert.deepEqual(Buffer.from(body), file.bytes);
+  }
 });
 
 test('MEDIA_EDGE_CACHE=off restores the plain proxy path', async () => {

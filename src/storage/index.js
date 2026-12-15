@@ -40,6 +40,59 @@ function renditionFor(row, quality) {
   } catch { return null; }
 }
 
+// Best-effort Cloudflare edge purge for a deleted file's URL variants, so a
+// copy cached at the edge cannot keep serving a deleted (or expired) file.
+// No-ops without credentials; failures never block deletion.
+let cfZoneId = process.env.CLOUDFLARE_ZONE_ID || null;
+let cfZoneLookup = null;
+async function resolveCfZone(token, host) {
+  if (cfZoneId) return cfZoneId;
+  if (!cfZoneLookup) {
+    cfZoneLookup = (async () => {
+      const names = [host, host.split('.').slice(1).join('.')].filter(Boolean);
+      for (const name of names) {
+        try {
+          const res = await fetch(`https://api.cloudflare.com/client/v4/zones?name=${encodeURIComponent(name)}`, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(5000),
+          });
+          const json = await res.json().catch(() => null);
+          const zone = json && Array.isArray(json.result) && json.result[0];
+          if (zone && zone.id) { cfZoneId = zone.id; return cfZoneId; }
+        } catch { /* try parent domain */ }
+      }
+      return null;
+    })();
+  }
+  return cfZoneLookup;
+}
+
+async function purgeEdgeForRow(row) {
+  const token = process.env.CLOUDFLARE_API_TOKEN || process.env.CLOUDFLARE_FIREWALL_TOKEN;
+  if (!token || !row || !row.name || !config.baseUrl) return;
+  try {
+    const host = new URL(config.baseUrl).host;
+    const zoneId = await resolveCfZone(token, host);
+    if (!zoneId) return;
+    const base = `https://${host}/files/${row.name}`;
+    const files = [base, `${base}?stream=1`, `${base}?original=1`, `${base}?stream=1&original=1`];
+    try {
+      for (const r of JSON.parse(row.preview_renditions || '[]')) {
+        if (r && r.height) files.push(`${base}?stream=1&q=${r.height}`);
+      }
+    } catch { /* bad JSON: purge the base variants only */ }
+    const res = await fetch(`https://api.cloudflare.com/client/v4/zones/${zoneId}/purge_cache`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files: [...new Set(files)].slice(0, 30) }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) console.warn(`[cf] purge for ${row.name} failed (${res.status})`);
+  } catch (err) {
+    console.warn(`[cf] purge for ${row.name} failed: ${err.message}`);
+  }
+}
+
 function getStorage() {
   if (instance) return instance;
   const discord = config.discord.transport === 'mock'
@@ -129,14 +182,27 @@ function getStorage() {
     async remove(row) {
       if (row && row.storage === 'hf') {
         await hf.removeObject(row.account_id, row.object_key, row.size);
+        // Derivative + ladder renditions: every stored object goes, with its
+        // own size decremented from pool usage. Failures are best-effort so
+        // they never block deleting the original or its metadata row.
+        let renditions = [];
+        try { renditions = JSON.parse(row.preview_renditions || '[]'); } catch { renditions = []; }
+        if (!Array.isArray(renditions)) renditions = [];
+        const primaryEntry = renditions.find(r => r && r.key === row.preview_key);
         if (row.preview_key) {
-          // Derivative bytes count toward pool usage like originals; a failure
-          // here must not block deleting the original or its metadata row.
-          try { await hf.removeObject(row.account_id, row.preview_key, Number(row.preview_size) || 0); } catch { /* best-effort */ }
+          const primarySize = primaryEntry ? (Number(primaryEntry.size) || 0) : (Number(row.preview_size) || 0);
+          try { await hf.removeObject(row.account_id, row.preview_key, primarySize); } catch { /* best-effort */ }
         }
+        for (const r of renditions) {
+          if (!r || !r.key || r.key === row.object_key || r.key === row.preview_key) continue;
+          try { await hf.removeObject(row.account_id, r.key, Number(r.size) || 0); } catch { /* best-effort */ }
+        }
+        await purgeEdgeForRow(row);
         return;
       }
-      return discord.remove(row);
+      const result = await discord.remove(row);
+      await purgeEdgeForRow(row);
+      return result;
     },
 
     stats() {

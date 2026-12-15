@@ -13,7 +13,7 @@
 // broken cache entry can therefore never be the reason playback fails; the
 // only possible outcomes are "served from cache" or "normal request".
 
-const CACHE_NAME = 'mewpocket-media-v1';
+const CACHE_NAME = 'mewpocket-media-v2';
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_CACHED_BYTES = 64 * 1024 * 1024; // per file, keep browser quota sane
 const MAX_FILES = 40;
@@ -22,12 +22,28 @@ const CHUNK_TIMEOUT_MS = 30_000;
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
 
+// Cache entries are keyed by a synthetic query parameter, never a fragment:
+// the Cache API drops the fragment from the match key, so every `#chunk-N`
+// entry collapsed onto the same object (the metadata write wiped the chunks).
+function mediaKey(url, suffix) {
+  const keyed = new URL(url);
+  keyed.searchParams.set('__mwp', suffix);
+  return keyed.toString();
+}
+
 function chunkKey(url, index) {
-  return `${url}#mewpocket-chunk-${index}`;
+  return mediaKey(url, `c${index}`);
 }
 
 function metaKey(url) {
-  return `${url}#mewpocket-meta`;
+  return mediaKey(url, 'meta');
+}
+
+// Same file, regardless of which synthetic key it was stored under.
+function fileOf(requestUrl) {
+  const base = new URL(requestUrl);
+  base.searchParams.delete('__mwp');
+  return base.toString();
 }
 
 function parseRange(header) {
@@ -68,6 +84,10 @@ async function cacheChunk(cache, url, index, total) {
   if (response.status !== 200 && response.status !== 206) return false;
   const bytes = await response.arrayBuffer();
   if (!bytes.byteLength) return false;
+  // An origin that ignores Range answers 200 with everything, which always
+  // starts at offset 0. Storing that as chunk N would serve the wrong bytes,
+  // so only chunk 0 may keep it.
+  if (response.status === 200 && index !== 0) return false;
   const headers = new Headers({
     'content-type': response.headers.get('content-type') || 'application/octet-stream',
     'content-length': String(bytes.byteLength),
@@ -103,6 +123,11 @@ async function prefetchFile(url) {
     const ok = await cacheChunk(cache, url, index, total).catch(() => false);
     if (!ok) return; // network or origin said no: keep a partial prefix only
   }
+  if (chunks === 1) {
+    // A single chunk IS the whole file, so make sure it is filed as chunk 0.
+    const only = await cache.match(new Request(chunkKey(url, 0))).catch(() => null);
+    if (!only) return;
+  }
 
   await cache.put(new Request(metaKey(url)), new Response(JSON.stringify({ total, at: Date.now() }), {
     headers: { 'content-type': 'application/json' },
@@ -114,12 +139,14 @@ async function prefetchFile(url) {
 // grows past the cap. Cache Storage has no LRU of its own.
 async function trim(cache) {
   const keys = await cache.keys();
-  const files = new Set(keys.map(request => request.url.split('#')[0]));
+  const files = new Set(keys.map(request => fileOf(request.url)));
   if (files.size <= MAX_FILES) return;
   const extra = [...files].slice(0, files.size - MAX_FILES);
   for (const file of extra) {
-    const entries = keys.filter(request => request.url.startsWith(file));
-    for (const entry of entries) await cache.delete(entry).catch(() => {});
+    for (const entry of keys) {
+      if (fileOf(entry.url) !== file) continue;
+      await cache.delete(entry).catch(() => {});
+    }
   }
 }
 

@@ -190,7 +190,9 @@ app.use(express.static(path.join(__dirname, 'public'), {
     const name = path.basename(filePath).toLowerCase();
     // The SPA shell and its entry scripts must revalidate so bugfix deploys
     // take effect immediately (a stale cached app.js caused misleading errors).
-    if (name === 'index.html' || name === 'app.js' || name === 'upload-queue.js' || name === 'batch-ui.js') {
+    // sw.js is in this list too: a stale media service worker would keep
+    // answering range requests from an old cache policy.
+    if (name === 'index.html' || name === 'app.js' || name === 'sw.js' || name === 'upload-queue.js' || name === 'batch-ui.js') {
       res.setHeader('Cache-Control', 'no-cache');
       return;
     }
@@ -858,6 +860,10 @@ async function proxyBytes(sourceUrl, req, res, mime, expiresAt, extraHeaders = n
 
   // Forward only safe, useful headers. Never leak the signed storage URL.
   for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified']) {
+    // A validator we already computed (serveFile's file-identity ETag) wins:
+    // storage-side etags differ per backend and would break If-None-Match
+    // revalidation across a migration.
+    if (name === 'etag' && res.getHeader('etag')) continue;
     const value = upstream.headers.get(name);
     if (value) res.setHeader(name, value);
   }

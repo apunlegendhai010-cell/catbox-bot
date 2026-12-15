@@ -17,7 +17,7 @@ const { spawn } = require('node:child_process');
 const mediaCache = require('../src/mediaCache');
 const cache = require('../src/cache');
 
-const PORT = 3198;
+const PORT = 3196;
 const BASE = `http://127.0.0.1:${PORT}`;
 const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'catbox-mediacache-'));
 const PROJECT = path.join(__dirname, '..');

@@ -340,9 +340,14 @@ async function loadChunk(key, index, inflight) {
 
     const bytes = new Uint8Array(await upstream.arrayBuffer());
     if (!bytes.byteLength) return null;
-    const total = upstream.status === 206
-      ? totalFromContentRange(upstream.headers.get('content-range'))
-      : bytes.byteLength;
+
+    // An origin that ignores Range answers 200 with the whole object. Those
+    // bytes always start at offset 0, so they are only ever valid as chunk 0;
+    // treating them as chunk N would splice the wrong bytes into a player.
+    if (upstream.status === 200 && index !== 0) return null;
+    const total = upstream.status === 200
+      ? bytes.byteLength
+      : totalFromContentRange(upstream.headers.get('content-range'));
     const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
     if (!total || total > MAX_CHUNKED_BYTES) {
       // Out of subrequest budget: serve this chunk but do not keep it.
@@ -358,7 +363,7 @@ async function loadChunk(key, index, inflight) {
         'x-chunk-total': String(total),
       },
     });
-    ctxWaitFor(caches.default.put(new Request(cacheKey), stored).catch(() => {}));
+    ctxWaitFor(caches.default.put(new Request(chunkCacheKey(key, upstream.status === 200 ? 0 : index)), stored).catch(() => {}));
     return { bytes, total, contentType, cached: false };
   })();
 

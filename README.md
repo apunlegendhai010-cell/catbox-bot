@@ -41,6 +41,8 @@ Optional environment variables:
 | `SUPABASE_SERVICE_ROLE_KEY` | unset         | Service key for the cloned Supabase project               |
 | `UPSTASH_REDIS_REST_URL` | unset             | Enables Redis counters + CDN URL cache (card-free free tier) |
 | `UPSTASH_REDIS_REST_TOKEN` | unset           | Upstash REST token                                        |
+| `REDIS_HTTP_URL`     | unset                | Redis-over-HTTPS bridge (`{cmd,args}` POST) from the self-hosted stack; used for the media metadata/resolve cache |
+| `REDIS_HTTP_TOKEN`   | service key          | Token for `REDIS_HTTP_URL` (falls back to `SUPABASE_SERVICE_ROLE_KEY`) |
 | `NODE_UPLOAD_SECRET` | unset                | Shared secret for `/internal/files` and node `/upload`    |
 | `ADMIN_TOKEN`        | unset                | Enables token exchange for the `/admin` operator console  |
 | `ADMIN_ALLOWED_ORIGINS` | Pages + API origins | Comma-separated HTTPS origins allowed to mutate admin state |
@@ -48,6 +50,12 @@ Optional environment variables:
 | `ADMIN_OTP_SECRET`   | unset                | Optional Base32 TOTP secret for operator step-up MFA       |
 | `ADMIN_MFA_REQUIRED` | `0`                  | Set to `1` to require TOTP for all admin writes            |
 | `NODE_REGISTRY`      | unset                | Worker-side JSON list of alive node tunnels               |
+
+Video playback and the three cache tiers (edge chunk cache, browser service
+worker, Redis metadata cache) are documented in
+[`docs/video-streaming-cache.md`](docs/video-streaming-cache.md), including the
+Cloudflare Cache Rule + Origin Range Requests settings and how to verify a
+cache hit.
 
 To start over, stop the server and delete the `data/` directory; it is
 recreated (empty) on the next start.
