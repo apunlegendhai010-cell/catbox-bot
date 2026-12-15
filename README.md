@@ -56,7 +56,12 @@ recreated (empty) on the next start.
 
 - `POST /user/api.php` — permanent uploads, account file management, and albums
 - `POST /litterbox/api.php` — temporary uploads
-- `GET /files/<name>` and `GET /i/<name>` — `302` redirect to a fresh signed Discord CDN URL
+- `GET /files/<name>` and `GET /i/<name>` — `302` redirect to a fresh signed Discord CDN URL, or to the bucket CDN for large uploads
+- `POST /api/hf/uploads` — start a large upload (`{originalName,mime,size,userhash}` → `{uploadId,token,partSize,parts[]}`); requires an account and returns one presigned URL per part
+- `GET /api/hf/uploads/<id>` — resume a large upload (`X-Upload-Token`), returning received bytes and part ETags
+- `POST /api/hf/uploads/<id>/parts` — re-sign part URLs for a resumed upload
+- `POST /api/hf/uploads/<id>/complete` — validate parts and publish the file (`{parts:[{number,etag,size}]}`)
+- `DELETE /api/hf/uploads/<id>` — abort a large upload and release its capacity
 - `GET /api/config` — public runtime limits and transport metadata (no secrets)
 - `GET /api/jobs/<id>` — status of an async upload (`queued`/`uploading`/`ready`/`failed`)
 - `POST /internal/files` — node-worker metadata hook (requires `X-Catbox-Secret`)
@@ -249,21 +254,103 @@ returns the spoke's plain-text URL unchanged. If no spoke is healthy, it falls
 back to its own bots, so a dead spoke never causes downtime. Stale spokes (no
 heartbeat for 60s) are reaped automatically. See `PLAN.md` for the full design.
 
-Supabase + Redis remain in the separate, unmodified `mew-pocket/Supabase-Actions`
-repository with their own tunnel. This repository owns only the control plane.
+Supabase + Redis remain in the separate, unmodified `mew-pocket/Supabase-Actions` repository with their own tunnel. This repository owns only the control plane.
+
+### Enabling large uploads
+
+The large-upload path is off until at least one bucket account is configured.
+Turn it on in this order, because the metadata table must accept the new
+columns before the server starts writing them:
+
+1. Apply `infra/supabase/schema.sql` (it adds `storage`, `account_id` and
+   `object_key` to `files`; the statements are `if not exists`, so re-running is
+   safe).
+2. Create a storage bucket at <https://huggingface.co/new-bucket> (public unless
+   `HF_BUCKET_VISIBILITY=private`), then create an S3 access key with write
+   permission on that bucket. No credit card is involved.
+3. Add the credential as the `HF_ACCOUNTS` repository secret (JSON array, see
+   `.env.example`). Optionally set the `HF_USER_QUOTA` repository variable.
+4. Deploy. `/api/config` then reports `largeUploads: true`, and files above
+   `MAX_FILE_SIZE` switch from Discord to the bucket automatically.
+
+Understand the trade-offs before turning it on:
+
+- Hugging Face's acceptable-use policy forbids hosting excessive or irrelevant
+  data and was not written for a public file host. Public free storage is
+  best-effort. A busy bucket can be restricted or terminated without notice, and
+  every link on that account dies with it. Keep `HF_ACCOUNT_QUOTA` conservative
+  and treat the bucket as a cache, not as an archive.
+- A **public** bucket is enumerable: anyone who knows the namespace and bucket
+  name can list its contents (`/api/buckets/<ns>/<bucket>/tree`). Object keys are
+  random and sharded, so links are not guessable, but listings are.
+- **Visibility is per account**, so one pool can mix public and private buckets:
+  set `"visibility":"public"` or `"visibility":"private"` on each `HF_ACCOUNTS`
+  entry, or use `HF_BUCKET_VISIBILITY` as the default. Downloads follow the
+  account that owns the file.
+  - Public: `/files/:name` redirects to the stable `huggingface.co/buckets/...`
+    URL. Anonymous, range-capable, CDN-cached.
+  - Private: `/files/:name` streams through this origin with a header-signed S3
+    `GET` (the default, `HF_PRIVATE_DELIVERY=proxy`), or redirects to a
+    per-request **presigned GET** when `HF_PRIVATE_DELIVERY=redirect`.
+  - Flipping a bucket's visibility needs no migration: rows store the stable
+    public-style URL and the resolver decides per request. Public URLs stop
+    working the moment a bucket goes private; signed URLs keep working.
+- Private downloads default to **proxy** because HF's S3 docs document presigned
+  URLs for uploads but not for downloads; a header-signed `GET` is the path every
+  S3 SDK uses, so it always authenticates. Proxy mode costs this server's
+  bandwidth, so switch to `HF_PRIVATE_DELIVERY=redirect` for CDN-speed downloads
+  once you have confirmed presigned GETs work on your bucket. Range requests and
+  `HEAD` are signed with the matching HTTP method in both modes.
+- Buckets have no lifecycle rules. Expiry is enforced by this app's hourly sweep,
+  and abandoned multipart uploads are auto-aborted by the provider after seven
+  days. If the process is down for longer than an object's lifetime, the object
+  outlives its metadata row.
+- Because the browser talks to the bucket directly, the bucket's CORS policy must
+  allow `GET, HEAD, PUT` from the site origin. Hugging Face's gateway sends
+  `Access-Control-Allow-Origin: *`, which satisfies this. Proxied private
+  downloads bypass CORS entirely because the browser only talks to this origin.
 
 ## Notes and limits
 
 - Anonymous uploads are permanent; Litterbox uploads carry an expiry timestamp
   and an hourly sweep deletes the Discord message before the metadata row.
-- Uploads over `MAX_FILE_SIZE` (default **20 MiB**) are refused, and a coarse
-  per-IP throttle (40 requests per minute) protects the API.
+- Uploads over `MAX_FILE_SIZE` (default **20 MiB**) are refused **unless** a
+  large-upload backend is configured (see below). A coarse per-IP throttle
+  (40 requests per minute) protects the API.
+- **Large uploads (up to 2 GB).** With `HF_ACCOUNTS` (or the `HF_NAMESPACE` /
+  `HF_S3_ACCESS_KEY` / `HF_S3_SECRET` shorthand) set, files above
+  `MAX_FILE_SIZE` upload directly from the browser to an S3-compatible bucket
+  with presigned multipart URLs. The server only signs URLs and writes
+  metadata, so Cloudflare's 100 MB request cap and the ephemeral runner are
+  bypassed. Requirements and behaviour:
+  - An account is required above `MAX_FILE_SIZE`, and each user has an
+    `HF_USER_QUOTA` ceiling.
+  - Capacity is spread over the configured accounts (`HF_ACCOUNTS` is a JSON
+    array); placement picks the account with the most headroom, fails over on a
+    bad credential, and returns **507** when every account is full.
+  - Downloads of large files are a **302** to the bucket CDN for public buckets
+    (`/files/:name` keeps working for old Discord files). Private buckets are
+    served per account visibility: proxied with a signed `GET` by default, or
+    redirected to a fresh presigned URL with `HF_PRIVATE_DELIVERY=redirect`.
+    Visibility can be set per account, so one pool can hold both.
+  - Multipart uploads are resumable across a reload: the browser stores the
+    signed capability and re-signs only the missing parts.
+  - `HF_PART_SIZE` (default 32 MiB) and `HF_MAX_OBJECT_SIZE` (default 2 GiB)
+    bound the upload; part URLs never outlive the capability.
+  - Hugging Face has no lifecycle rules, so the existing hourly expiry sweep
+    deletes large objects too; abandoned multipart uploads are auto-aborted by
+    the provider after seven days. Set `NODE_UPLOAD_SECRET` so capabilities
+    survive a runner restart.
+  - Public buckets are enumerable. Object keys are random and sharded, but a
+    bucket listing still reveals every file. Use private visibility if that
+    matters.
 - `SUPABASE_URL` selects the cloned PostgREST metadata backend. All callers now
   `await` DB operations so both adapters work; SQLite is the offline-tested
   default. Validate against a real cloned Supabase instance before production
   (see `architecture/03-PROGRESS.md`).
-- The browser reads `/api/config` so its client-side check follows the server
-  limit; the server always remains authoritative.
+- The browser reads `/api/config` so its client-side checks follow the server
+  limits (`maxFileSize` for the Discord path, `maxUploadSize` for the absolute
+  ceiling); the server always remains authoritative.
 - No production code path writes permanent bytes to local disk. `<DATA_DIR>/tmp`
   (or `STAGING_DIR`, i.e. `D:\catbox_staging` in production) holds only in-flight
   request bodies, which are removed after the Discord upload completes. The

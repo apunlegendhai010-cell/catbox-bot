@@ -15,6 +15,7 @@ const { config, publicUrl } = require('./src/config');
 const { getStorage } = require('./src/storage');
 const jobs = require('./src/jobs');
 const uploadSessions = require('./src/uploadSessions');
+const hfUpload = require('./src/hfUpload');
 const db = require('./src/dbAdapter');
 const util = require('./src/util');
 const api = require('./src/api');
@@ -105,7 +106,7 @@ function uploadThrottle(req, res, next) {
   }
   next();
 }
-app.use(['/user/api.php', '/litterbox/api.php'], uploadThrottle);
+app.use(['/user/api.php', '/litterbox/api.php', '/api/hf/uploads'], uploadThrottle);
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -162,7 +163,7 @@ app.use(adminAuth.middleware);
 
 // Operator-controlled maintenance switch. Only upload writes are paused;
 // downloads, account pages and the admin console itself keep working.
-app.use(['/user/api.php', '/litterbox/api.php', '/api/uploads'], (req, res, next) => {
+app.use(['/user/api.php', '/litterbox/api.php', '/api/uploads', '/api/hf/uploads'], (req, res, next) => {
   if (req.method !== 'GET' && runtimeFlags.get().uploadsPaused) {
     return res.status(503).type('text/plain; charset=utf-8').send('Uploads are temporarily paused for maintenance.');
   }
@@ -176,6 +177,10 @@ if (!config.nodeMode) {
   uploadSessions.register(app, {
     enqueue: details => jobs.enqueue(details),
   });
+  // Large uploads (> MAX_FILE_SIZE) go straight to object storage with
+  // presigned URLs. Registered only on the hub, which is the only process that
+  // holds the storage credentials and the metadata write path.
+  hfUpload.register(app);
 }
 
 // Browser experience and static assets.
@@ -206,6 +211,15 @@ app.get('/api/config', (req, res) => {
   res.json({
     maxFileSize: config.maxFileSize,
     maxFileSizeHuman: util.humanSize(config.maxFileSize),
+    // The large-upload path (presigned, direct-to-bucket). `maxUploadSize` is
+    // the absolute ceiling; `largeUploads` tells the browser whether the path
+    // exists at all, so it can show the right message instead of guessing.
+    maxUploadSize: config.maxUploadSize,
+    maxUploadSizeHuman: util.humanSize(config.maxUploadSize),
+    largeUploads: config.large.enabled && !config.nodeMode,
+    largeUploadRequiresAccount: true,
+    largeUploadAccountThreshold: config.large.requireAccountAbove,
+    largeUserQuota: config.large.userQuotaBytes,
     transport: config.discord.transport,
     batchConcurrency: config.batching.concurrency,
     batchMaxConcurrency: config.batching.maxConcurrency,
@@ -633,15 +647,31 @@ async function serveFile(req, res) {
   if (!row.cdn_url) {
     return res.status(503).type('text/plain').send('This file is still being uploaded. Try again shortly.');
   }
-  let signedUrl;
+  let resolved;
   try {
-    signedUrl = await getStorage().resolve(row);
+    resolved = await getStorage().resolveRequest(row, {
+      range: req.headers.range,
+      method: req.method,
+    });
   } catch (err) {
     console.error('file resolve failed:', err);
     return res.status(503).type('text/plain').send('This file is temporarily unavailable. Please try again.');
   }
-  const target = signedUrl.startsWith('/') ? publicUrl(req, signedUrl) : signedUrl;
+  const target = resolved.url.startsWith('/') ? publicUrl(req, resolved.url) : resolved.url;
   res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  if (row && row.storage === 'hf') {
+    if (resolved.headers) {
+      // Private bucket in proxy mode: stream with a header-signed GET so the
+      // gateway never issues a reusable download URL. Never cache the bytes.
+      return proxyBytes(target, req, res, row.mime, row.expires_at, resolved.headers, 'private, no-store');
+    }
+    // Public objects (or private presigned redirects) are served by the bucket
+    // CDN. Streaming gigabytes through this origin would defeat a
+    // direct-to-storage upload and tie up the runner.
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.redirect(302, target);
+  }
 
   if (config.fileDelivery === 'redirect') {
     // The signed storage URL is short-lived, so never cache the redirect.
@@ -662,17 +692,27 @@ function fileCacheControl(expiresAt) {
 
 // Stream the signed storage URL to the browser under our own hostname. The
 // address bar never changes to the storage CDN, and no byte is written to disk.
-async function proxyBytes(sourceUrl, req, res, mime, expiresAt) {
+async function proxyBytes(sourceUrl, req, res, mime, expiresAt, extraHeaders = null, cacheControl = null) {
   const controller = new AbortController();
   const onClose = () => controller.abort();
   res.on('close', onClose);
 
-  const headers = { 'user-agent': 'MewPocket/1.0' };
-  if (req.headers.range && /^bytes=/i.test(req.headers.range)) headers.range = req.headers.range;
+  const headers = { 'user-agent': 'MewPocket/1.0', ...(extraHeaders || {}) };
+  // A header-signed request may already carry Range as a signed header; adding
+  // a second copy would invalidate the signature.
+  const signedRange = Object.keys(headers).some(name => name.toLowerCase() === 'range');
+  if (!signedRange && req.headers.range && /^bytes=/i.test(req.headers.range)) {
+    headers.range = req.headers.range;
+  }
 
   let upstream;
   try {
-    upstream = await fetch(sourceUrl, { headers, redirect: 'follow', signal: controller.signal });
+    upstream = await fetch(sourceUrl, {
+      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+      headers,
+      redirect: 'follow',
+      signal: controller.signal,
+    });
   } catch {
     if (!res.headersSent) return res.status(502).type('text/plain').send('The file is temporarily unavailable.');
     return res.end();
@@ -689,7 +729,7 @@ async function proxyBytes(sourceUrl, req, res, mime, expiresAt) {
     if (value) res.setHeader(name, value);
   }
   if (!res.getHeader('content-type')) res.type(mime || 'application/octet-stream');
-  res.setHeader('Cache-Control', fileCacheControl(expiresAt));
+  res.setHeader('Cache-Control', cacheControl || fileCacheControl(expiresAt));
   res.status(upstream.status);
 
   if (req.method === 'HEAD' || !upstream.body) {
@@ -918,6 +958,18 @@ if (require.main === module) {
       }
     };
     setInterval(reapStaleNodes, config.nodeHeartbeatMs).unref();
+
+    // Large-upload capacity is our own accounting: seed it from metadata rows
+    // and reconcile periodically, then reclaim abandoned reservations hourly.
+    const hfPool = typeof getStorage().hfPool === 'function' ? getStorage().hfPool() : null;
+    if (hfPool) {
+      hfPool.refreshUsage().catch(err => console.warn('[hf] initial usage refresh failed:', err.message));
+      setInterval(() => {
+        hfPool.refreshUsage().catch(err => console.warn('[hf] usage refresh failed:', err.message));
+      }, 6 * 60 * 60 * 1000).unref();
+      hfUpload.startSweeper(hfPool);
+      console.log(`[hf] large uploads enabled with ${hfPool.accounts.length} account(s)`);
+    }
   }
 
   const server = app.listen(config.port, () => {

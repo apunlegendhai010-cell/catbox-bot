@@ -36,6 +36,61 @@ function parseBots() {
   return [];
 }
 
+// Large-upload accounts. A JSON array is the multi-account form:
+//   HF_ACCOUNTS=[{"id":"a1","namespace":"acct1","bucket":"mewpocket",
+//                 "accessKey":"HFAK...","secret":"...","quotaBytes":268435456000}]
+// The single-account form below is convenient for the first live check. No
+// account is auto-provisioned: provisioning stays an operator action.
+function parseHfAccounts() {
+  const raw = process.env.HF_ACCOUNTS;
+  const accounts = [];
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          if (!entry || !entry.namespace) continue;
+          const accessKey = entry.accessKey || entry.access_key || entry.key;
+          const secretKey = entry.secret || entry.secretKey || entry.secret_key;
+          if (!accessKey || !secretKey) continue;
+          accounts.push({
+            id: String(entry.id || entry.namespace),
+            namespace: String(entry.namespace),
+            bucket: String(entry.bucket || process.env.HF_BUCKET || 'mewpocket'),
+            accessKey: String(accessKey),
+            secretKey: String(secretKey),
+            quotaBytes: Number(entry.quotaBytes || entry.quota_bytes) || undefined,
+            visibility: entry.visibility,
+            endpoint: entry.endpoint,
+            publicBase: entry.publicBase,
+          });
+        }
+      }
+    } catch { /* fall through to the single-account form */ }
+  }
+  if (!accounts.length) {
+    const namespace = process.env.HF_NAMESPACE;
+    const accessKey = process.env.HF_S3_ACCESS_KEY;
+    const secretKey = process.env.HF_S3_SECRET;
+    if (namespace && accessKey && secretKey) {
+      accounts.push({
+        id: process.env.HF_ACCOUNT_ID || namespace,
+        namespace,
+        bucket: process.env.HF_BUCKET || 'mewpocket',
+        accessKey,
+        secretKey,
+      });
+    }
+  }
+  // Identical ids would make placement ambiguous; first wins.
+  const seen = new Set();
+  return accounts.filter(account => {
+    if (seen.has(account.id)) return false;
+    seen.add(account.id);
+    return true;
+  });
+}
+
 const config = {
   // TCP port the HTTP server listens on.
   port: parseInt(process.env.PORT || '3000', 10),
@@ -80,6 +135,42 @@ const config = {
   // Discord's practical non-Nitro per-file limit. Configurable so chunking can
   // be added later without changing callers.
   maxFileSize: parseSize(process.env.MAX_FILE_SIZE, 20 * 1024 * 1024),
+
+  // Uploads above maxFileSize are stored as single objects in an S3-compatible
+  // bucket (Hugging Face Storage Buckets by default). The browser uploads
+  // straight to the bucket with presigned multipart URLs, so Cloudflare's
+  // 100 MB request cap and the ephemeral runner never see the bytes.
+  large: {
+    enabled: process.env.STORAGE_PROVIDER !== 'discord' && parseHfAccounts().length > 0,
+    accounts: parseHfAccounts(),
+    // Hard per-file ceiling for the large path. The provider allows 500 GB;
+    // 2 GB is the product decision and the client enforces the same number.
+    maxObjectSize: parseSize(process.env.HF_MAX_OBJECT_SIZE, 2 * 1024 ** 3),
+    // Multipart part size. 32 MiB keeps a 2 GB upload at 64 parts, well under
+    // the 10,000-part ceiling, and matches provider guidance for large objects.
+    partSize: parseSize(process.env.HF_PART_SIZE, 32 * 1024 ** 2),
+    // Anything at or below this many bytes keeps using Discord. Above it the
+    // account gate applies. It always equals MAX_FILE_SIZE: one number decides
+    // both "which backend" and "does this need an account".
+    requireAccountAbove: null,
+    // Per-account quota is a policy knob, deliberately below the provider
+    // ceiling so no single account looks like bulk file hosting.
+    quotaBytesPerAccount: parseSize(process.env.HF_ACCOUNT_QUOTA, 250 * 1024 ** 3),
+    // Per-user ceiling for large uploads, keyed by userhash.
+    userQuotaBytes: parseSize(process.env.HF_USER_QUOTA, 5 * 1024 ** 3),
+    bucketVisibility: process.env.HF_BUCKET_VISIBILITY === 'private' ? 'private' : 'public',
+    // How a private object reaches the browser:
+    //   proxy    - default. Stream through this origin with a header-signed GET.
+    //              This is the path every S3 SDK uses, so it always works.
+    //   redirect - 302 to a presigned GET. Faster (bytes come from the HF CDN)
+    //              but presigned *downloads* are not covered by HF's S3 docs.
+    privateDelivery: process.env.HF_PRIVATE_DELIVERY === 'redirect' ? 'redirect' : 'proxy',
+    publicBase: process.env.HF_PUBLIC_BASE || 'https://huggingface.co/buckets',
+    presignTtlSeconds: Math.max(300, parseInt(process.env.HF_PRESIGN_TTL || '21600', 10) || 21600),
+    // Upload capability lifetime. Longer than a slow 2 GB upload, short enough
+    // that an abandoned token cannot be replayed indefinitely.
+    sessionTtlMs: parseInt(process.env.HF_SESSION_TTL_MS || '21600000', 10) || 6 * 60 * 60 * 1000,
+  },
 
   discord: {
     // Only the mock transport exists for tests; production always uses Discord.
@@ -157,6 +248,24 @@ const config = {
     bodyTimeoutMs: parseInt(process.env.UPLOAD_BODY_TIMEOUT_MS || '600000', 10),
   },
 };
+
+// The account gate is the same number as the backend split: anything that needs
+// the large path needs an account.
+config.large.requireAccountAbove = config.maxFileSize;
+
+// Apply pool-wide defaults to every account. Per-account overrides remain
+// possible (a bucket may need a smaller quota or private visibility).
+for (const account of config.large.accounts) {
+  if (!Number.isFinite(account.quotaBytes) || account.quotaBytes <= 0) {
+    account.quotaBytes = config.large.quotaBytesPerAccount;
+  }
+  if (!account.visibility) account.visibility = config.large.bucketVisibility;
+  if (!account.publicBase) account.publicBase = config.large.publicBase;
+}
+
+// Largest file accepted through any path. The browser reads this from
+// /api/config so it can give immediate feedback instead of a 413.
+config.maxUploadSize = config.large.enabled ? config.large.maxObjectSize : config.maxFileSize;
 
 // Build an absolute public URL for a site-relative path.
 function publicUrl(req, sitePath) {

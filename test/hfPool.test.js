@@ -1,0 +1,129 @@
+'use strict';
+
+// Pool placement, accounting and failover. The S3 client is replaced with a
+// deterministic fake, so these run without credentials or network access.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { HfPool } = require('../src/storage/pool');
+const { HfError } = require('../src/storage/hf');
+
+const GB = 1024 ** 3;
+
+function fakeAccount(id, { quotaBytes = 10 * GB, fail, visibility = 'public' } = {}) {
+  return {
+    id,
+    namespace: id,
+    bucket: 'b',
+    configured: true,
+    visibility,
+    quotaBytes,
+    fail: fail || null,
+    calls: 0,
+    async createMultipart() {
+      this.calls++;
+      if (this.fail) throw this.fail;
+      return `upload-${id}`;
+    },
+    async remove() {},
+    presignPart: () => 'https://example/part',
+    resolveUrl: key => `https://example/${key}`,
+  };
+}
+
+function makePool(accounts) {
+  return new HfPool(accounts, {
+    logger: { warn() {}, log() {}, error() {} },
+    createAccount: entry => entry,
+  });
+}
+
+test('picks the account with the most headroom', () => {
+  const small = fakeAccount('small', { quotaBytes: 10 * GB });
+  const large = fakeAccount('large', { quotaBytes: 100 * GB });
+  const pool = makePool([small, large]);
+  assert.equal(pool.pick(1 * GB).id, 'large');
+});
+
+test('reservations reduce headroom and are released on abort', async () => {
+  const a = fakeAccount('a', { quotaBytes: 10 * GB });
+  const pool = makePool([a]);
+  pool.syncUsage([{ account_id: 'a', bytes: 9 * GB }]);
+  assert.equal(pool.pick(2 * GB), null);
+  pool.reserve('k1', 'a', 512 * 1024 ** 2, 'owner');
+  assert.equal(pool.pick(1 * GB), null);
+  assert.equal(pool.reservedForOwner('owner'), 512 * 1024 ** 2);
+  pool.release('k1');
+  assert.equal(pool.pick(1 * GB).id, 'a');
+});
+
+test('commit converts a reservation into confirmed usage exactly once', () => {
+  const a = fakeAccount('a', { quotaBytes: 10 * GB });
+  const pool = makePool([a]);
+  pool.reserve('k', 'a', 1 * GB);
+  pool.commit('k');
+  pool.commit('k');
+  assert.equal(pool.used('a'), 1 * GB);
+});
+
+test('failover moves to the next account when one rejects the upload', async () => {
+  const dead = fakeAccount('dead', { fail: new HfError('denied', { status: 403, code: 'AccessDenied' }) });
+  const alive = fakeAccount('alive');
+  const pool = makePool([dead, alive]);
+  const created = await pool.createMultipart('key', { size: 1 * GB, mime: 'text/plain' });
+  assert.equal(created.account.id, 'alive');
+  assert.equal(created.uploadId, 'upload-alive');
+  assert.equal(pool.stats().find(s => s.id === 'dead').state, 'cooling');
+  // A cooling account is skipped, not retried on every request.
+  assert.equal(pool.pick(1 * GB).id, 'alive');
+  assert.equal(dead.calls, 1);
+});
+
+test('returns 507 when every usable account is full', async () => {
+  const pool = makePool([fakeAccount('a', { quotaBytes: 1 * GB })]);
+  pool.syncUsage([{ account_id: 'a', bytes: 1 * GB }]);
+  await assert.rejects(
+    () => pool.createMultipart('key', { size: 2 * GB, mime: 'text/plain' }),
+    err => err.status === 507 && err.code === 'InsufficientStorage'
+  );
+});
+
+test('returns 503 when every account is cooling down', async () => {
+  const pool = makePool([fakeAccount('a')]);
+  pool.noteFailure('a', new HfError('bad credentials', { status: 401 }));
+  await assert.rejects(
+    () => pool.createMultipart('key', { size: 1 * GB, mime: 'text/plain' }),
+    err => err.status === 503
+  );
+});
+
+test('abandoned reservations are swept after the TTL', () => {
+  const pool = makePool([fakeAccount('a')]);
+  pool.reserve('old', 'a', 1 * GB);
+  assert.equal(pool.sweepReservations(Date.now() + 25 * 60 * 60 * 1000), 1);
+  assert.equal(pool.used('a'), 0);
+});
+
+test('usage sync ignores unknown accounts and reports quota state', () => {
+  const pool = makePool([fakeAccount('a', { quotaBytes: 2 * GB })]);
+  pool.syncUsage([
+    { account_id: 'a', bytes: 1.5 * GB },
+    { account_id: 'ghost', bytes: 99 * GB },
+  ]);
+  const [state] = pool.stats();
+  assert.equal(state.usedBytes, 1.5 * GB);
+  assert.equal(state.headroomBytes, 0.5 * GB);
+  assert.equal(state.state, 'ok');
+});
+
+test('public and private accounts can share one pool', () => {
+  const open = fakeAccount('open', { quotaBytes: 10 * GB, visibility: 'public' });
+  const closed = fakeAccount('closed', { quotaBytes: 20 * GB, visibility: 'private' });
+  const pool = makePool([open, closed]);
+  // Placement is by headroom, so the private account can win a large upload.
+  assert.equal(pool.pick(15 * GB).id, 'closed');
+  const byId = new Map(pool.stats().map(state => [state.id, state]));
+  assert.equal(byId.get('open').visibility, 'public');
+  assert.equal(byId.get('closed').visibility, 'private');
+});
+

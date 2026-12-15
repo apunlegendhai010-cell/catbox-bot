@@ -24,20 +24,48 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const app = $('#app');
 
-  // Upload ceiling mirrors the server's MAX_FILE_SIZE (default 20 MiB). The
-  // server remains authoritative; this only gives the browser early feedback.
+  // Two ceilings now:
+  //   MAX_FILE_BYTES  - files at or below this go through Discord (unchanged)
+  //   MAX_UPLOAD_BYTES- absolute limit; larger files use presigned direct
+  //                     uploads to object storage and need an account.
+  // The server remains authoritative; these only give early feedback.
+  let MAX_FILE_BYTES = 20 * 1024 * 1024;
   let MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+  let LARGE_UPLOADS = false;
   let BATCH_CONCURRENCY = 5;
   let BATCH_ADAPTIVE = false;
   fetch('/api/config', { signal: AbortSignal.timeout(5000) })
     .then(response => response.ok ? response.json() : null)
     .then(cfg => {
       if (!cfg) return;
-      if (Number(cfg.maxFileSize) > 0) MAX_UPLOAD_BYTES = Number(cfg.maxFileSize);
+      if (Number(cfg.maxFileSize) > 0) MAX_FILE_BYTES = Number(cfg.maxFileSize);
+      if (Number(cfg.maxUploadSize) > 0) MAX_UPLOAD_BYTES = Number(cfg.maxUploadSize);
+      else MAX_UPLOAD_BYTES = MAX_FILE_BYTES;
+      LARGE_UPLOADS = Boolean(cfg.largeUploads);
       if (Number(cfg.batchConcurrency) > 0) BATCH_CONCURRENCY = Math.min(16, Number(cfg.batchConcurrency));
       BATCH_ADAPTIVE = Boolean(cfg.adaptiveBatches);
     })
     .catch(() => {});
+
+  function formatBytes(bytes) {
+    const value = Number(bytes) || 0;
+    if (value >= 1024 ** 3) return `${Math.round(value / 1024 ** 3)} GB`;
+    if (value >= 1024 ** 2) return `${Math.round(value / 1024 ** 2)} MB`;
+    if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+    return `${value} B`;
+  }
+  // Copy for the uploader hints; keeps the limit truthful instead of hardcoded.
+  function uploadLimitHint() {
+    if (!LARGE_UPLOADS) return `${formatBytes(MAX_UPLOAD_BYTES)} max`;
+    return `${formatBytes(MAX_FILE_BYTES)} max without an account · up to ${formatBytes(MAX_UPLOAD_BYTES)} signed in`;
+  }
+  function tooLargeMessage(name) {
+    const label = name ? `"${name}" is` : 'This file is';
+    if (!LARGE_UPLOADS) return `${label} larger than the ${formatBytes(MAX_UPLOAD_BYTES)} limit. Choose a smaller file.`;
+    return `${label} larger than the ${formatBytes(MAX_UPLOAD_BYTES)} limit. Choose a smaller file.`;
+  }
+  const needsAccountMessage = () =>
+    `Files larger than ${formatBytes(MAX_FILE_BYTES)} need an account. Sign in, then try again.`;
 
   // Short, resumable chunk uploader. Each request is at most 4 MiB and has its
   // own deadline, so a slow link cannot hit the edge's 125 s read timeout and
@@ -120,7 +148,7 @@
     writeSessions(readSessions().filter(s => s.key !== fileKey(file)));
   }
   function showResumeHint() {
-    const saved = readSessions();
+    const saved = [...readSessions(), ...(typeof readHfSessions === 'function' ? readHfSessions() : [])];
     if (!saved.length || document.querySelector('[data-resume-hint]')) return;
     const hint = document.createElement('div');
     hint.className = 'resume-hint';
@@ -239,6 +267,243 @@
     return { session, job };
   }
 
+  /* --------------------- large uploads (direct-to-bucket) --------------------
+   * Files above the Discord ceiling are uploaded straight to object storage
+   * with presigned multipart URLs. No large body touches this origin, so the
+   * 100 MB edge request cap and the runner's disk are irrelevant.
+   * The session token is a signed capability; progress survives a reload.
+   */
+  const HF_RESUME_KEY = 'mewpocket.hf.v1';
+  const HF_RESUME_TTL = 24 * 60 * 60 * 1000;
+  const HF_PART_CONCURRENCY = 3;
+  function readHfSessions() {
+    try {
+      const list = JSON.parse(localStorage.getItem(HF_RESUME_KEY) || '[]');
+      return Array.isArray(list)
+        ? list.filter(s => s && s.createdAt > Date.now() - HF_RESUME_TTL)
+        : [];
+    } catch { return []; }
+  }
+  function writeHfSessions(list) {
+    try { localStorage.setItem(HF_RESUME_KEY, JSON.stringify(list.slice(0, 100))); } catch { /* private mode */ }
+  }
+  function saveHfSession(file, session) {
+    const list = readHfSessions().filter(s => s.key !== fileKey(file));
+    list.unshift({ key: fileKey(file), uploadId: session.uploadId, token: session.token, createdAt: Date.now() });
+    writeHfSessions(list);
+  }
+  function clearHfSession(file) {
+    writeHfSessions(readHfSessions().filter(s => s.key !== fileKey(file)));
+  }
+
+  async function largeUpload(file, { userhash, time, signal, onProgress } = {}) {
+    if (!LARGE_UPLOADS) throw new Error(`Files larger than ${formatBytes(MAX_FILE_BYTES)} are not enabled on this server.`);
+    if (file.size > MAX_UPLOAD_BYTES) throw new Error(tooLargeMessage(file.name));
+    if (!userhash) throw new Error(needsAccountMessage());
+
+    let session = readHfSessions().find(s => s.key === fileKey(file)) || null;
+    let partSize = 0;
+    let partCount = 0;
+    let received = 0;
+    const uploaded = new Map(); // part number -> ETag (may be empty if CORS hides it)
+    const partUrls = new Map();
+
+    const json = async (response) => {
+      try { return await response.json(); } catch { return {}; }
+    };
+
+    async function init() {
+      const response = await fetch('/api/hf/uploads', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          originalName: file.name,
+          mime: file.type || 'application/octet-stream',
+          size: file.size,
+          userhash,
+          time: time || undefined,
+        }),
+        signal: withDeadline(signal, 20_000),
+      });
+      if (!response.ok) {
+        throw uploadError((await response.text()).trim() || 'Could not start the upload.', response);
+      }
+      const data = await json(response);
+      session = { uploadId: data.uploadId, token: data.token };
+      saveHfSession(file, session);
+      partSize = Number(data.partSize) || 0;
+      partCount = Number(data.partCount) || 0;
+      for (const part of data.parts || []) partUrls.set(Number(part.number), part.url);
+      received = 0;
+    }
+
+    if (session) {
+      // Resume: ask the server which parts already landed. If the session is
+      // gone (expired, aborted), fall back to a fresh init.
+      let probe;
+      try {
+        probe = await fetch(`/api/hf/uploads/${session.uploadId}`, {
+          headers: { 'X-Upload-Token': session.token },
+          signal: withDeadline(signal, 15_000),
+        });
+      } catch {
+        throw new Error(SERVER_UNREACHABLE_MESSAGE);
+      }
+      if (probe.ok) {
+        const data = await json(probe);
+        if (data.complete && data.url) {
+          clearHfSession(file);
+          return data.url;
+        }
+        received = Number(data.received) || 0;
+        partSize = Number(data.partSize) || partSize;
+        partCount = Number(data.partCount) || partCount;
+        for (const part of data.parts || []) uploaded.set(Number(part.number), String(part.etag || ''));
+      } else if (probe.status === 401 || probe.status === 404 || probe.status === 410) {
+        clearHfSession(file);
+        session = null;
+      } else {
+        throw uploadError((await probe.text()).trim() || 'Could not resume the upload.', probe);
+      }
+    }
+    if (!session) await init();
+    if (!partCount && partSize) partCount = Math.max(1, Math.ceil(file.size / partSize));
+    if (!partCount) throw new Error('The server did not return an upload plan. Please try again.');
+    onProgress?.(received, file.size);
+
+    // Abort must release the multipart upload, not just drop the connection.
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        if (!session) return;
+        fetch(`/api/hf/uploads/${session.uploadId}`, {
+          method: 'DELETE',
+          headers: { 'X-Upload-Token': session.token },
+        }).catch(() => {});
+        clearHfSession(file);
+      }, { once: true });
+    }
+
+    async function urlsFor(numbers) {
+      const missing = numbers.filter(number => !partUrls.has(number));
+      if (!missing.length) return;
+      const response = await fetch(`/api/hf/uploads/${session.uploadId}/parts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Upload-Token': session.token },
+        body: JSON.stringify({ numbers: missing }),
+        signal: withDeadline(signal, 15_000),
+      });
+      if (!response.ok) {
+        throw uploadError((await response.text()).trim() || 'Could not prepare the upload.', response);
+      }
+      const data = await json(response);
+      for (const part of data.parts || []) partUrls.set(Number(part.number), part.url);
+    }
+
+    const sizeOf = number => {
+      const start = (number - 1) * partSize;
+      return Math.max(0, Math.min(partSize, file.size - start));
+    };
+
+    async function uploadPart(number) {
+      const start = (number - 1) * partSize;
+      const end = Math.min(start + partSize, file.size);
+      const blob = file.slice(start, end);
+      let lastError;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          // Re-resolve on every attempt so an expired signature is refreshed
+          // instead of failing a long upload that outlived its part URLs.
+          await urlsFor([number]);
+          const response = await fetch(partUrls.get(number), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: blob,
+            signal: withDeadline(signal, 5 * 60_000),
+          });
+          if (!response.ok) {
+            const detail = (await response.text().catch(() => '')).replace(/<[^>]+>/g, ' ').trim().slice(0, 160);
+            if (response.status === 403) partUrls.delete(number);
+            throw uploadError(detail || 'A part of the file could not be uploaded.', response);
+          }
+          const etag = response.headers.get('etag') || response.headers.get('ETag') || '';
+          uploaded.set(number, etag.replace(/^"|"$/g, ''));
+          received += blob.size;
+          onProgress?.(Math.min(received, file.size), file.size);
+          return;
+        } catch (error) {
+          lastError = error;
+          if (signal && signal.aborted) throw error;
+          // 403 on a presigned PUT means the signature aged out; retrying with
+          // a freshly signed URL is the fix.
+          if (error.status !== 403 && !retryableStatus(error.status)) throw error;
+          await sleep(500 * 2 ** attempt);
+        }
+      }
+      throw lastError || new Error('A part of the file could not be uploaded.');
+    }
+
+    const pending = [];
+    for (let number = 1; number <= partCount; number++) {
+      if (!uploaded.has(number)) pending.push(number);
+    }
+    // One round trip gets every missing URL (2 GB is at most 64 parts), which
+    // matters most after a reload when the client holds no part URLs.
+    if (pending.length) await urlsFor(pending);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(HF_PART_CONCURRENCY, pending.length) }, async () => {
+      while (cursor < pending.length) {
+        const index = cursor++;
+        await uploadPart(pending[index]);
+      }
+    });
+    await Promise.all(workers);
+
+    // A cross-origin PUT only exposes ETag when the bucket sends
+    // Access-Control-Expose-Headers. When it does not, the server's ListParts
+    // view is the authoritative source, so ask it once instead of publishing a
+    // completion with empty ETags.
+    const missingEtag = [...uploaded.entries()].some(([, etag]) => !etag);
+    if (missingEtag) {
+      try {
+        const probe = await fetch(`/api/hf/uploads/${session.uploadId}`, {
+          headers: { 'X-Upload-Token': session.token },
+          signal: withDeadline(signal, 20_000),
+        });
+        if (probe.ok) {
+          const data = await json(probe);
+          for (const part of data.parts || []) {
+            if (part.etag) uploaded.set(Number(part.number), String(part.etag));
+          }
+        }
+      } catch { /* the completion below reports the real error */ }
+    }
+
+    const parts = [...uploaded.entries()].map(([number, etag]) => ({
+      number,
+      etag,
+      size: sizeOf(number),
+    }));
+    let done;
+    try {
+      done = await fetch(`/api/hf/uploads/${session.uploadId}/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Upload-Token': session.token },
+        body: JSON.stringify({ parts }),
+        signal: withDeadline(signal, 2 * 60_000),
+      });
+    } catch {
+      throw new Error(SERVER_UNREACHABLE_MESSAGE);
+    }
+    if (done.status !== 202 && done.status !== 200) {
+      throw uploadError((await done.text()).trim() || 'The upload could not be finished.', done);
+    }
+    const result = await json(done);
+    if (!result.url) throw new Error('The server did not return a link. Please try again.');
+    clearHfSession(file);
+    onProgress?.(file.size, file.size);
+    return result.url;
+  }
+
   // Upload many files through a bounded queue. Each file goes through the same
   // resumable chunk uploader as a single-file upload. Concurrency is bounded
   // and can adapt to 429/latency feedback without changing the public API.
@@ -253,6 +518,12 @@
       retries: 2,
       onUpdate,
       uploader: async (file, { signal, onProgress, onStatus }) => {
+        if (LARGE_UPLOADS && file.size > MAX_FILE_BYTES) {
+          // Large files bypass the Discord queue entirely.
+          const url = await largeUpload(file, { userhash, time, signal, onProgress });
+          onStatus?.('processing');
+          return url;
+        }
         const sha256 = await sha256File(file);
         const existing = findSession(file);
         const { session, job } = await chunkedUpload(file, {
@@ -329,7 +600,7 @@
       ? '<a href="/user/index.php">My files</a><a href="/user/albums.php">Albums</a>'
       : '<a href="/user/login.php">Sign in</a><a href="/user/register.php">Create account</a>';
     const links = `${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Legal / Privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Dark theme</button>`;
-    return `<div class="classic-home ${temporary ? 'is-temporary' : ''}"><main id="main" class="classic-main"><section class="classic-uploader" aria-label="Upload a file"><div class="upload-panel" id="panel-file"><label class="dropzone" id="dropzone" for="file-input"><input class="file-picker" id="file-input" type="file" multiple aria-label="Select one or more files to upload"><span class="dropzone-title">Select or drop a file</span><span class="dropzone-hint">or tap to choose from your device · 20 MB max</span><span class="upload-file-name" id="file-name"></span></label></div><div class="urlUploads"><p><button class="classic-link" id="tab-url" type="button" aria-expanded="false" aria-controls="url-form">Upload via URL</button></p><form class="url-form" id="url-form" hidden><label class="field-label" for="file-url">Paste a direct file link</label><div class="url-input-row"><input class="field" id="file-url" name="url" type="url" placeholder="https://example.com/file.png" required><button class="classic-go" type="submit">Upload</button></div><button class="classic-link" id="tab-file-return" type="button" aria-expanded="false">Choose a file instead</button></form></div>${temporary ? '<div class="classic-expiry"><label for="expiry">Remove after</label><select id="expiry" class="select-small"><option value="1h">1 hour</option><option value="12h">12 hours</option><option value="24h" selected>24 hours</option><option value="72h">72 hours</option></select><small class="field-hint">The link works until this time, then the file is removed.</small></div>' : ''}<div class="upload-status" id="upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="progress-track" hidden><span id="progress-bar"></span></div><div id="upload-result"></div></section><nav class="classic-nav" aria-label="Main navigation">${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Terms &amp; privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Go Dark?</button></nav><details class="mobile-nav"><summary>Menu</summary><nav aria-label="Mobile navigation">${links}</nav></details><section class="classic-support"><p><strong>Simple file sharing, with clear limits.</strong></p><div class="classic-support-links"><a href="/faq.php">How uploads work</a><a href="/tools.php">Upload options</a><a href="/user/register.php">Create an account</a></div><div class="classic-support-bar"><span>Up to 20 MB · No account required</span></div></section><section class="classic-notice"><b>Need a temporary link?</b><br><a href="/litterbox.php">Use temporary uploads</a> to choose when the file expires.</section><p class="classic-privacy-note">${temporary ? 'Anyone with a temporary link can open the file until it expires.' : 'Anyone with a file link can open it. Sign in before uploading if you want to manage the file later.'}</p><footer class="legacy-footer"><a href="/contact.php">Contact</a></footer></main></div>`;
+    return `<div class="classic-home ${temporary ? 'is-temporary' : ''}"><main id="main" class="classic-main"><section class="classic-uploader" aria-label="Upload a file"><div class="upload-panel" id="panel-file"><label class="dropzone" id="dropzone" for="file-input"><input class="file-picker" id="file-input" type="file" multiple aria-label="Select one or more files to upload"><span class="dropzone-title">Select or drop a file</span><span class="dropzone-hint">or tap to choose from your device · ${uploadLimitHint()}</span><span class="upload-file-name" id="file-name"></span></label></div><div class="urlUploads"><p><button class="classic-link" id="tab-url" type="button" aria-expanded="false" aria-controls="url-form">Upload via URL</button></p><form class="url-form" id="url-form" hidden><label class="field-label" for="file-url">Paste a direct file link</label><div class="url-input-row"><input class="field" id="file-url" name="url" type="url" placeholder="https://example.com/file.png" required><button class="classic-go" type="submit">Upload</button></div><button class="classic-link" id="tab-file-return" type="button" aria-expanded="false">Choose a file instead</button></form></div>${temporary ? '<div class="classic-expiry"><label for="expiry">Remove after</label><select id="expiry" class="select-small"><option value="1h">1 hour</option><option value="12h">12 hours</option><option value="24h" selected>24 hours</option><option value="72h">72 hours</option></select><small class="field-hint">The link works until this time, then the file is removed.</small></div>' : ''}<div class="upload-status" id="upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="progress-track" hidden><span id="progress-bar"></span></div><div id="upload-result"></div></section><nav class="classic-nav" aria-label="Main navigation">${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Terms &amp; privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Go Dark?</button></nav><details class="mobile-nav"><summary>Menu</summary><nav aria-label="Mobile navigation">${links}</nav></details><section class="classic-support"><p><strong>Simple file sharing, with clear limits.</strong></p><div class="classic-support-links"><a href="/faq.php">How uploads work</a><a href="/tools.php">Upload options</a><a href="/user/register.php">Create an account</a></div><div class="classic-support-bar"><span>Up to ${formatBytes(MAX_UPLOAD_BYTES)} · ${LARGE_UPLOADS ? `Account required above ${formatBytes(MAX_FILE_BYTES)}` : 'No account required'}</span></div></section><section class="classic-notice"><b>Need a temporary link?</b><br><a href="/litterbox.php">Use temporary uploads</a> to choose when the file expires.</section><p class="classic-privacy-note">${temporary ? 'Anyone with a temporary link can open the file until it expires.' : 'Anyone with a file link can open it. Sign in before uploading if you want to manage the file later.'}</p><footer class="legacy-footer"><a href="/contact.php">Contact</a></footer></main></div>`;
   }
 
   function mountArtworks(variant = 'page') {
@@ -443,9 +714,9 @@
       body: `<section class="faq-section"><h2>Uploading</h2>
         <article class="faq-item"><h3>How do I upload a file?</h3><p>On the <a href="/">upload page</a>, select a file or drag one onto the upload area. You can also choose <strong>Upload via URL</strong> and paste a direct HTTP or HTTPS link. When the upload finishes, you’ll get a link you can copy and share.</p></article>
         <article class="faq-item"><h3>Do I need an account?</h3><p>No. You can upload without signing in. If you want files listed in a personal library and available for deletion, sign in before uploading. Files uploaded while signed out are not attached to an account.</p></article>
-        <article class="faq-item"><h3>What is the file size limit?</h3><p>Each file can be up to 20 MB. The same limit applies to files fetched from a URL. Files over the limit are rejected before they are saved.</p></article>
+        <article class="faq-item"><h3>What is the file size limit?</h3><p>Small files upload without an account, up to the limit shown on the upload page. Larger files, up to the maximum shown there, require a signed-in account. The same limits apply to files fetched from a URL. Files over the limit are rejected before they are saved.</p></article>
         <article class="faq-item"><h3>Which file types are blocked?</h3><p>The service blocks <code>.exe</code>, <code>.scr</code>, <code>.doc</code>, and <code>.jar</code> files. If a file is refused, choose a permitted file type instead; changing a filename extension does not make unsafe content safe.</p></article>
-        <article class="faq-item"><h3>Why did my URL upload fail?</h3><p>The link must use HTTP or HTTPS and point to a file the server can fetch without signing in. The source site may block automated requests, the link may have expired, or the file may exceed 20 MB or use a blocked type. Try a direct download link or select the file from your device.</p></article>
+        <article class="faq-item"><h3>Why did my URL upload fail?</h3><p>The link must use HTTP or HTTPS and point to a file the server can fetch without signing in. The source site may block automated requests, the link may have expired, or the file may exceed the size limit or use a blocked type. Try a direct download link or select the file from your device.</p></article>
         <article class="faq-item"><h3>Does the service change my file?</h3><p>The service stores the uploaded bytes and serves the file with its recorded content type. It does not provide an editor, transcoder, virus scanner, or image optimizer.</p></article>
       </section><section class="faq-section"><h2>Links, storage, and privacy</h2>
         <article class="faq-item"><h3>Where are files actually stored?</h3><p>This is an experimental build. File bytes are sent to a Discord channel as a bot attachment and shared through signed CDN links. Local disk is used only briefly while a file is being transferred, then removed. Do not use this service for confidential or irreplaceable files.</p></article>
@@ -462,8 +733,8 @@
     tools: {
       title: 'Upload and sharing tools', eyebrow: 'WHAT YOU CAN DO',
       intro: 'Pick the upload method that fits, then share the link you receive.',
-      body: `<section class="tool-section"><h2>Upload from your device</h2><ol><li>Open the <a href="/">upload page</a>.</li><li>Tap the upload area or drag a file onto it.</li><li>Wait for the completion message, then copy the generated link.</li></ol><p>One file per upload, up to 20 MB. Files ending in <code>.exe</code>, <code>.scr</code>, <code>.doc</code>, or <code>.jar</code> are blocked.</p></section>
-        <section class="tool-section"><h2>Upload from a URL</h2><ol><li>Choose <strong>Upload via URL</strong>.</li><li>Paste a direct HTTP or HTTPS link to a file.</li><li>Choose <strong>Upload</strong> and wait while the server fetches it.</li></ol><p>The source must allow the server to fetch the file without a login. URL uploads share the same 20 MB and blocked-file limits.</p></section>
+      body: `<section class="tool-section"><h2>Upload from your device</h2><ol><li>Open the <a href="/">upload page</a>.</li><li>Tap the upload area or drag a file onto it.</li><li>Wait for the completion message, then copy the generated link.</li></ol><p>Small files upload without an account; larger files require one. Files ending in <code>.exe</code>, <code>.scr</code>, <code>.doc</code>, or <code>.jar</code> are blocked.</p></section>
+        <section class="tool-section"><h2>Upload from a URL</h2><ol><li>Choose <strong>Upload via URL</strong>.</li><li>Paste a direct HTTP or HTTPS link to a file.</li><li>Choose <strong>Upload</strong> and wait while the server fetches it.</li></ol><p>The source must allow the server to fetch the file without a login. URL uploads are limited to ${formatBytes(MAX_FILE_BYTES)} and share the blocked-file rules with device uploads.</p></section>
         <section class="tool-section"><h2>Create a temporary link</h2><p>Use <a href="/litterbox.php">Temporary uploads</a> to choose automatic removal after 1, 12, 24, or 72 hours. The link works until the expiry; anyone who has it can access the file during that time.</p></section>
         <section class="tool-section"><h2>Keep files in a library</h2><p>Create an account and sign in before uploading. Your files appear in <a href="/user/index.php">My files</a>, where you can search, open, copy, and delete files you own. Use <a href="/user/albums.php">Albums</a> to gather selected files on one public page.</p><p>Signed-out uploads are not attached to your library and cannot currently be deleted through the website.</p></section>
         <section class="tool-section"><h2>Understand the limits</h2><p>This is a simple link-based file host. It does not add passwords to links, scan files for malware, edit media, or guarantee long-term availability. Do not use it for confidential material or as your only backup.</p><p>For details, read the <a href="/faq.php">FAQ</a> and <a href="/legal.php">Terms and privacy notes</a>.</p></section>`
@@ -478,7 +749,7 @@
         <section class="policy-section"><h2>Storage, expiry, and deletion</h2><p>Regular uploads do not have an automatic expiry in this version. Signed-in users can delete files attached to their account from My files. A file uploaded while signed out is not attached to an owner and cannot currently be deleted through the website.</p><p>Temporary uploads are removed after the selected 1, 12, 24, or 72 hour period. The link remains accessible while the file is present. Temporary expiry is not an access restriction.</p><p>The operator controls the server and its backups. Removing an item from the live service does not describe how long copies may remain in external backups or infrastructure managed by the operator.</p></section>
         <section class="policy-section"><h2>Information stored by the application</h2><ul><li><strong>Accounts:</strong> username, email address, password hash, account identifier, and account creation time.</li><li><strong>Sessions:</strong> a session token and expiry. The app uses a session cookie and a separate account identifier cookie to associate uploads with a signed-in account.</li><li><strong>Files:</strong> stored file bytes, original filename, content type, size, upload time, optional account owner, and optional expiry.</li><li><strong>Albums:</strong> title, description, owner, creation time, and the files included in the album.</li><li><strong>Contact messages:</strong> name, optional email address, message text, and submission time. Messages are recorded in the application database; this build does not send them by email.</li></ul><p>When you submit a URL, the server requests that address and stores the returned file. The remote site and the server operator may process ordinary connection metadata as part of that request.</p></section>
         <section class="policy-section"><h2>Cookies and security</h2><p>The app uses cookies to keep signed-in sessions working and to associate uploads with an account. Passwords are stored as password hashes rather than readable passwords. This does not make shared file links private or guarantee that the service is secure against every threat.</p><p>Files are served to anyone with their link. This is not a malware scanner, private vault, backup guarantee, or encrypted end-to-end file transfer system. Use a service designed for your security needs when those protections are required.</p></section>
-        <section class="policy-section"><h2>File limits and availability</h2><p>Uploads are limited to 20 MB per file. The application blocks <code>.exe</code>, <code>.scr</code>, <code>.doc</code>, and <code>.jar</code> files. The service may be unavailable, links may stop working, and files may be removed or become unavailable. Keep a separate copy of important files.</p></section>
+        <section class="policy-section"><h2>File limits and availability</h2><p>Small files upload without an account; larger files require one and are subject to the limit shown on the upload page. The application blocks <code>.exe</code>, <code>.scr</code>, <code>.doc</code>, and <code>.jar</code> files. The service may be unavailable, links may stop working, and files may be removed or become unavailable. Keep a separate copy of important files.</p></section>
         <section class="policy-section"><h2>Contact and requests</h2><p>Use the <a href="/contact.php">contact form</a> to send a question or report a file. Messages are recorded locally for the site operator; email is optional and no automatic email reply is sent. Include the relevant file link when reporting an issue, but do not include passwords or private credentials.</p></section>`
     },
     contact: {
@@ -525,7 +796,7 @@
   }
 
   function renderLibrary() {
-    const content = `<section class="page-intro"><div><span class="eyebrow">YOUR ACCOUNT</span><h1>My files</h1><p>Files uploaded while you were signed in. Signed-out uploads do not appear here.</p></div><button class="button button-primary" type="button" data-open-library-upload aria-expanded="false" aria-controls="library-upload-panel">${icon('upload', true)} Upload a file</button></section><section class="library-upload-panel" id="library-upload-panel" aria-labelledby="library-upload-title" hidden><div class="library-upload-heading"><div><span class="eyebrow">ADD TO YOUR LIBRARY</span><h2 id="library-upload-title">Upload a file</h2><p>Files uploaded here are saved to your account. Up to 20 MB per file.</p></div><button class="button button-quiet button-small" id="library-upload-close" type="button">Close</button></div><label class="library-upload-dropzone" id="library-upload-dropzone" for="library-file-input"><input class="library-upload-input" id="library-file-input" type="file" multiple aria-describedby="library-upload-hint"><span class="library-upload-prompt">${icon('upload', true)} Choose a file or drop it here</span><span class="field-hint" id="library-upload-hint">The file will be added to your account library.</span><span class="library-upload-filename" id="library-upload-filename"></span></label><div class="upload-status" id="library-upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="library-upload-progress" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" hidden><span id="library-upload-progress-bar"></span></div><div id="library-upload-result"></div></section><section class="metric-row" id="metrics"><div class="metric-card"><div class="metric-label">Files</div><div class="metric-value" id="file-count">—</div><div class="metric-foot">Available in your library</div></div><div class="metric-card"><div class="metric-label">Albums</div><div class="metric-value" id="album-count">—</div><div class="metric-foot"><a href="/user/albums.php">View albums</a></div></div><div class="metric-card"><div class="metric-label">Sharing reminder</div><div class="metric-value metric-note">${icon('shield', true)} Link access</div><div class="metric-foot">Anyone with a link can open that file</div></div></section><section class="library-card"><div class="library-head"><div><h2>Your uploads</h2><p>Search, open, copy, or remove a file you own.</p></div><label class="search-label" for="file-search">Find a file<input class="search-box" id="file-search" type="search" placeholder="Search filenames" autocomplete="off"></label></div><div class="table-labels" id="file-table-head" hidden><span>File</span><span>Size</span><span>Added</span><span class="actions-label">Actions</span></div><div class="file-list" id="file-list" aria-live="polite"><div class="loading-state" role="status">Loading your files…</div></div><p class="search-empty" id="file-search-empty" hidden>No files match that search. Try another filename.</p></section>`;
+    const content = `<section class="page-intro"><div><span class="eyebrow">YOUR ACCOUNT</span><h1>My files</h1><p>Files uploaded while you were signed in. Signed-out uploads do not appear here.</p></div><button class="button button-primary" type="button" data-open-library-upload aria-expanded="false" aria-controls="library-upload-panel">${icon('upload', true)} Upload a file</button></section><section class="library-upload-panel" id="library-upload-panel" aria-labelledby="library-upload-title" hidden><div class="library-upload-heading"><div><span class="eyebrow">ADD TO YOUR LIBRARY</span><h2 id="library-upload-title">Upload a file</h2><p>Files uploaded here are saved to your account. Up to ${formatBytes(MAX_UPLOAD_BYTES)} per file.</p></div><button class="button button-quiet button-small" id="library-upload-close" type="button">Close</button></div><label class="library-upload-dropzone" id="library-upload-dropzone" for="library-file-input"><input class="library-upload-input" id="library-file-input" type="file" multiple aria-describedby="library-upload-hint"><span class="library-upload-prompt">${icon('upload', true)} Choose a file or drop it here</span><span class="field-hint" id="library-upload-hint">The file will be added to your account library.</span><span class="library-upload-filename" id="library-upload-filename"></span></label><div class="upload-status" id="library-upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="library-upload-progress" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" hidden><span id="library-upload-progress-bar"></span></div><div id="library-upload-result"></div></section><section class="metric-row" id="metrics"><div class="metric-card"><div class="metric-label">Files</div><div class="metric-value" id="file-count">—</div><div class="metric-foot">Available in your library</div></div><div class="metric-card"><div class="metric-label">Albums</div><div class="metric-value" id="album-count">—</div><div class="metric-foot"><a href="/user/albums.php">View albums</a></div></div><div class="metric-card"><div class="metric-label">Sharing reminder</div><div class="metric-value metric-note">${icon('shield', true)} Link access</div><div class="metric-foot">Anyone with a link can open that file</div></div></section><section class="library-card"><div class="library-head"><div><h2>Your uploads</h2><p>Search, open, copy, or remove a file you own.</p></div><label class="search-label" for="file-search">Find a file<input class="search-box" id="file-search" type="search" placeholder="Search filenames" autocomplete="off"></label></div><div class="table-labels" id="file-table-head" hidden><span>File</span><span>Size</span><span>Added</span><span class="actions-label">Actions</span></div><div class="file-list" id="file-list" aria-live="polite"><div class="loading-state" role="status">Loading your files…</div></div><p class="search-empty" id="file-search-empty" hidden>No files match that search. Try another filename.</p></section>`;
     return shell('library', content);
   }
 
@@ -674,7 +945,7 @@
       if (!file || request) return;
       if (file.size > MAX_UPLOAD_BYTES) {
         filename.textContent = '';
-        status.textContent = 'This file is larger than the 20 MB limit. Choose a smaller file.';
+        status.textContent = tooLargeMessage(file.name);
         status.dataset.kind = 'error';
         input.value = '';
         return;
@@ -693,36 +964,51 @@
       dropzone.setAttribute('aria-busy', 'true');
 
       const controller = new AbortController();
+      const useLarge = LARGE_UPLOADS && file.size > MAX_FILE_BYTES;
       request = controller;
       input.value = '';
       result.innerHTML = '<button class="button button-quiet button-small" type="button" data-cancel-upload>Cancel upload</button>';
       result.querySelector('[data-cancel-upload]').onclick = () => controller.abort();
       (async () => {
         try {
-          const sha256 = await sha256File(file);
-          const existing = findSession(file);
-          const { session, job } = await chunkedUpload(file, {
-            userhash: getCookie('userhash'), sha256, session: existing,
-            signal: controller.signal,
-            onProgress: (sent, total) => {
-              const percent = Math.round(sent / total * 100);
-              progressBar.style.width = `${percent}%`;
-              progress.setAttribute('aria-valuenow', String(percent));
-              status.textContent = `Uploading · ${percent}%`;
-            },
-          });
-          progress.hidden = true;
           let url;
-          if (session.url) {
-            url = session.url;
-            clearSession(file);
-          } else {
-            saveSession(file, session);
-            status.textContent = 'Queued for upload…';
-            url = await pollJob(job.status_url, state => {
-              status.textContent = state === 'uploading' ? 'Uploading to storage…' : 'Queued for upload…';
+          if (useLarge) {
+            url = await largeUpload(file, {
+              userhash: getCookie('userhash'),
+              signal: controller.signal,
+              onProgress: (sent, total) => {
+                const percent = Math.round(sent / total * 100);
+                progressBar.style.width = `${percent}%`;
+                progress.setAttribute('aria-valuenow', String(percent));
+                status.textContent = `Uploading · ${percent}%`;
+              },
             });
-            clearSession(file);
+            progress.hidden = true;
+          } else {
+            const sha256 = await sha256File(file);
+            const existing = findSession(file);
+            const { session, job } = await chunkedUpload(file, {
+              userhash: getCookie('userhash'), sha256, session: existing,
+              signal: controller.signal,
+              onProgress: (sent, total) => {
+                const percent = Math.round(sent / total * 100);
+                progressBar.style.width = `${percent}%`;
+                progress.setAttribute('aria-valuenow', String(percent));
+                status.textContent = `Uploading · ${percent}%`;
+              },
+            });
+            progress.hidden = true;
+            if (session.url) {
+              url = session.url;
+              clearSession(file);
+            } else {
+              saveSession(file, session);
+              status.textContent = 'Queued for upload…';
+              url = await pollJob(job.status_url, state => {
+                status.textContent = state === 'uploading' ? 'Uploading to storage…' : 'Queued for upload…';
+              });
+              clearSession(file);
+            }
           }
           const name = new URL(url, location.origin).pathname.split('/').pop();
           data.files.unshift({ name, originalName: file.name, mime: file.type || 'application/octet-stream', size: file.size, uploadedAt: Date.now(), url });
@@ -776,7 +1062,7 @@
       const tooBig = files.find(f => f.size > MAX_UPLOAD_BYTES);
       if (tooBig) {
         filename.textContent = '';
-        status.textContent = `"${tooBig.name}" is larger than the 20 MB limit. No files were uploaded.`;
+        status.textContent = `${tooLargeMessage(tooBig.name)} No files were uploaded.`;
         status.dataset.kind = 'error';
         input.value = '';
         return;
@@ -1020,7 +1306,14 @@
       if (tooBig) {
         input.value = '';
         fileName.textContent = '';
-        setStatus(`"${tooBig.name}" is larger than the 20 MB limit. No files were uploaded.`, 'error');
+        setStatus(`${tooLargeMessage(tooBig.name)} No files were uploaded.`, 'error');
+        return;
+      }
+      // Large files need an account; refuse the whole batch before starting.
+      if (LARGE_UPLOADS && !getCookie('userhash') && files.some(f => f.size > MAX_FILE_BYTES)) {
+        input.value = '';
+        fileName.textContent = '';
+        setStatus(`${needsAccountMessage()} No files were uploaded.`, 'error');
         return;
       }
       uploadBusy = true;
@@ -1045,7 +1338,18 @@
     function upload(file) {
       if (!file) return;
       if (uploadBusy) { input.value = ''; setStatus('An upload is already in progress. Please wait for it to finish.', 'error'); return; }
-      if (file.size > MAX_UPLOAD_BYTES) { fileName.textContent = ''; setStatus('This file is larger than the 20 MB limit. Choose a smaller file.', 'error'); input.value = ''; return; }
+      if (file.size > MAX_UPLOAD_BYTES) { fileName.textContent = ''; setStatus(tooLargeMessage(file.name), 'error'); input.value = ''; return; }
+      // Temporary (Litterbox) links still support large files, but only for a
+      // signed-in account; the server enforces that either way.
+      const useLarge = LARGE_UPLOADS && file.size > MAX_FILE_BYTES;
+      // Fail fast instead of sending an init request that the server will
+      // reject: the account gate is known in the browser.
+      if (useLarge && !getCookie('userhash')) {
+        fileName.textContent = '';
+        input.value = '';
+        setStatus(needsAccountMessage(), 'error');
+        return;
+      }
       uploadBusy = true;
       input.disabled = true;
       dropzone?.classList.add('is-uploading');
@@ -1059,29 +1363,44 @@
       if (progress) { progress.hidden = false; bar.style.width = '0%'; }
       (async () => {
         try {
-          const sha256 = await sha256File(file);
-          const existing = findSession(file);
-          const { session, job } = await chunkedUpload(file, {
-            userhash: !isLitterbox ? getCookie('userhash') : null,
-            time: isLitterbox ? $('#expiry').value : null,
-            sha256, session: existing,
-            signal: controller.signal,
-            onProgress: (sent, total) => {
-              const percent = Math.round(sent / total * 100);
-              if (progress) bar.style.width = `${percent}%`;
-              setStatus(`Uploading · ${percent}%`);
-            },
-          });
-          if (progress) progress.hidden = true;
           let url;
-          if (session.url) {
-            url = session.url;
-            clearSession(file);
+          if (useLarge) {
+            url = await largeUpload(file, {
+              userhash: getCookie('userhash'),
+              // Expiry applies to large temporary uploads too.
+              time: isLitterbox ? $('#expiry').value : null,
+              signal: controller.signal,
+              onProgress: (sent, total) => {
+                const percent = Math.round(sent / total * 100);
+                if (progress) bar.style.width = `${percent}%`;
+                setStatus(`Uploading · ${percent}%`);
+              },
+            });
+            if (progress) progress.hidden = true;
           } else {
-            saveSession(file, session);
-            setStatus('Queued for upload…');
-            url = await pollJob(job.status_url, state => setStatus(state === 'uploading' ? 'Uploading to storage…' : 'Queued for upload…'));
-            clearSession(file);
+            const sha256 = await sha256File(file);
+            const existing = findSession(file);
+            const { session, job } = await chunkedUpload(file, {
+              userhash: !isLitterbox ? getCookie('userhash') : null,
+              time: isLitterbox ? $('#expiry').value : null,
+              sha256, session: existing,
+              signal: controller.signal,
+              onProgress: (sent, total) => {
+                const percent = Math.round(sent / total * 100);
+                if (progress) bar.style.width = `${percent}%`;
+                setStatus(`Uploading · ${percent}%`);
+              },
+            });
+            if (progress) progress.hidden = true;
+            if (session.url) {
+              url = session.url;
+              clearSession(file);
+            } else {
+              saveSession(file, session);
+              setStatus('Queued for upload…');
+              url = await pollJob(job.status_url, state => setStatus(state === 'uploading' ? 'Uploading to storage…' : 'Queued for upload…'));
+              clearSession(file);
+            }
           }
           setStatus(isLitterbox ? 'Upload complete. This file will expire as selected.' : 'Upload complete.', 'success');
           showLink(url);
@@ -1230,7 +1549,7 @@
 
   const pageTitles = { home: 'Simple file sharing', litterbox: 'Temporary uploads', faq: 'Frequently asked questions', tools: 'Upload and sharing tools', legal: 'Terms and privacy', contact: 'Contact', login: 'Sign in', register: 'Create an account', forgot: 'Can’t sign in?', library: 'My files', albums: 'Albums', album: 'Shared album', notfound: 'Page not found' };
   document.title = `${pageTitles[page] || 'File sharing'} · MewPocket`;
-  const descriptions = { home: 'Upload and share files. Files up to 20 MB, no account required.', litterbox: 'Upload a file and choose when its temporary sharing link expires.', faq: 'Answers about uploads, file links, account libraries, albums, and privacy.', tools: 'Upload files, create temporary links, and organize files into albums.', legal: 'Read how file links, storage, account data, and temporary file expiry work.', contact: 'Contact the site operator or report a file or broken link.' };
+  const descriptions = { home: 'Upload and share files. Small files need no account; larger uploads need one.', litterbox: 'Upload a file and choose when its temporary sharing link expires.', faq: 'Answers about uploads, file links, account libraries, albums, and privacy.', tools: 'Upload files, create temporary links, and organize files into albums.', legal: 'Read how file links, storage, account data, and temporary file expiry work.', contact: 'Contact the site operator or report a file or broken link.' };
   const description = document.querySelector('meta[name="description"]');
   if (description && descriptions[page]) description.content = descriptions[page];
 

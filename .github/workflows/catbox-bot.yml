@@ -202,6 +202,8 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           NODE_UPLOAD_SECRET: ${{ secrets.NODE_UPLOAD_SECRET }}
+          HF_ACCOUNTS: ${{ secrets.HF_ACCOUNTS }}
+          HF_USER_QUOTA: ${{ vars.HF_USER_QUOTA }}
           CATBOX_CHANNEL_2: ${{ vars.CATBOX_CHANNEL_2 }}
           CATBOX_CHANNEL_3: ${{ vars.CATBOX_CHANNEL_3 }}
           CATBOX_CHANNEL_4: ${{ vars.CATBOX_CHANNEL_4 }}
@@ -276,6 +278,8 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY=$env:SUPABASE_SERVICE_ROLE_KEY
           SUPABASE_TRANSPORT=curl
           NODE_UPLOAD_SECRET=$env:NODE_UPLOAD_SECRET
+          HF_ACCOUNTS=$env:HF_ACCOUNTS
+          HF_USER_QUOTA=$env:HF_USER_QUOTA
           TURNSTILE_SECRET_KEY=$env:TURNSTILE_SECRET_KEY
           "@ | Set-Content -Path .env -Encoding utf8
 
@@ -440,6 +444,15 @@ jobs:
           # chosen by "Write runtime configuration" (direct when reachable).
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           NODE_UPLOAD_SECRET: ${{ secrets.NODE_UPLOAD_SECRET }}
+          # Large uploads (JSON array of bucket accounts). Absent -> the feature
+          # stays off and MAX_FILE_SIZE remains the only ceiling.
+          HF_ACCOUNTS: ${{ secrets.HF_ACCOUNTS }}
+          HF_USER_QUOTA: ${{ vars.HF_USER_QUOTA || '5gb' }}
+          HF_MAX_OBJECT_SIZE: ${{ vars.HF_MAX_OBJECT_SIZE || '2gb' }}
+          HF_PART_SIZE: ${{ vars.HF_PART_SIZE || '32mb' }}
+          HF_ACCOUNT_QUOTA: ${{ vars.HF_ACCOUNT_QUOTA || '250gb' }}
+          HF_BUCKET_VISIBILITY: ${{ vars.HF_BUCKET_VISIBILITY || 'public' }}
+          HF_PRIVATE_DELIVERY: ${{ vars.HF_PRIVATE_DELIVERY || 'proxy' }}
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
           ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
           TURNSTILE_SECRET_KEY: ${{ secrets.TURNSTILE_SECRET_KEY }}

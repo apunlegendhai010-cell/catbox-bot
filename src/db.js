@@ -38,7 +38,10 @@ function getDb() {
       attachment_id  TEXT,
       cdn_url        TEXT,
       cdn_expires_at INTEGER,
-      status         TEXT NOT NULL DEFAULT 'ready'
+      status         TEXT NOT NULL DEFAULT 'ready',
+      storage        TEXT NOT NULL DEFAULT 'discord',
+      account_id     TEXT,
+      object_key     TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_files_owner ON files(owner_hash);
 
@@ -147,6 +150,11 @@ function migrateFilesTable() {
     cdn_url: 'TEXT',
     cdn_expires_at: 'INTEGER',
     status: "TEXT NOT NULL DEFAULT 'ready'",
+    // Which byte backend owns the object. Existing rows default to Discord, so
+    // no backfill is needed when the large-upload path is switched on.
+    storage: "TEXT NOT NULL DEFAULT 'discord'",
+    account_id: 'TEXT',
+    object_key: 'TEXT',
   };
   for (const [name, type] of Object.entries(additions)) {
     if (!columns.has(name)) db.exec(`ALTER TABLE files ADD COLUMN ${name} ${type}`);
@@ -245,18 +253,21 @@ function destroySession(token) {
 function recordFile({
   name, ownerHash, originalName, mime, size, sha256, expiresAt,
   botId, channelId, messageId, attachmentId, cdnUrl, cdnExpiresAt, status = 'ready',
+  storage = 'discord', accountId, objectKey,
 }) {
   // Idempotent: a node may replay metadata after a lost acknowledgement. If the
   // row already exists the first write won, so keep it and do not throw.
   getDb().prepare(
     `INSERT OR IGNORE INTO files
       (name, owner_hash, original_name, mime, size, sha256, uploaded_at, expires_at,
-       bot_id, channel_id, message_id, attachment_id, cdn_url, cdn_expires_at, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       bot_id, channel_id, message_id, attachment_id, cdn_url, cdn_expires_at, status,
+       storage, account_id, object_key)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     name, ownerHash || null, originalName, mime, size, sha256 || null, Date.now(), expiresAt || null,
     botId || null, channelId || null, messageId || null, attachmentId || null,
-    cdnUrl || null, cdnExpiresAt || null, status
+    cdnUrl || null, cdnExpiresAt || null, status, storage || 'discord',
+    accountId || null, objectKey || null
   );
 }
 
@@ -276,6 +287,36 @@ function findFileBySha256(sha256, ownerHash) {
         AND owner_hash IS ?
       ORDER BY uploaded_at DESC LIMIT 1`
   ).get(sha256, Date.now(), ownerHash || null) || null;
+}
+
+// Large-path helpers -------------------------------------------------------
+// An object key identifies exactly one stored object. Used to make completion
+// idempotent when the client retries after a lost acknowledgement.
+function findFileByObjectKey(objectKey) {
+  if (!objectKey) return null;
+  return getDb().prepare('SELECT * FROM files WHERE object_key = ? LIMIT 1').get(String(objectKey)) || null;
+}
+
+// Confirmed bytes per bucket account. This is what the pool starts from: the
+// provider exposes no quota endpoint, so our own rows are the source of truth.
+function storageUsage() {
+  return getDb().prepare(
+    `SELECT account_id, SUM(size) AS bytes, COUNT(*) AS files
+       FROM files
+      WHERE storage = 'hf' AND account_id IS NOT NULL
+      GROUP BY account_id`
+  ).all();
+}
+
+// Per-user ceiling for large uploads.
+function hfBytesForOwner(ownerHash) {
+  if (!ownerHash) return 0;
+  const row = getDb().prepare(
+    `SELECT COALESCE(SUM(size), 0) AS bytes FROM files
+      WHERE owner_hash = ? AND storage = 'hf'
+        AND (expires_at IS NULL OR expires_at > ?)`
+  ).get(ownerHash, Date.now());
+  return Number(row && row.bytes) || 0;
 }
 
 function filesByOwner(ownerHash) {
@@ -706,6 +747,7 @@ module.exports = {
   createSession, getSession, destroySession,
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
   expiredFiles, deleteFileRows, purgeExpiredFiles,
+  findFileByObjectKey, storageUsage, hfBytesForOwner,
   createAlbum, getAlbum, deleteAlbum, setAlbumMeta, albumFileNames, albumFiles,
   setAlbumFiles, addToAlbum, removeFromAlbum, albumCount, albumsByOwner,
   addMessage,

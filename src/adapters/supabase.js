@@ -167,9 +167,10 @@ const destroySession = token => remove('sessions', { token: `eq.${token}` });
 async function recordFile({
   name, ownerHash, originalName, mime, size, sha256, expiresAt,
   botId, channelId, messageId, attachmentId, cdnUrl, cdnExpiresAt, status = 'ready',
+  storage = 'discord', accountId, objectKey,
 }) {
   // Idempotent replay after a lost acknowledgement; see src/db.js.
-  await upsert('files', {
+  const row = {
     name,
     owner_hash: ownerHash || null,
     original_name: originalName,
@@ -185,7 +186,16 @@ async function recordFile({
     cdn_url: cdnUrl || null,
     cdn_expires_at: cdnExpiresAt || null,
     status,
-  });
+  };
+  // The three backend columns arrive with the large-upload migration. Sending
+  // them only for large rows means a deploy that lands before the SQL migration
+  // cannot break ordinary Discord uploads.
+  if (storage !== 'discord' || accountId || objectKey) {
+    row.storage = storage || 'discord';
+    row.account_id = accountId || null;
+    row.object_key = objectKey || null;
+  }
+  await upsert('files', row);
 }
 
 const getFile = name => first('files', { name: `eq.${name}`, limit: 1 });
@@ -211,6 +221,44 @@ async function findFileBySha256(sha256, ownerHash) {
 
 async function filesByOwner(ownerHash) {
   return rawSelect('files', `owner_hash=eq.${encodeURIComponent(ownerHash)}&${aliveFilter()}&order=uploaded_at.desc`);
+}
+
+// Large-path helpers; same contract as the SQLite adapter.
+async function findFileByObjectKey(objectKey) {
+  if (!objectKey) return null;
+  return first('files', { object_key: `eq.${objectKey}`, limit: 1 });
+}
+
+// PostgREST has no portable GROUP BY aggregate through this thin client, so the
+// rows are summed here. Only large-path rows are fetched, which is a small set
+// even at hobby scale.
+async function storageUsage() {
+  const rows = await rawSelect('files', 'select=account_id,size&storage=eq.hf&account_id=not.is.null');
+  const totals = new Map();
+  for (const row of rows) {
+    const id = String(row.account_id || '');
+    if (!id) continue;
+    const entry = totals.get(id) || { account_id: id, bytes: 0, files: 0 };
+    entry.bytes += Number(row.size) || 0;
+    entry.files += 1;
+    totals.set(id, entry);
+  }
+  return [...totals.values()];
+}
+
+async function hfBytesForOwner(ownerHash) {
+  if (!ownerHash) return 0;
+  // Expired rows are deleted by the hourly sweep; not counting them keeps a
+  // user from being blocked by files that are already unreachable.
+  const rows = await rawSelect(
+    'files',
+    `select=size,expires_at&storage=eq.hf&owner_hash=eq.${encodeURIComponent(ownerHash)}`
+  );
+  const now = Date.now();
+  return rows.reduce((total, row) => {
+    if (row.expires_at && Number(row.expires_at) <= now) return total;
+    return total + (Number(row.size) || 0);
+  }, 0);
 }
 
 async function deleteFilesOwnedBy(names, ownerHash) {
@@ -593,6 +641,7 @@ module.exports = {
   createUser, findUserByName, findUserByEmail, findUserByHash, findUserById, setUserRole, setPassword,
   createSession, getSession, destroySession,
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
+  findFileByObjectKey, storageUsage, hfBytesForOwner,
   expiredFiles, deleteFileRows, purgeExpiredFiles,
   createAlbum, getAlbum, deleteAlbum, setAlbumMeta, albumFileNames, albumFiles,
   setAlbumFiles, addToAlbum, removeFromAlbum, albumCount, albumsByOwner,
