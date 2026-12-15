@@ -434,7 +434,7 @@ test('container/codec coverage: everything a browser cannot rely on becomes MP4'
   assert.equal(derivativePlan({ mime: 'application/zip', originalName: 'a.zip', size: 3 * MB }), null);
 });
 
-test('a VP8 WebM is re-encoded into a faststart H.264 MP4 (real ffmpeg)', { skip: !hasFfmpeg() }, async () => {
+test('a VP9 WebM is re-encoded into a faststart H.264 MP4 (real ffmpeg)', { skip: !hasFfmpeg() }, async () => {
   const http = require('node:http');
   const fs = require('node:fs');
   const os = require('node:os');
@@ -453,9 +453,10 @@ test('a VP8 WebM is re-encoded into a faststart H.264 MP4 (real ffmpeg)', { skip
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catbox-webm-'));
   const sourcePath = path.join(dir, 'source.webm');
+  // Real VP9, the codec most .webm uploads actually carry.
   await run(ffmpeg, [
     '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=15:duration=1',
-    '-c:v', 'libvpx', '-b:v', '300k', sourcePath,
+    '-c:v', 'libvpx-vp9', '-b:v', '300k', '-deadline', 'realtime', '-cpu-used', '8', sourcePath,
   ]);
   const original = fs.readFileSync(sourcePath);
   assert.equal(derivativePlan({ mime: 'video/webm', originalName: 'clip.webm', size: original.length }).container, 'other');
