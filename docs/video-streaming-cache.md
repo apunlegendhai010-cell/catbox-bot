@@ -174,6 +174,21 @@ node --test test/mediaCache.test.js   # single-flight, private signatures, 304
 npm test                              # full suite
 ```
 
+### What production actually shows
+
+```
+Range: bytes=0-            -> 206  cf-cache-status: MISS
+Range: bytes=0-            -> 206  cf-cache-status: HIT     (Age: 0)
+Range: bytes=20480-40959   -> 206  cf-cache-status: HIT     (different bytes)
+Range: bytes=8192-16383    -> 206  cf-cache-status: HIT     (Age: 41)
+GET /files/<name> (Accept: text/html) -> 200 cf-cache-status: BYPASS (private, no-store)
+GET /files/<name>?stream=1 + If-None-Match -> 304
+```
+
+Browser, against `https://mew-pocket.de5.net` with the network set to **offline**
+after one prefetch: `readyState 4`, `currentTime 0.9 s`, `networkState 1` (idle),
+no media error — the clip plays with no connection at all.
+
 ## Purging
 
 A delete purges automatically. `src/edgePurge.js` builds every cached URL for
