@@ -34,6 +34,10 @@
   let LARGE_UPLOADS = false;
   let BATCH_CONCURRENCY = 5;
   let BATCH_ADAPTIVE = false;
+  // Storage policy: files up to MAX_FILE_BYTES go to Discord, larger ones go to
+  // the object bucket. The bucket may offer one visibility or a choice.
+  let VISIBILITY_OPTIONS = [];
+  let DEFAULT_VISIBILITY = 'public';
   fetch('/api/config', { signal: AbortSignal.timeout(5000) })
     .then(response => response.ok ? response.json() : null)
     .then(cfg => {
@@ -42,6 +46,9 @@
       if (Number(cfg.maxUploadSize) > 0) MAX_UPLOAD_BYTES = Number(cfg.maxUploadSize);
       else MAX_UPLOAD_BYTES = MAX_FILE_BYTES;
       LARGE_UPLOADS = Boolean(cfg.largeUploads);
+      const policy = cfg.largeUploadVisibility || {};
+      if (Array.isArray(policy.options) && policy.options.length) VISIBILITY_OPTIONS = policy.options.slice(0, 3);
+      if (policy.default) DEFAULT_VISIBILITY = String(policy.default);
       if (Number(cfg.batchConcurrency) > 0) BATCH_CONCURRENCY = Math.min(16, Number(cfg.batchConcurrency));
       BATCH_ADAPTIVE = Boolean(cfg.adaptiveBatches);
     })
@@ -322,6 +329,7 @@
           size: file.size,
           userhash,
           time: time || undefined,
+          visibility: chosenVisibility() || undefined,
         }),
         signal: withDeadline(signal, 20_000),
       });
@@ -604,7 +612,7 @@
       ? '<a href="/user/index.php">My files</a><a href="/user/albums.php">Albums</a>'
       : '<a href="/user/login.php">Sign in</a><a href="/user/register.php">Create account</a>';
     const links = `${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Legal / Privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Dark theme</button>`;
-    return `<div class="classic-home ${temporary ? 'is-temporary' : ''}"><main id="main" class="classic-main"><section class="classic-uploader" aria-label="Upload a file"><div class="upload-panel" id="panel-file"><label class="dropzone" id="dropzone" for="file-input"><input class="file-picker" id="file-input" type="file" multiple aria-label="Select one or more files to upload"><span class="dropzone-title">Select or drop a file</span><span class="dropzone-hint">or tap to choose from your device · ${uploadLimitHint()}</span><span class="upload-file-name" id="file-name"></span></label></div><div class="urlUploads"><p><button class="classic-link" id="tab-url" type="button" aria-expanded="false" aria-controls="url-form">Upload via URL</button></p><form class="url-form" id="url-form" hidden><label class="field-label" for="file-url">Paste a direct file link</label><div class="url-input-row"><input class="field" id="file-url" name="url" type="url" placeholder="https://example.com/file.png" required><button class="classic-go" type="submit">Upload</button></div><button class="classic-link" id="tab-file-return" type="button" aria-expanded="false">Choose a file instead</button></form></div>${temporary ? '<div class="classic-expiry"><label for="expiry">Remove after</label><select id="expiry" class="select-small"><option value="1h">1 hour</option><option value="12h">12 hours</option><option value="24h" selected>24 hours</option><option value="72h">72 hours</option></select><small class="field-hint">The link works until this time, then the file is removed.</small></div>' : ''}<div class="upload-status" id="upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="progress-track" hidden><span id="progress-bar"></span></div><div id="upload-result"></div></section><nav class="classic-nav" aria-label="Main navigation">${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Terms &amp; privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Go Dark?</button></nav><details class="mobile-nav"><summary>Menu</summary><nav aria-label="Mobile navigation">${links}</nav></details><section class="classic-support"><p><strong>Simple file sharing, with clear limits.</strong></p><div class="classic-support-links"><a href="/faq.php">How uploads work</a><a href="/tools.php">Upload options</a><a href="/user/register.php">Create an account</a></div><div class="classic-support-bar"><span>Up to ${formatBytes(MAX_UPLOAD_BYTES)} · ${LARGE_UPLOADS ? `Account required above ${formatBytes(MAX_FILE_BYTES)}` : 'No account required'}</span></div></section><section class="classic-notice"><b>Need a temporary link?</b><br><a href="/litterbox.php">Use temporary uploads</a> to choose when the file expires.</section><p class="classic-privacy-note">${temporary ? 'Anyone with a temporary link can open the file until it expires.' : 'Anyone with a file link can open it. Sign in before uploading if you want to manage the file later.'}</p><footer class="legacy-footer"><a href="/contact.php">Contact</a></footer></main></div>`;
+    return `<div class="classic-home ${temporary ? 'is-temporary' : ''}"><main id="main" class="classic-main"><section class="classic-uploader" aria-label="Upload a file"><div class="upload-panel" id="panel-file"><label class="dropzone" id="dropzone" for="file-input"><input class="file-picker" id="file-input" type="file" multiple aria-label="Select one or more files to upload"><span class="dropzone-title">Select or drop a file</span><span class="dropzone-hint">or tap to choose from your device · ${uploadLimitHint()}</span><span class="upload-file-name" id="file-name"></span></label></div><div class="urlUploads"><p><button class="classic-link" id="tab-url" type="button" aria-expanded="false" aria-controls="url-form">Upload via URL</button></p><form class="url-form" id="url-form" hidden><label class="field-label" for="file-url">Paste a direct file link</label><div class="url-input-row"><input class="field" id="file-url" name="url" type="url" placeholder="https://example.com/file.png" required><button class="classic-go" type="submit">Upload</button></div><button class="classic-link" id="tab-file-return" type="button" aria-expanded="false">Choose a file instead</button></form></div>${temporary ? '<div class="classic-expiry"><label for="expiry">Remove after</label><select id="expiry" class="select-small"><option value="1h">1 hour</option><option value="12h">12 hours</option><option value="24h" selected>24 hours</option><option value="72h">72 hours</option></select><small class="field-hint">The link works until this time, then the file is removed.</small></div>' : ''}${visibilitySelectMarkup()}<div class="upload-status" id="upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="progress-track" hidden><span id="progress-bar"></span></div><div id="upload-result"></div></section><nav class="classic-nav" aria-label="Main navigation">${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Terms &amp; privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Go Dark?</button></nav><details class="mobile-nav"><summary>Menu</summary><nav aria-label="Mobile navigation">${links}</nav></details><section class="classic-support"><p><strong>Simple file sharing, with clear limits.</strong></p><div class="classic-support-links"><a href="/faq.php">How uploads work</a><a href="/tools.php">Upload options</a><a href="/user/register.php">Create an account</a></div><div class="classic-support-bar"><span>Up to ${formatBytes(MAX_UPLOAD_BYTES)} · ${LARGE_UPLOADS ? `≤ ${formatBytes(MAX_FILE_BYTES)} → Discord · larger → ${DEFAULT_VISIBILITY === 'private' ? 'private' : 'public'} bucket · account required above ${formatBytes(MAX_FILE_BYTES)}` : 'No account required'}</span></div></section><section class="classic-notice"><b>Need a temporary link?</b><br><a href="/litterbox.php">Use temporary uploads</a> to choose when the file expires.</section><p class="classic-privacy-note">${temporary ? 'Anyone with a temporary link can open the file until it expires.' : 'Anyone with a file link can open it. Sign in before uploading if you want to manage the file later.'}</p><footer class="legacy-footer"><a href="/contact.php">Contact</a></footer></main></div>`;
   }
 
   function mountArtworks(variant = 'page') {
@@ -845,6 +853,20 @@
   // Which rendition should the player start with? A phone on 3G cannot fill a
   // 1080p pipeline, and the quality menu still lets the viewer override. Order
   // by distance to a target height derived from the connection and the display.
+  // Only offered when the configured buckets disagree (one public, one
+  // private): with a uniform fleet there is nothing to choose.
+  function visibilitySelectMarkup() {
+    if (!LARGE_UPLOADS || VISIBILITY_OPTIONS.length < 2) return '';
+    const options = VISIBILITY_OPTIONS
+      .map(value => `<option value="${esc(value)}"${value === DEFAULT_VISIBILITY ? ' selected' : ''}>${value === 'private' ? 'Private bucket' : 'Public bucket'}</option>`)
+      .join('');
+    return `<div class="classic-expiry"><label for="storage-visibility">Large-file storage</label><select id="storage-visibility" class="select-small">${options}</select><small class="field-hint">Files over ${formatBytes(MAX_FILE_BYTES)} are stored in this bucket. Small files use Discord either way.</small></div>`;
+  }
+  function chosenVisibility() {
+    const select = $('#storage-visibility');
+    return select ? select.value : null;
+  }
+
   function preferredRenditions(list) {
     if (!Array.isArray(list) || list.length < 2) return list || [];
     const conn = navigator.connection || {};

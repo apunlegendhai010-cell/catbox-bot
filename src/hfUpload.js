@@ -210,6 +210,16 @@ function register(app) {
         return text(res, 400, 'That expiry is not valid. Use 1h, 12h, 24h or 72h.');
       }
 
+      // Which bucket policy should hold these bytes? Omitted -> the server's
+      // default. Requested -> it must be one the configured buckets can honour,
+      // otherwise a "private" upload could land in a public bucket.
+      const requestedVisibility = body.visibility == null
+        ? null
+        : String(body.visibility).toLowerCase();
+      if (requestedVisibility && !config.large.visibilityOptions.includes(requestedVisibility)) {
+        return text(res, 400, `That storage type is not available here. Choose ${config.large.visibilityOptions.join(' or ')}.`);
+      }
+
       const owner = await ownerOf(req);
       if (owner.problem) return sendProblem(res, owner.problem);
       const ownerHash = owner.ownerHash;
@@ -226,9 +236,12 @@ function register(app) {
       const key = randomObjectKey(ext);
       let created;
       try {
-        created = await pool.createMultipart(key, { size, mime });
+        created = await pool.createMultipart(key, { size, mime, visibility: requestedVisibility });
       } catch (err) {
         if (err instanceof HfError && err.status === 507) {
+          if (requestedVisibility) {
+            return text(res, 507, `No ${requestedVisibility} storage has room for that file right now. Try the other storage type or a smaller file.`);
+          }
           return text(res, 507, 'All large-file storage is full right now. Please try again later or upload a smaller file.');
         }
         throw err;
@@ -277,6 +290,9 @@ function register(app) {
         partCount,
         parts,
         expiresAt: payload.exp,
+        // Where these bytes actually land, so the UI can say so.
+        storage: 'hf',
+        visibility: String(account.visibility || config.large.defaultVisibility),
       });
     } catch (err) {
       next(err);

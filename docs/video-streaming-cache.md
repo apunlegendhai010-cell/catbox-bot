@@ -150,6 +150,31 @@ Details that matter:
   size), so a phone does not open with 1440p while a desktop does not degrade to
   360p. The quality menu still lists everything.
 
+## Where bytes land: Discord up to 20 MiB, bucket above
+
+One number decides the split *and* the account gate, and the server states it in
+`/api/config.routing`:
+
+| size | backend | account | visibility |
+| --- | --- | --- | --- |
+| ≤ 20 MiB (`discordMaxBytes`) | Discord attachment | not required | n/a |
+| > 20 MiB (`largeMinBytes`) | bucket, presigned multipart | required | per upload, or the server default |
+
+- **Explicit contract.** `/user/api.php` and `/litterbox/api.php` answer an
+  oversized body with `413` **plus `X-Upload-Target: large`**, so a client knows
+  to retry on `/api/hf/uploads` instead of retrying the same ceiling.
+- **Visibility is a placement rule, not a label.** `POST /api/hf/uploads`
+  accepts `visibility: "private" | "public"`; the pool then only considers
+  buckets with that policy (`pick(size, { visibility })`). If none has room the
+  answer is `507`, never a quiet fallback into the other bucket — a "private"
+  upload cannot end up public.
+- **The control only appears when it means something.** With one bucket the
+  server reports `visibilitySelectable: false` and the uploader shows nothing;
+  with a mixed fleet (one public namespace, one private) it offers the choice
+  and the session response echoes `visibility` and `storage: 'hf'`.
+- A private object streams through this origin with a header-signed GET and
+  `Cache-Control: private, no-store`, so the edge cache never stores it.
+
 ## Capacity: 1000 uploads at once
 
 What a burst of 1000 × 20 MiB uploads actually asks of the box, and which parts

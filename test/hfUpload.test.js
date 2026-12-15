@@ -124,6 +124,18 @@ test.before(async () => {
     quotaBytes: 10 * 1024 ** 3,
     visibility: 'public',
     publicBase: 'https://huggingface.co/buckets',
+  }, {
+    // A second bucket with the opposite policy: this is what makes the storage
+    // choice selectable instead of a server-wide constant.
+    id: 'test-account-private',
+    namespace: 'testprivate',
+    bucket: 'mewpocket',
+    accessKey: 'HFAKTESTKEY',
+    secret: 'test-secret-key',
+    endpoint: BUCKET,
+    quotaBytes: 10 * 1024 ** 3,
+    visibility: 'private',
+    publicBase: 'https://huggingface.co/buckets',
   }];
   server = spawn(process.execPath, ['server.js'], {
     cwd: PROJECT,
@@ -166,6 +178,18 @@ test('config advertises the large-upload path', async () => {
   assert.equal(cfg.largeUploadRequiresAccount, true);
 });
 
+test('config states the storage split: Discord below 20 MiB, bucket above', async () => {
+  const res = await fetch(`${BASE}/api/config`);
+  const cfg = await res.json();
+  assert.equal(cfg.routing.discordMaxBytes, 20 * 1024 * 1024);
+  assert.equal(cfg.routing.largeMinBytes, 20 * 1024 * 1024 + 1);
+  assert.equal(cfg.routing.largeEnabled, true);
+  assert.deepEqual(cfg.routing.visibilities, ['private', 'public']);
+  assert.equal(cfg.routing.defaultVisibility, 'public');
+  assert.equal(cfg.routing.visibilitySelectable, true);
+  assert.deepEqual(cfg.largeUploadVisibility.options, ['private', 'public']);
+});
+
 test('anonymous uploads above the Discord limit are refused', async () => {
   const saved = userhash;
   userhash = '';
@@ -177,6 +201,19 @@ test('anonymous uploads above the Discord limit are refused', async () => {
   assert.equal(res.status, 401);
   assert.match(await res.text(), /need an account/i);
   userhash = saved;
+});
+
+test('the Discord endpoint points oversized files at the bucket path', async () => {
+  const form = new FormData();
+  // Comfortably over the 20 MiB Discord ceiling (multer rejects at the limit).
+  form.append('reqtype', 'fileupload');
+  form.append('fileToUpload', new Blob([Buffer.alloc(21 * 1024 * 1024, 1)], { type: 'video/mp4' }), 'big.mp4');
+  form.append('userhash', userhash);
+  const res = await fetch(`${BASE}/user/api.php`, { method: 'POST', body: form });
+  assert.equal(res.status, 413);
+  // Machine-readable routing hint for clients that retry on the large path.
+  assert.equal(res.headers.get('x-upload-target'), 'large');
+  assert.match(await res.text(), /larger files|20/i);
 });
 
 test('registers an account for the large path', async () => {
@@ -208,6 +245,51 @@ test('rejects oversized and blocked uploads', async () => {
 });
 
 let session;
+
+test('a requested private bucket is honoured, an unknown one is refused', async () => {
+  const bad = await fetch(`${BASE}/api/hf/uploads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...JSON.parse(initBody(TWENTY_SIX_MB)), visibility: 'secret-squirrel' }),
+  });
+  assert.equal(bad.status, 400);
+  assert.match(await bad.text(), /private or public/i);
+
+  const res = await fetch(`${BASE}/api/hf/uploads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...JSON.parse(initBody(TWENTY_SIX_MB)), visibility: 'private' }),
+  });
+  assert.equal(res.status, 201);
+  const started = await res.json();
+  assert.equal(started.visibility, 'private');
+  assert.equal(started.storage, 'hf');
+  // The signing account responded, so the upload really is on the private one.
+  assert.match(started.parts[0].url, /X-Amz-Signature=/);
+
+  // Release the reservation so the per-user quota tests that follow still see
+  // a clean account (and this exercises the abort path).
+  const aborted = await fetch(`${BASE}/api/hf/uploads/${started.uploadId}`, {
+    method: 'DELETE',
+    headers: { 'X-Upload-Token': started.token },
+  });
+  assert.ok([200, 204].includes(aborted.status), `abort answered ${aborted.status}`);
+});
+
+test('no visibility requested falls back to the configured default', async () => {
+  const res = await fetch(`${BASE}/api/hf/uploads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: initBody(TWENTY_SIX_MB),
+  });
+  assert.equal(res.status, 201);
+  const started = await res.json();
+  assert.equal(started.visibility, 'public');
+  await fetch(`${BASE}/api/hf/uploads/${started.uploadId}`, {
+    method: 'DELETE',
+    headers: { 'X-Upload-Token': started.token },
+  }).catch(() => {});
+});
 
 test('starts a multipart upload with signed part URLs', async () => {
   const res = await fetch(`${BASE}/api/hf/uploads`, {

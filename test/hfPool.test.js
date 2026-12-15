@@ -127,3 +127,24 @@ test('public and private accounts can share one pool', () => {
   assert.equal(byId.get('closed').visibility, 'private');
 });
 
+
+test('placement can be restricted to one storage visibility', () => {
+  const pool = makePool([
+    fakeAccount('pub', { visibility: 'public' }),
+    fakeAccount('priv', { visibility: 'private' }),
+  ]);
+  assert.equal(pool.pick(1024, { visibility: 'private' }).id, 'priv');
+  assert.equal(pool.pick(1024, { visibility: 'public' }).id, 'pub');
+  // No restriction: whoever has the most headroom.
+  assert.ok(['pub', 'priv'].includes(pool.pick(1024).id));
+});
+
+test('an unservable visibility never falls back to another bucket', async () => {
+  const pool = makePool([fakeAccount('pub', { visibility: 'public' })]);
+  assert.equal(pool.pick(1024, { visibility: 'private' }), null);
+  // createMultipart must report capacity, not silently place it publicly.
+  await assert.rejects(
+    () => pool.createMultipart('k', { size: 1024, visibility: 'private' }),
+    err => err instanceof HfError && err.status === 507,
+  );
+});

@@ -122,6 +122,9 @@ async function handleFileUpload(req, res) {
   const file = req.file;
   if (file.size > config.maxFileSize) {
     fs.unlink(file.path, () => {});
+    // Clients route on this header: above the Discord ceiling the bytes belong
+    // on the presigned bucket path (/api/hf/uploads).
+    res.setHeader('X-Upload-Target', 'large');
     return text(res, 413, limitMessage());
   }
   if (isBlockedUpload(file.originalname, file.mimetype)) {

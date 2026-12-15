@@ -18,6 +18,10 @@ const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_MAX_MS = 60 * 60 * 1000;
 const RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
 
+function normaliseVisibility(value) {
+  return String(value || '').toLowerCase() === 'private' ? 'private' : 'public';
+}
+
 class HfPool {
   constructor(accounts, options = {}) {
     this.logger = options.logger || console;
@@ -105,13 +109,17 @@ class HfPool {
 
   // Most headroom wins. Size must fit entirely in one account because a single
   // multipart upload cannot span two buckets.
-  pick(size, { exclude = [] } = {}) {
+  // `visibility` restricts placement to buckets with that policy, so a request
+  // for private storage can never silently land in a public bucket.
+  pick(size, { exclude = [], visibility = null } = {}) {
     const now = Date.now();
     const skip = new Set(exclude);
+    const wanted = visibility ? normaliseVisibility(visibility) : null;
     let best = null;
     let bestHeadroom = 0;
     for (const account of this.accounts) {
       if (skip.has(account.id)) continue;
+      if (wanted && normaliseVisibility(account.visibility) !== wanted) continue;
       if (!this.isUsable(account.id, now)) continue;
       const headroom = this.headroom(account);
       if (headroom < size) continue;
@@ -239,10 +247,10 @@ class HfPool {
   // Try each eligible account in headroom order until one accepts the
   // CreateMultipartUpload. A dead credential falls through instead of returning
   // a 500 to the user.
-  async createMultipart(key, { size, mime }) {
+  async createMultipart(key, { size, mime, visibility = null }) {
     const tried = [];
     for (;;) {
-      const account = this.pick(size, { exclude: tried });
+      const account = this.pick(size, { exclude: tried, visibility });
       if (!account) {
         // Distinguish "full" (507, a permanent answer until files expire) from
         // "cooling down" (503, retry later). The client already knows these

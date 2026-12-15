@@ -269,6 +269,33 @@ for (const account of config.large.accounts) {
   if (!account.publicBase) account.publicBase = config.large.publicBase;
 }
 
+// Which storage visibilities the configured buckets actually offer. A mixed
+// fleet (one public bucket, one private) makes the choice per upload possible;
+// a uniform fleet keeps the single configured policy.
+{
+  const normalise = value => (String(value || '').toLowerCase() === 'private' ? 'private' : 'public');
+  const options = [...new Set(config.large.accounts.map(account => normalise(account.visibility)))];
+  config.large.visibilityOptions = options.length ? options.sort() : [normalise(config.large.bucketVisibility)];
+  config.large.defaultVisibility = normalise(config.large.bucketVisibility);
+  config.large.visibilitySelectable = config.large.visibilityOptions.length > 1;
+}
+
+// The one place that states which backend a file lands in. Both the Discord
+// 413 and /api/config quote this, so the split cannot drift between the server,
+// the browser and the docs.
+config.routing = {
+  // <= discordMaxBytes -> Discord attachment (no account needed)
+  discordMaxBytes: config.maxFileSize,
+  // above discordMaxBytes -> Hugging Face bucket, presigned multipart
+  largeMinBytes: config.maxFileSize + 1,
+  largeMaxBytes: config.large.enabled ? config.large.maxObjectSize : config.maxFileSize,
+  largeEnabled: config.large.enabled,
+  largeRequiresAccount: config.large.enabled,
+  visibilities: config.large.visibilityOptions,
+  defaultVisibility: config.large.defaultVisibility,
+  visibilitySelectable: config.large.visibilitySelectable,
+};
+
 // Largest file accepted through any path. The browser reads this from
 // /api/config so it can give immediate feedback instead of a 413.
 config.maxUploadSize = config.large.enabled ? config.large.maxObjectSize : config.maxFileSize;

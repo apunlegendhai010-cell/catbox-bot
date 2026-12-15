@@ -132,6 +132,14 @@ function safeUpload(req, res, next) {
     if (err) {
       drop();
       if (err.code === 'LIMIT_FILE_SIZE') {
+        // Machine-readable hint: anything above the Discord ceiling belongs on
+        // the presigned bucket path, not retried here.
+        res.setHeader('X-Upload-Target', 'large');
+        if (config.large.enabled) {
+          return res.status(413).type('text/plain').send(
+            `Files up to ${util.humanSize(config.maxFileSize)} go to Discord. Larger files (up to ${util.humanSize(config.large.maxObjectSize)}) use the direct bucket upload.`,
+          );
+        }
         return res.status(413).type('text/plain').send(`That file is larger than the ${util.humanSize(config.maxFileSize)} limit.`);
       }
       if (err.code === 'LIMIT_UNEXPECTED_FILE') {
@@ -228,6 +236,14 @@ app.get('/api/config', (req, res) => {
     largeUploadRequiresAccount: true,
     largeUploadAccountThreshold: config.large.requireAccountAbove,
     largeUserQuota: config.large.userQuotaBytes,
+    // One description of the storage split, used by the uploader copy and by
+    // API clients that route on size themselves.
+    routing: config.routing,
+    largeUploadVisibility: {
+      options: config.large.visibilityOptions,
+      default: config.large.defaultVisibility,
+      selectable: config.large.visibilitySelectable,
+    },
     transport: config.discord.transport,
     batchConcurrency: config.batching.concurrency,
     batchMaxConcurrency: config.batching.maxConcurrency,
