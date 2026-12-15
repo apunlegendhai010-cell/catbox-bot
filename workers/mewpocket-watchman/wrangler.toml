@@ -19,9 +19,9 @@ id = "811ec97ab5df4e4fa65323cc5dc925d1"
 [vars]
 API_URL = "https://api.mew-pocket.de5.net/api/config"
 SUPABASE_HEALTH_URL = "https://supabase.mew-pocket.de5.net/auth/v1/health"
-REPO_HUB = "iamoxyg3nnn-cloud/catbox-bot"
+REPO_HUB = "apunlegendhai010-cell/catbox-bot"
 WORKFLOW_HUB = "catbox-bot.yml"
-REPO_SUPABASE = "iamoxyg3nnn-cloud/Supabase-Actions"
+REPO_SUPABASE = "apunlegendhai010-cell/Supabase-Actions"
 WORKFLOW_SUPABASE = "supabase-host.yml"
 REF = "master"
 # Per-service minimum delay between dispatch attempts (flap protection).
@@ -31,7 +31,7 @@ GH_BACKOFF_MS = "3600000"
 # Revive spokes when fewer than this many nodes heartbeat as up.
 SPOKE_MIN_HEALTHY = "1"
 # Spoke repos (public -> Actions minutes are free). Comma-separated.
-SPOKE_REPOS = "iamoxyg3nnn-cloud/catbox-bot-1,iamoxyg3nnn-cloud/catbox-bot-2,iamoxyg3nnn-cloud/catbox-bot-3,iamoxyg3nnn-cloud/catbox-bot-4,iamoxyg3nnn-cloud/catbox-bot-5"
+SPOKE_REPOS = "apunlegendhai010-cell/catbox-bot-1,apunlegendhai010-cell/catbox-bot-2,apunlegendhai010-cell/catbox-bot-3,apunlegendhai010-cell/catbox-bot-4"
 WORKFLOW_SPOKE = "catbox-spoke.yml"
 # Origin for the /supabase/<token>/... relay. GitHub runner IPs are challenged
 # by the public zone's bot protection; Worker egress is not.

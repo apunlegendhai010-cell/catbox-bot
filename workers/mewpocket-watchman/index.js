@@ -41,9 +41,9 @@ const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
 const DEFAULTS = {
   API_URL: 'https://api.mew-pocket.de5.net/api/config',
   SUPABASE_HEALTH_URL: 'https://supabase.mew-pocket.de5.net/auth/v1/health',
-  REPO_HUB: 'iamoxyg3nnn-cloud/catbox-bot',
+  REPO_HUB: 'apunlegendhai010-cell/catbox-bot',
   WORKFLOW_HUB: 'catbox-bot.yml',
-  REPO_SUPABASE: 'iamoxyg3nnn-cloud/Supabase-Actions',
+  REPO_SUPABASE: 'apunlegendhai010-cell/Supabase-Actions',
   WORKFLOW_SUPABASE: 'supabase-host.yml',
   REF: 'master',
   MIN_DISPATCH_INTERVAL_MS: '600000', // 10 min between dispatch attempts per service
