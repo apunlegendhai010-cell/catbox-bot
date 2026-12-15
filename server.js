@@ -349,6 +349,17 @@ app.post('/internal/journal/reconcile', (req, res) => {
 // Each data source is isolated: a failure in one (for example a transient
 // Supabase outage) degrades that field instead of 500-ing the whole metrics
 // endpoint.
+// Last reclaim pass: how much duplicate storage was freed and when. Registered
+// here, with the other API routes, so the SPA catch-all cannot swallow it.
+const reclaimState = { running: false, lastRun: 0, freedBytes: 0, dropped: 0 };
+app.get('/api/reclaim', (req, res) => res.json({
+  ok: true,
+  lastRun: reclaimState.lastRun,
+  running: reclaimState.running,
+  freedBytes: reclaimState.freedBytes,
+  dropped: reclaimState.dropped,
+}));
+
 // Live conversion status for the files a page is showing. Cheap on purpose:
 // it reads an in-memory map and never touches storage or the database.
 app.get('/api/progress', (req, res) => {
@@ -1274,7 +1285,6 @@ if (!config.nodeMode) {
 // may have died before it could delete the source (which is how a 711 MB .ts
 // ended up sitting next to its own MP4).
 if (!config.nodeMode) {
-  const reclaimState = { running: false, lastRun: 0 };
   const reclaimTick = async () => {
     if (reclaimState.running) return;
     const derivative = require('./src/derivative');
@@ -1285,6 +1295,8 @@ if (!config.nodeMode) {
     try {
       const result = await require('./src/reclaim').sweep({ limit: 4, probe: derivative.probeMedia, pool });
       reclaimState.lastRun = Date.now();
+      reclaimState.dropped += result.dropped;
+      reclaimState.freedBytes += result.bytes;
       if (result.dropped) {
         console.log(`[reclaim] freed ${Math.round(result.bytes / 1048576)} MiB from ${result.dropped} file(s)`);
       }
@@ -1294,7 +1306,6 @@ if (!config.nodeMode) {
       reclaimState.running = false;
     }
   };
-  app.get('/api/reclaim', (req, res) => res.json({ ok: true, lastRun: reclaimState.lastRun, running: reclaimState.running }));
   setTimeout(() => { reclaimTick(); }, 45 * 1000).unref();
   setInterval(reclaimTick, 60 * 60 * 1000).unref();
 }
