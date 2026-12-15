@@ -175,13 +175,23 @@ test('resumable chunk upload rejects bad offsets and commits only once', async (
   assert.equal(badPayload.o, null, 'non-string userhash must not become "[object Object]"');
   const headers = token => ({ 'Content-Type': 'application/octet-stream', 'X-Upload-Token': token });
 
-  const wrongOffset = await fetch(`${BASE}/api/uploads/${session.uploadId}`, {
+  // Chunks may arrive out of order now (the client keeps several in flight),
+  // so a write at offset 5 is accepted - but it is a hole, and "received"
+  // still reports the contiguous run from zero.
+  const ahead = await fetch(`${BASE}/api/uploads/${session.uploadId}`, {
     method: 'PUT',
     headers: { ...headers(session.token), 'X-Upload-Offset': '5' },
     body: 'hello',
   });
-  assert.equal(wrongOffset.status, 409);
-  assert.equal((await wrongOffset.json()).received, 0);
+  assert.equal(ahead.status, 200);
+  assert.equal((await ahead.json()).received, 0, 'a hole is not progress');
+
+  const missingOffset = await fetch(`${BASE}/api/uploads/${session.uploadId}`, {
+    method: 'PUT',
+    headers: { ...headers(session.token) },
+    body: 'hello',
+  });
+  assert.equal(missingOffset.status, 400, 'an offset is mandatory');
 
   const first = await fetch(`${BASE}/api/uploads/${session.uploadId}`, {
     method: 'PUT',
@@ -189,7 +199,7 @@ test('resumable chunk upload rejects bad offsets and commits only once', async (
     body: 'hello worl',
   });
   assert.equal(first.status, 200);
-  assert.equal((await first.json()).received, 10);
+  assert.equal((await first.json()).received, 10, 'the hole is filled and merged');
 
   const probe = await fetch(`${BASE}/api/uploads/${session.uploadId}`, {
     headers: { 'X-Upload-Token': session.token },

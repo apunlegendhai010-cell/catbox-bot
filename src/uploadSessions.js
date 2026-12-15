@@ -21,6 +21,67 @@ const { sanitizeOriginalName, isBlockedUpload } = require('./util');
 const CHUNK_SIZE = 4 * 1024 * 1024;
 const SESSION_TTL_MS = 30 * 60 * 1000;
 
+// Staged bytes may now arrive out of order: the client keeps several chunks in
+// flight so a single round trip of latency stops costing a slice of throughput.
+// That means "how much arrived" is no longer "the file size", so each session
+// keeps the ranges it has actually written next to the staged file.
+function rangesPath(id) {
+  return `${stagePath(id)}.ranges`;
+}
+
+// One writer at a time per session: the read-modify-write of the range list
+// must not interleave between two chunks that land together.
+const rangeLocks = new Map();
+function withSessionLock(id, fn) {
+  const previous = rangeLocks.get(id) || Promise.resolve();
+  const next = previous.then(fn, fn);
+  rangeLocks.set(id, next.catch(() => {}));
+  next.finally(() => {
+    if (rangeLocks.get(id) === next) rangeLocks.delete(id);
+  }).catch(() => {});
+  return next;
+}
+
+async function readRanges(id, fileSize) {
+  try {
+    const parsed = JSON.parse(await fs.promises.readFile(rangesPath(id), 'utf8'));
+    if (Array.isArray(parsed && parsed.ranges)) return parsed.ranges;
+  } catch { /* no sidecar yet */ }
+  // A file staged before this protocol existed (or by a single-request path) is
+  // contiguous from zero.
+  return fileSize > 0 ? [[0, fileSize]] : [];
+}
+
+async function writeRanges(id, ranges) {
+  const tmp = `${rangesPath(id)}.tmp`;
+  await fs.promises.writeFile(tmp, JSON.stringify({ ranges }));
+  await fs.promises.rename(tmp, rangesPath(id));
+}
+
+// Merge a new [start, end) range into the list and collapse overlaps.
+function addRange(ranges, start, end) {
+  const all = [...ranges, [start, end]]
+    .filter(r => Array.isArray(r) && r[1] > r[0])
+    .sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (const range of all) {
+    const last = merged[merged.length - 1];
+    if (last && range[0] <= last[1]) last[1] = Math.max(last[1], range[1]);
+    else merged.push([range[0], range[1]]);
+  }
+  return merged;
+}
+
+// Bytes present without a hole, from byte zero. This is the resume point.
+function contiguousBytes(ranges) {
+  let at = 0;
+  for (const [start, end] of [...ranges].sort((a, b) => a[0] - b[0])) {
+    if (start > at) break;
+    if (end > at) at = end;
+  }
+  return at;
+}
+
 // Never sign capabilities with an empty key. Production always supplies
 // NODE_UPLOAD_SECRET; local runs get an ephemeral key so tokens cannot be
 // forged by anyone who knows the source.
@@ -99,12 +160,14 @@ function problemStatus(problem) {
 }
 
 async function receivedBytes(id) {
+  let size = 0;
   try {
-    return (await fs.promises.stat(stagePath(id))).size;
+    size = (await fs.promises.stat(stagePath(id))).size;
   } catch (err) {
-    if (err.code === 'ENOENT') return 0;
-    throw err;
+    if (err.code !== 'ENOENT') throw err;
+    return 0;
   }
+  return contiguousBytes(await readRanges(id, size));
 }
 
 function register(app, { enqueue }) {
@@ -266,22 +329,31 @@ function register(app, { enqueue }) {
     const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
     if (!chunk.length) return res.status(400).type('text/plain').send('No chunk was supplied.');
     const offset = Number(req.get('X-Upload-Offset'));
-    const current = await receivedBytes(payload.id);
-    if (!Number.isInteger(offset) || offset !== current) {
-      // The client re-queries and resumes at this byte instead of guessing.
-      return res.status(409).json({ received: current, size: payload.s });
+    if (!Number.isInteger(offset) || offset < 0) {
+      return res.status(400).type('text/plain').send('A byte offset is required.');
     }
     if (offset + chunk.length > payload.s) {
       return res.status(413).type('text/plain').send('This upload is larger than the session allows.');
     }
-    const handle = await fs.promises.open(stagePath(payload.id), 'a');
-    try {
-      await handle.write(chunk);
-    } finally {
-      await handle.close();
-    }
-    const next = offset + chunk.length;
-    res.json({ uploadId: payload.id, received: next, size: payload.s, complete: next >= payload.s });
+    await withSessionLock(payload.id, async () => {
+      // Read the bookkeeping *before* writing: the staged file's size is the
+      // only clue for a file staged by an older release, and after the write
+      // that clue would describe the bytes we are about to record ourselves.
+      let before = 0;
+      try { before = (await fs.promises.stat(stagePath(payload.id))).size; } catch { /* new session */ }
+      const ranges = await readRanges(payload.id, before);
+      // Positional write: chunks may arrive in any order, and re-sending a
+      // chunk that already landed simply overwrites the same bytes.
+      const handle = await fs.promises.open(stagePath(payload.id), fs.constants.O_RDWR | fs.constants.O_CREAT);
+      try {
+        await handle.write(chunk, 0, chunk.length, offset);
+      } finally {
+        await handle.close();
+      }
+      await writeRanges(payload.id, addRange(ranges, offset, offset + chunk.length));
+    });
+    const received = await receivedBytes(payload.id);
+    res.json({ uploadId: payload.id, received, size: payload.s, complete: received >= payload.s });
   }));
 
   app.post('/api/uploads/:id/complete', asyncRoute(async (req, res) => {
@@ -314,6 +386,8 @@ function register(app, { enqueue }) {
     });
     job = { job_id: jobId, status: 'queued', status_url: `/api/jobs/${jobId}` };
     await fs.promises.writeFile(`${stagePath(payload.id)}.done`, JSON.stringify(job));
+    // The staged bytes belong to the job now; the range bookkeeping does not.
+    await fs.promises.unlink(rangesPath(payload.id)).catch(() => {});
     res.status(202).json(job);
   }));
 
@@ -323,6 +397,7 @@ function register(app, { enqueue }) {
     await Promise.all([
       fs.promises.unlink(stagePath(payload.id)).catch(() => {}),
       fs.promises.unlink(`${stagePath(payload.id)}.done`).catch(() => {}),
+      fs.promises.unlink(rangesPath(payload.id)).catch(() => {}),
     ]);
     res.status(204).end();
   }));
@@ -332,4 +407,8 @@ function asyncRoute(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 }
 
-module.exports = { register, stagePath, CHUNK_SIZE, sign, verify, verifyBatch };
+module.exports = {
+  register, stagePath, CHUNK_SIZE, sign, verify, verifyBatch,
+  // exported for tests: the range bookkeeping is the contract the client relies on
+  addRange, contiguousBytes, rangesPath,
+};

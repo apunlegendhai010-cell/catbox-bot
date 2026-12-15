@@ -246,6 +246,8 @@ app.get('/api/config', (req, res) => {
       const pool = hfPoolState();
       return pool ? pool.snapshot() : { enabled: false, available: false, accounts: [] };
     })(),
+    // How many bucket parts the browser may upload at once.
+    largePartConcurrency: config.large.partConcurrency,
     largeUploadVisibility: {
       options: config.large.visibilityOptions,
       default: config.large.defaultVisibility,

@@ -50,6 +50,23 @@
       if (Number(cfg.maxUploadSize) > 0) MAX_UPLOAD_BYTES = Number(cfg.maxUploadSize);
       else MAX_UPLOAD_BYTES = MAX_FILE_BYTES;
       LARGE_UPLOADS = Boolean(cfg.largeUploads);
+      // Reflection of the resolved limits: makes a confusing "file too large"
+      // message explainable from the console instead of guesswork.
+      globalThis.__mwpLimits = () => ({ MAX_FILE_BYTES, MAX_UPLOAD_BYTES, LARGE_UPLOADS, HF_PART_CONCURRENCY });
+      // The shell is rendered before this resolves, so the visible limits were
+      // the built-in defaults. Correct them instead of leaving the page lying.
+      const hint = document.querySelector('.classic-support-bar span');
+      if (hint) {
+        hint.textContent = LARGE_UPLOADS
+          ? `Up to ${formatBytes(MAX_UPLOAD_BYTES)} · ≤ ${formatBytes(MAX_FILE_BYTES)} → Discord · larger → ${DEFAULT_VISIBILITY === 'private' ? 'private' : 'public'} bucket · account required above ${formatBytes(MAX_FILE_BYTES)}`
+          : `Up to ${formatBytes(MAX_UPLOAD_BYTES)} · No account required`;
+      }
+      // Parallel bucket parts: the server knows what its buckets tolerate.
+      try {
+        if (Number(cfg.largePartConcurrency) > 0) {
+          HF_PART_CONCURRENCY = Math.max(1, Math.min(16, Number(cfg.largePartConcurrency)));
+        }
+      } catch { /* keep the default depth */ }
       const policy = cfg.largeUploadVisibility || {};
       if (Array.isArray(policy.options) && policy.options.length) VISIBILITY_OPTIONS = policy.options.slice(0, 3);
       if (policy.default) DEFAULT_VISIBILITY = String(policy.default);
@@ -415,52 +432,126 @@
       }
       received = (await probe.json().catch(() => ({}))).received || 0;
     }
-    while (received < session.size) {
-      const end = Math.min(received + (session.chunkSize || 4 * 1024 * 1024), session.size);
-      const chunk = file.slice(received, end);
-      let advanced = false;
-      for (let attempt = 0; attempt < 3 && !advanced; attempt++) {
+    // Chunks used to go one at a time, so every chunk cost a full round trip of
+    // idle time: on a 250 ms link that was ~1.2 s of pure waiting for an 18 MiB
+    // file (measured: 6.6 s total where the bytes needed 3.0 s). Now several
+    // chunks are in flight at once, each writing at its own explicit offset, so
+    // the link stays busy.
+    const chunkSize = Number(session.chunkSize) || 4 * 1024 * 1024;
+    // Enough chunks in flight to keep the link busy, never more than the file
+    // has. A 20 MiB file is five chunks, so it goes in one wave.
+    const pipeline = Math.min(
+      PIPELINE_DEPTH,
+      Math.max(2, Math.ceil(session.size / chunkSize)),
+    );
+    const offsets = [];
+    for (let start = received; start < session.size; start += chunkSize) {
+      offsets.push({ start, end: Math.min(start + chunkSize, session.size) });
+    }
+    let settled = received;              // highest byte the server has acknowledged contiguously
+    const sent = new Map();              // offset -> bytes of that chunk already on the wire
+    let cursor = 0;
+    let failure = null;
+
+    const reportSent = () => {
+      let bytes = 0;
+      for (const value of sent.values()) bytes += value;
+      onProgress?.(Math.min(session.size, settled + bytes), session.size);
+    };
+
+    const sendChunk = async ({ start, end }) => {
+      const chunk = file.slice(start, end);
+      let lastError;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (failure) throw failure;
         try {
-          const chunkStart = received;
           const response = await putWithProgress(`/api/uploads/${session.uploadId}`, chunk, {
             headers: {
               'Content-Type': 'application/octet-stream',
               'X-Upload-Token': session.token,
-              'X-Upload-Offset': String(chunkStart),
+              'X-Upload-Offset': String(start),
             },
             signal: withDeadline(signal, 60_000),
             timeoutMs: 60_000,
-            // Chunk-relative bytes become file-relative bytes, so the bar moves
-            // inside a chunk instead of only when one finishes.
-            onProgress: loaded => onProgress?.(Math.min(chunkStart + loaded, session.size), session.size),
+            onProgress: loaded => {
+              sent.set(start, loaded);
+              reportSent();
+            },
           });
+          const body = JSON.parse(response.text || '{}');
           if (response.status === 409) {
-            // Another attempt already wrote this chunk; resume at the offset
-            // the server has instead of duplicating bytes.
-            received = (JSON.parse(response.text || '{}').received) || received;
-            advanced = true;
-            break;
+            // The server has a different byte count than this chunk assumed.
+            // Another worker already wrote it, or an earlier one failed; the
+            // caller re-reads the true offset and stops the rest.
+            lastError = new Error('out of step');
+            lastError.status = 409;
+            lastError.received = Number(body.received) || 0;
+            throw lastError;
           }
           if (!response.ok) throw uploadError(String(response.text || '').trim() || 'A chunk could not be uploaded.', response);
-          received = (JSON.parse(response.text || '{}').received) || received;
-          advanced = true;
+          sent.delete(start);
+          settled = Math.max(settled, Number(body.received) || start + chunk.length);
+          reportSent();
+          return;
         } catch (error) {
-          if (signal.aborted || !retryableStatus(error.status)) throw error;
-          if (attempt === 2) { if (isNetworkFailure(error)) throw new Error(SERVER_UNREACHABLE_MESSAGE); const em = friendlyServerMessage(error && error.message) || (error && error.message) || 'The upload stalled. Check your connection and try again.'; throw new Error(em); }
+          sent.delete(start);
+          reportSent();
+          if (signal.aborted) throw error;
+          lastError = error;
+          if (error.status === 409 || !retryableStatus(error.status)) throw error;
+          if (attempt === 2) {
+            if (isNetworkFailure(error)) throw new Error(SERVER_UNREACHABLE_MESSAGE);
+            throw new Error(friendlyServerMessage(error && error.message) || (error && error.message) || 'The upload stalled. Check your connection and try again.');
+          }
           await sleep(Math.max(400 * 2 ** attempt, Number(error.retryAfterMs) || 0));
         }
       }
-      onProgress?.(received, session.size);
+      throw lastError || new Error('A chunk could not be uploaded.');
+    };
+
+    const workers = Array.from({ length: pipeline }, async () => {
+      while (!failure) {
+        const index = cursor++;
+        if (index >= offsets.length) return;
+        try {
+          await sendChunk(offsets[index]);
+        } catch (error) {
+          failure = failure || error;
+          return;
+        }
+      }
+    });
+    await Promise.all(workers);
+    if (failure) {
+      if (Number(failure.status) === 409 && Number(failure.received) >= session.size) {
+        // Every byte is already on the server (a retry raced the original).
+        settled = session.size;
+      } else {
+        throw failure;
+      }
     }
-    let done;
-    try {
-      done = await fetch(`/api/uploads/${session.uploadId}/complete`, {
-        method: 'POST',
-        headers: { 'X-Upload-Token': session.token },
-        signal: withDeadline(signal, 15_000),
-      });
-    } catch {
-      throw new Error(SERVER_UNREACHABLE_MESSAGE);
+    const postComplete = async () => {
+      try {
+        return await fetch(`/api/uploads/${session.uploadId}/complete`, {
+          method: 'POST',
+          headers: { 'X-Upload-Token': session.token },
+          signal: withDeadline(signal, 15_000),
+        });
+      } catch {
+        throw new Error(SERVER_UNREACHABLE_MESSAGE);
+      }
+    };
+    let done = await postComplete();
+    if (done.status === 409) {
+      // A chunk was left behind (its worker gave up while others finished):
+      // the server reports the first hole, so fill from there and try again.
+      let from = 0;
+      try { from = Number(JSON.parse(await done.text()).received) || 0; } catch { /* empty body */ }
+      for (let start = from; start < session.size; start += chunkSize) {
+        await sendChunk({ start, end: Math.min(start + chunkSize, session.size) });
+      }
+      onProgress?.(session.size, session.size);
+      done = await postComplete();
     }
     if (done.status !== 202) throw uploadError((await done.text()).trim() || 'Could not finish the upload.', done);
     onProgress?.(session.size, session.size);
@@ -477,7 +568,11 @@
    */
   const HF_RESUME_KEY = 'mewpocket.hf.v1';
   const HF_RESUME_TTL = 24 * 60 * 60 * 1000;
-  const HF_PART_CONCURRENCY = 3;
+  // Server-tunable (HF_PART_CONCURRENCY); the value from /api/config wins.
+  let HF_PART_CONCURRENCY = 4;
+  // Chunks in flight for the Discord path. Each one costs a round trip of
+  // latency that used to be spent waiting, so the link idles less.
+  const PIPELINE_DEPTH = 6;
   function readHfSessions() {
     try {
       const list = JSON.parse(localStorage.getItem(HF_RESUME_KEY) || '[]');

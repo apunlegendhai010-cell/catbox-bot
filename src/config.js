@@ -178,7 +178,13 @@ const config = {
     maxObjectSize: parseSize(process.env.HF_MAX_OBJECT_SIZE, 2 * 1024 ** 3),
     // Multipart part size. 32 MiB keeps a 2 GB upload at 64 parts, well under
     // the 10,000-part ceiling, and matches provider guidance for large objects.
-    partSize: parseSize(process.env.HF_PART_SIZE, 32 * 1024 ** 2),
+    // 8 MiB parts: small enough that several are in flight early (that is
+    // where the parallelism comes from) and above S3's 5 MiB minimum for every
+    // part but the last.
+    partSize: parseSize(process.env.HF_PART_SIZE, 8 * 1024 ** 2),
+    // Concurrent part uploads. Each one is an independent connection to the
+    // bucket, which is what makes a high-latency link usable.
+    partConcurrency: Math.max(1, Math.min(16, Number(process.env.HF_PART_CONCURRENCY) || 4)),
     // Anything at or below this many bytes keeps using Discord. Above it the
     // account gate applies. It always equals MAX_FILE_SIZE: one number decides
     // both "which backend" and "does this need an account".

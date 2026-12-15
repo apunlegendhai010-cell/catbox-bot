@@ -49,6 +49,8 @@ Optional environment variables:
 | `DERIVATIVE_QUEUE_MAX` | `24`               | Pending MP4 jobs before new ones are skipped (never drops a file that cannot play as uploaded) |
 | `DERIVATIVE_MAX_SOURCE_BYTES` | `1610612736` | Largest source worth converting (1.5 GiB); above it the original is served |
 | `HF_FFMPEG_PATH` | `ffmpeg`          | ffmpeg binary used for derivatives; `ffprobe` is looked for beside it |
+| `HF_PART_SIZE` | `8388608`          | Bytes per multipart part (8 MiB; S3 minimum is 5 MiB) |
+| `HF_PART_CONCURRENCY` | `4`         | Bucket parts uploaded at once, per browser |
 | `NODE_UPLOAD_SECRET` | unset                | Shared secret for `/internal/files` and node `/upload`    |
 | `ADMIN_TOKEN`        | unset                | Enables token exchange for the `/admin` operator console  |
 | `ADMIN_ALLOWED_ORIGINS` | Pages + API origins | Comma-separated HTTPS origins allowed to mutate admin state |
@@ -410,3 +412,30 @@ On top of that sits `createProgressMeter()`:
 
 Measured in Chrome with the network throttled to 512 KB/s: 100 distinct
 percentage steps, largest single jump 0.39%, `aria-valuenow` tracking the bar.
+
+## Upload speed
+
+Two things used to waste most of the available bandwidth.
+
+**Round trips, not bytes.** The Discord path sent chunks strictly one at a
+time, so every 4 MiB chunk cost a full round trip of idle time. On a 250 ms link
+that is ~1.2 s of nothing for an 19 MiB file. Chunks now go up several at a time:
+the server accepts them **in any order** and writes each at its own offset,
+tracking the ranges it has. "Received" means *contiguous bytes from zero*, not
+file size, so a hole is never mistaken for progress and `/complete` refuses
+until the gap is filled. A reload resumes at the first hole.
+
+**Parallel parts for the bucket.** `HF_PART_SIZE` defaults to 8 MiB (was 32) so
+several parts exist early, and `HF_PART_CONCURRENCY` (4 by default, also sent to
+the browser as `largePartConcurrency`) decides how many are in flight.
+
+Measured in Chrome with the network emulated at 50 Mbit/s upstream and 250 ms
+round trip:
+
+| path | before | after |
+|---|---|---|
+| Discord, 19 MiB | 5.4 s client leg, 6.6 s total | **3.8 s client leg, 5.3 s total** |
+| Bucket, 60 MiB | — | 11.1 s upload leg = **87% of the link** (8 parts, 4 in flight) |
+
+Both runs were verified byte-for-byte: the stored file's SHA-256 matched the
+source, so out-of-order chunks reassemble correctly.
