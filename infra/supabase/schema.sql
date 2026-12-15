@@ -206,6 +206,24 @@ $$;
 -- Row Level Security -------------------------------------------------------
 -- The Express control plane uses the service-role key and bypasses RLS.
 -- Enable RLS so an accidental anon key cannot read metadata.
+-- Durable conversion queue. The row IS the queue: whoever holds an unexpired
+-- lease owns the work, and a lease that stops being renewed (session cancelled,
+-- runner killed mid-encode) is picked up by the next session. Checkpoints let a
+-- resumed job continue where the last one stopped instead of starting over.
+create table if not exists conversion_jobs (
+  name        text primary key,
+  plan        text,
+  size        bigint not null default 0,
+  state       text not null default 'pending',
+  lease_until bigint not null default 0,
+  attempts    integer not null default 0,
+  checkpoint  text,
+  last_error  text,
+  created_at  bigint not null,
+  updated_at  bigint not null
+);
+create index if not exists idx_conversion_state on conversion_jobs (state, lease_until);
+
 alter table users          enable row level security;
 alter table sessions       enable row level security;
 alter table files          enable row level security;
@@ -216,6 +234,7 @@ alter table upload_jobs    enable row level security;
 alter table discord_bots   enable row level security;
 alter table nodes          enable row level security;
 alter table upload_journal enable row level security;
+alter table conversion_jobs enable row level security;
 
 -- Seed helper (run manually with real IDs; never store tokens in this table):
 -- insert into discord_bots (bot_id, channel_id) values

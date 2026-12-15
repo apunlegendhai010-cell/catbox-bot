@@ -253,6 +253,39 @@ never playing. `HF_DERIV_MAX_SIZE` still overrides both if you want a lower cap.
 `DERIVATIVE_QUEUE_MAX`, and only work on an already-playable MP4 is ever dropped
 under pressure — a file that cannot play as uploaded is never dropped.
 
+## Surviving the end of a session
+
+A session is a GitHub Actions job with a 360-minute limit, and a cancelled run
+gets about ten seconds (SIGINT, then SIGTERM after 7.5 s, then a kill) - and on
+this workflow the server is a child process, so it may see no signal at all.
+Nothing here depends on a shutdown hook.
+
+**The row is the queue.** `conversion_jobs` (SQLite and Supabase, schema in
+`infra/supabase/schema.sql`) holds `state`, `lease_until`, `attempts` and a
+`checkpoint`. A worker claims a row and renews the lease every 30 seconds while
+it works. If the process disappears - cancel, crash, timeout, runner reclaimed -
+the lease simply stops being renewed, and the next session's sweep
+(`resumePending`, 10 s after boot and every 5 minutes) finds it and takes it
+over. No cleanup step, no signal handling, nothing to remember.
+
+**Long encodes are checkpointed.** A re-encode longer than
+`DERIVATIVE_RESUME_MIN_SECONDS` (default 240 s) runs as fixed windows of
+`DERIVATIVE_SEGMENT_SECONDS` (default 120 s). Each finished window is uploaded
+immediately - MPEG-TS, because H.264/AAC transport streams concatenate with
+`-c copy` and MP4 parts do not - and recorded in the checkpoint. A resumed job
+fetches the finished windows and encodes only the missing ones, then
+concatenates and remuxes into the final faststart MP4.
+
+Measured on a 96-second source with 30-second windows, killing the process
+part-way: the first run stored 2 of 4 windows, the second run fetched those two
+and encoded only the other two, and the concatenated file begins with `ftyp`.
+
+**The session budget is respected.** `DERIVATIVE_SESSION_BUDGET_MINUTES`
+(default 330, set from the workflow) is the window a session can be trusted
+with. With four minutes left the pool stops taking new jobs instead of starting
+an encode it cannot finish; the work waits for the next session, where its row
+is still due. `/api/metrics.derivative.sessionMinutesLeft` reports what is left.
+
 ## You can see it happening
 
 Conversion runs minutes after the upload response, so silence is the wrong

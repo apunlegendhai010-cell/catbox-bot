@@ -418,6 +418,8 @@ app.get('/api/metrics', asyncRoute(async (req, res) => {
       // thread budget each one gets.
       ...derivative.poolState(),
       live: derivativeProgress.activeCount(),
+      // How much of this session's 330-minute budget is left for new work.
+      sessionMinutesLeft: Math.max(0, Math.round(derivative.sessionRemainingMs() / 60000)),
       // Bytes not spent because a duplicate original was removed after a
       // lossless remux, and how many files that was.
       storageEconomy: hfUpload.storageEconomy ? hfUpload.storageEconomy() : null,
@@ -1265,6 +1267,27 @@ if (!config.nodeMode) {
   setInterval(() => {
     purgeExpired().catch(err => console.error('purge sweep failed:', err));
   }, 60 * 60 * 1000).unref();
+}
+
+// Recover conversions that a previous session left unfinished. The durable queue
+// knows which ones nobody holds any more (a cancelled run, a killed runner), so
+// this needs no signal handling and no shutdown step: whatever was in flight is
+// simply free again, with its finished segments still in storage.
+if (!config.nodeMode) {
+  let resuming = false;
+  const resumeTick = async () => {
+    if (resuming) return;
+    resuming = true;
+    try {
+      await require('./src/derivative').resumePending(5);
+    } catch (err) {
+      console.warn('conversion resume sweep failed:', err.message);
+    } finally {
+      resuming = false;
+    }
+  };
+  setTimeout(() => { resumeTick(); }, 10 * 1000).unref();
+  setInterval(resumeTick, 5 * 60 * 1000).unref();
 }
 
 if (require.main === module) {

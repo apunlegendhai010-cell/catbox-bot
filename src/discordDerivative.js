@@ -164,4 +164,10 @@ function queueForFile(row) {
   return queued;
 }
 
+// The durable queue rebuilds the job from the file row it found unfinished.
+require('./derivative').registerQueuer((file) => {
+  if (!file || file.storage === 'hf') return false;
+  return queueForFile(file);
+});
+
 module.exports = { queueForFile, sourceFor, storePreview };

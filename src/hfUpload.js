@@ -21,7 +21,8 @@ const { getStorage } = require('./storage');
 const mediaCache = require('./mediaCache');
 const edgeWarm = require('./edgeWarm');
 const { HfError, randomObjectKey } = require('./storage/hf');
-const { derivativePlan, enqueueDerive } = require('./derivative');
+const derivative = require('./derivative');
+const { derivativePlan, enqueueDerive } = derivative;
 const {
   humanSize, extOf, extForMime, sanitizeOriginalName, isBlockedUpload,
 } = require('./util');
@@ -136,11 +137,17 @@ function register(app) {
 
   // Background derivative transcode (.mov -> MP4, HEIC -> JPG). Fire-and-forget:
   // the upload response never waits on ffmpeg, and failures only mark the row.
-  function queueDerivative(account, key, name, mime, originalName, size, expiresAt) {
-    const plan = derivativePlan({ mime, originalName, size, expiresAt });
+  function queueDerivative(account, key, name, mime, originalName, size, expiresAt, knownPlan = null) {
+    const plan = knownPlan || derivativePlan({ mime, originalName, size, expiresAt });
     if (!plan) return false;
     enqueueDerive({
       account, key, name, plan, size,
+      // Segment work (resumableEncode) deletes its finished parts once the
+      // concatenated file exists; fetching them back uses the default path.
+      removeObject: async entry => {
+        if (!entry || !entry.key) return;
+        try { await pool.removeObject(account.id, entry.key, Number(entry.size) || 0); } catch { /* best-effort */ }
+      },
       // A file deleted/expired while its derivative was rendering must not
       // leave an orphan object behind.
       stillExists: async () => {
@@ -181,6 +188,23 @@ function register(app) {
     });
     return true;
   }
+
+  // The durable queue asks this module to rebuild a job for a file row it found
+  // unfinished (a session that died mid-encode).
+  derivative.registerQueuer((file, row) => {
+    if (!file || file.storage !== 'hf' || !file.account_id) return false;
+    const account = pool.get(file.account_id);
+    if (!account) return false;
+    // A checkpoint means the job was already segmented: keep the plan it used.
+    const plan = (row && row.plan) || derivativePlan({
+      mime: file.mime,
+      originalName: file.original_name,
+      size: file.size,
+      expiresAt: file.expires_at || null,
+    });
+    if (!plan) return false;
+    return queueDerivative(account, file.object_key, file.name, file.mime, file.original_name, file.size, file.expires_at, plan);
+  });
 
   // Re-queue derivatives that were pending when a previous session ended
   // mid-job (the runner is ephemeral, so in-memory queues do not survive).

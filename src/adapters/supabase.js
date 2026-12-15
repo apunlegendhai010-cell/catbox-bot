@@ -265,6 +265,91 @@ async function findFilesByPreviewStatus(status, limit = 20) {
   );
 }
 
+/* ---------------- durable conversion queue ---------------- */
+
+// Same contract as the SQLite queue in src/db.js: the row is the queue, and a
+// lease that stops being renewed is available to the next session.
+async function enqueueConversion({ name, plan, size }) {
+  const now = Date.now();
+  const existing = await first('conversion_jobs', { name: `eq.${name}`, limit: 1 });
+  const row = {
+    name,
+    plan: plan ? JSON.stringify(plan) : null,
+    size: Number(size) || 0,
+    state: existing && existing.state === 'done' ? 'done' : 'pending',
+    lease_until: 0,
+    updated_at: now,
+  };
+  if (existing) await patch('conversion_jobs', { name: `eq.${name}` }, row);
+  else await insert('conversion_jobs', { ...row, attempts: 0, created_at: now });
+}
+
+async function claimConversion(name, leaseMs = 90 * 1000) {
+  const now = Date.now();
+  const row = await first('conversion_jobs', { name: `eq.${name}`, limit: 1 });
+  if (!row) return false;
+  const available = Number(row.lease_until) < now || ['pending', 'interrupted'].includes(row.state);
+  if (!available) return false;
+  await patch('conversion_jobs', { name: `eq.${name}` }, {
+    state: 'running',
+    lease_until: now + leaseMs,
+    attempts: (Number(row.attempts) || 0) + 1,
+    updated_at: now,
+  });
+  return true;
+}
+
+async function heartbeatConversion(name, leaseMs = 90 * 1000) {
+  const now = Date.now();
+  await patch('conversion_jobs', { name: `eq.${name}` }, { lease_until: now + leaseMs, updated_at: now });
+}
+
+async function setConversionState(name, state, patchFields = {}) {
+  const now = Date.now();
+  const row = { state, updated_at: now };
+  if (patchFields.leaseUntil !== undefined) row.lease_until = Number(patchFields.leaseUntil) || 0;
+  if (patchFields.checkpoint !== undefined) {
+    row.checkpoint = patchFields.checkpoint === null ? null : JSON.stringify(patchFields.checkpoint);
+  }
+  if (patchFields.lastError !== undefined) {
+    row.last_error = patchFields.lastError ? String(patchFields.lastError).slice(0, 500) : null;
+  }
+  await patch('conversion_jobs', { name: `eq.${name}` }, row);
+}
+
+async function saveConversionCheckpoint(name, checkpoint) {
+  const now = Date.now();
+  await patch('conversion_jobs', { name: `eq.${name}` }, {
+    checkpoint: checkpoint ? JSON.stringify(checkpoint) : null,
+    updated_at: now,
+  });
+}
+
+function parseCheckpoint(row) {
+  if (!row) return null;
+  let checkpoint = null;
+  try { checkpoint = row.checkpoint ? JSON.parse(row.checkpoint) : null; } catch { checkpoint = null; }
+  return { ...row, checkpoint };
+}
+
+async function getConversion(name) {
+  return parseCheckpoint(await first('conversion_jobs', { name: `eq.${name}`, limit: 1 }));
+}
+
+async function dueConversions(limit = 10) {
+  const now = Date.now();
+  const bounded = Math.max(1, Math.min(50, Number(limit) || 10));
+  const rows = await rawSelect(
+    'conversion_jobs',
+    `or=(state.in.(pending,interrupted),and(state.eq.running,lease_until.lt.${now}))&order=created_at.asc&limit=${bounded}`,
+  );
+  return (rows || []).map(parseCheckpoint);
+}
+
+async function deleteConversion(name) {
+  await request('DELETE', 'conversion_jobs', { query: q({ name: `eq.${name}` }) });
+}
+
 // PostgREST has no portable GROUP BY aggregate through this thin client, so the
 // rows are summed here. Only large-path rows are fetched, which is a small set
 // even at hobby scale.
@@ -678,6 +763,8 @@ module.exports = {
   createSession, getSession, destroySession,
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
   findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
+  enqueueConversion, claimConversion, heartbeatConversion, setConversionState,
+  saveConversionCheckpoint, getConversion, dueConversions, deleteConversion,
   expiredFiles, deleteFileRows, purgeExpiredFiles,
   createAlbum, getAlbum, deleteAlbum, setAlbumMeta, albumFileNames, albumFiles,
   setAlbumFiles, addToAlbum, removeFromAlbum, albumCount, albumsByOwner,

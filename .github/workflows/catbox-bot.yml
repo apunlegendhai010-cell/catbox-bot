@@ -487,6 +487,13 @@ jobs:
           # in-process cache plus the edge cache already cover this path.
           CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
           CLOUDFLARE_CACHE_PURGE_TOKEN: ${{ secrets.CLOUDFLARE_FIREWALL_TOKEN }}
+          # Conversion work must fit inside the job's 360-minute limit. The worker
+          # stops taking new jobs with 4 minutes left, and long encodes are split
+          # into checkpointed segments so the next session resumes instead of
+          # restarting (see src/resumableEncode.js).
+          DERIVATIVE_SESSION_BUDGET_MINUTES: ${{ vars.DERIVATIVE_SESSION_BUDGET_MINUTES || '330' }}
+          DERIVATIVE_SEGMENT_SECONDS: ${{ vars.DERIVATIVE_SEGMENT_SECONDS || '120' }}
+          DERIVATIVE_CONCURRENCY: ${{ vars.DERIVATIVE_CONCURRENCY || '2' }}
           UPLOAD_MAX_PER_MIN: ${{ vars.UPLOAD_MAX_PER_MIN || '40' }}
           DISCORD_REQUEST_CONCURRENCY: ${{ vars.DISCORD_REQUEST_CONCURRENCY || '8' }}
           DISCORD_MAX_CONCURRENCY: ${{ vars.DISCORD_MAX_CONCURRENCY || '16' }}

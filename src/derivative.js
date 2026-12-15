@@ -21,7 +21,9 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
+const db = require('./dbAdapter');
 const progress = require('./derivativeProgress');
+const resumable = require('./resumableEncode');
 const path = require('path');
 const { config } = require('./config');
 const {
@@ -607,6 +609,85 @@ function moovBeforeMdat(buffer) {
   return null;
 }
 
+// Encode a long video in checkpointed segments.
+//
+// Each finished segment is uploaded as soon as it exists and recorded through
+// job.saveCheckpoint, so a session that dies half way leaves real work behind:
+// the next session downloads the finished segments and encodes only the rest.
+async function encodeInSegments({ job, access, input, output, decision, probe, durationSeconds, label, onPercent }) {
+  const plan = resumable.segmentPlan(durationSeconds);
+  if (!plan.length) return transcodeVideo(input, output, job.size, probe, decision, onPercent);
+
+  const done = new Set((job.checkpoint && Array.isArray(job.checkpoint.parts) ? job.checkpoint.parts : [])
+    .map(part => Number(part && part.index))
+    .filter(Number.isFinite));
+  const dir = await resumable.makeWorkDir();
+  try {
+    // Same encoder arguments as a single pass; only the window changes, which is
+    // what makes the parts concatenate cleanly.
+    const baseArgs = buildFfmpegArgs('video', input, output, {
+      encoder: 'libx264',
+      copyAudio: Boolean(probe && probe.audioCodecs && probe.audioCodecs.every(c => c === 'aac' || c === 'mp3')),
+      audio: decision.audio,
+      preset: decision.preset,
+      crf: String(decision.crf),
+      maxrateKbps: decision.maxrateKbps,
+      tonemap: decision.tonemap,
+      fps: probe && probe.fps,
+    });
+
+    const parts = [];
+    for (const window of plan) {
+      const local = resumable.localPartPath(dir, window.index);
+      const key = resumable.segmentKey(label, window.index);
+      if (done.has(window.index)) {
+        // Resumed: the bytes are already in storage, fetch them back for the
+        // concat step.
+        const stored = (job.checkpoint.parts || []).find(part => Number(part.index) === window.index);
+        try {
+          await access.fetchObject(stored, local);
+        } catch { /* fall through: re-encode this window */ }
+        if (fs.existsSync(local) && fs.statSync(local).size > 0) {
+          parts.push({ index: window.index, key: stored && stored.key || key, size: fs.statSync(local).size, local });
+          continue;
+        }
+      }
+      const args = resumable.segmentArgs(input, local, window.start, window.length, baseArgs);
+      await runFfmpegArgs(args, attemptBudgetMs(job.size, 9000, 5 * MINUTE, 60 * MINUTE), {
+        onOutTime: seconds => {
+          if (typeof onPercent === 'function' && window.length > 0) {
+            const within = Math.min(1, seconds / window.length);
+            onPercent(((window.index + within) / plan.length) * 100);
+          }
+        },
+      });
+      const size = (await fsp.stat(local)).size;
+      const stored = await job.putObject(key, 'video/mp2t', local);
+      parts.push({ index: window.index, key: stored && stored.key || key, url: stored && stored.url, size });
+      // Durable before the next window starts: this is the resume point.
+      if (typeof job.saveCheckpoint === 'function') {
+        await job.saveCheckpoint({ parts: parts.map(({ local: _local, ...rest }) => rest), complete: false });
+      }
+    }
+
+    const listPath = path.join(dir, 'parts.txt');
+    await fsp.writeFile(listPath, resumable.concatList(parts.map(part => part.local)));
+    await runFfmpegArgs(resumable.concatArgs(listPath, output), attemptBudgetMs(job.size, 2000, 2 * MINUTE, 20 * MINUTE));
+    if (typeof job.saveCheckpoint === 'function') {
+      await job.saveCheckpoint({ parts: parts.map(({ local: _local, ...rest }) => rest), complete: true });
+    }
+    // The segments are scratch space now; the concatenated file is the result.
+    if (typeof job.removeObject === 'function') {
+      for (const part of parts) {
+        try { await job.removeObject(part); } catch { /* best-effort cleanup */ }
+      }
+    }
+    return 'libx264';
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 // Where the bytes come from and where the derivative goes. The bucket path
 // passes an `account` and gets the S3-style helpers below; a file on the
 // Discord path passes its own three functions, so a 12 MB .mkv converts exactly
@@ -617,6 +698,7 @@ function jobAccess(job) {
     return {
       readHead: job.readHead || (() => readSourceHead(account, key)),
       fetchSource: job.fetchSource,
+      fetchObject: job.fetchObject || (async (entry, dest) => download(account, (entry && entry.key) || key, dest)),
       putObject: job.putObject,
     };
   }
@@ -736,9 +818,22 @@ async function deriveOnce(job) {
     }
 
     progress.set(label, { phase: decision.mode === 'remux' ? 'remux' : 'encode', percent: 0, mode: decision.mode });
-    const mode = await transcodeVideo(input, output, inputBytes, probe, decision, percent => {
-      progress.set(label, { phase: decision.mode === 'remux' ? 'remux' : 'encode', percent });
-    });
+    const durationSeconds = Number(probe && probe.duration) || 0;
+    // A long re-encode is split into checkpointed segments so a session that
+    // ends mid-way does not throw the work away (see resumableEncode.js).
+    const useSegments = Boolean(
+      job.checkpoint !== undefined
+      && resumable.shouldSegment(decision, durationSeconds)
+      && typeof job.putObject === 'function',
+    );
+    const mode = useSegments
+      ? await encodeInSegments({
+        job, access, input, output, decision, probe, durationSeconds, label,
+        onPercent: percent => progress.set(label, { phase: 'encode', percent }),
+      })
+      : await transcodeVideo(input, output, inputBytes, probe, decision, percent => {
+        progress.set(label, { phase: decision.mode === 'remux' ? 'remux' : 'encode', percent });
+      });
     const outputBytes = (await fsp.stat(output)).size;
 
     // Never replace something that already works with something that is not
@@ -805,6 +900,25 @@ async function deriveOnce(job) {
 // answer (pool_size x threads_per_ffmpeg <= cores), and it is what keeps
 // throughput up without the thrashing that unbounded parallelism causes:
 // every ffmpeg defaults to -threads 0, so N of them each claim every core.
+// A session is not permanent: the runner is killed at its timeout, and a
+// cancelled run gets seconds. Starting an encode that cannot finish throws the
+// work away, so near the end of the budget new jobs wait for the next session
+// (their durable row is still there, so nothing is lost).
+const SESSION_STARTED_AT = Date.now();
+function sessionBudgetMs() {
+  const minutes = Number(process.env.DERIVATIVE_SESSION_BUDGET_MINUTES);
+  const effective = Number.isFinite(minutes) && minutes > 1 ? minutes : 330;
+  return effective * 60 * 1000;
+}
+function sessionRemainingMs() {
+  return sessionBudgetMs() - (Date.now() - SESSION_STARTED_AT);
+}
+// Leave room to upload the result and to let the next session take over.
+const MIN_JOB_WINDOW_MS = 4 * 60 * 1000;
+function canStartNewWork() {
+  return sessionRemainingMs() > MIN_JOB_WINDOW_MS;
+}
+
 const mustQueue = [];   // will not play unless converted: always first
 const optQueue = [];    // already plays as delivered: a ladder or faststart
 const inFlight = new Set();
@@ -882,6 +996,33 @@ function settle(name, phase, patch = {}) {
 let deriveRunner = job => deriveOnce(job);
 
 async function runJob(job) {
+  const durableName = jobKey(job);
+  let lease = null;
+  if (durableName) {
+    try {
+      // The durable row is what makes the work survive this process: the lease
+      // is renewed while the job runs, and stops being renewed if it dies.
+      // The durable row may be written a tick after the in-memory enqueue (the
+      // adapter can be asynchronous), so a failed claim is retried once the row
+      // is visible. A row that stays claimed belongs to another worker.
+      let claimed = await db.claimConversion(durableName);
+      if (!claimed) {
+        const existing = await db.getConversion(durableName);
+        if (existing) claimed = await db.claimConversion(durableName);
+        if (existing && !claimed) {
+          progress.set(durableName, { phase: 'queued' });
+          return;
+        }
+      }
+      const row = await db.getConversion(durableName);
+      job.checkpoint = (row && row.checkpoint) || { parts: [] };
+      job.saveCheckpoint = checkpoint => db.saveConversionCheckpoint(durableName, checkpoint);
+      // The SQLite adapter is synchronous and the Supabase one is not, so every
+      // queue call goes through Promise.resolve rather than being chained.
+      lease = setInterval(() => { Promise.resolve().then(() => db.heartbeatConversion(durableName)).catch(() => {}); }, 30 * 1000);
+      if (typeof lease.unref === 'function') lease.unref();
+    } catch { /* the queue is an optimisation, not a prerequisite */ }
+  }
   try {
     const result = await deriveRunner(job);
     if (result && result.skip) {
@@ -894,6 +1035,7 @@ async function runJob(job) {
     } else if (job.onReady) {
       await job.onReady(result);
       settle(job.name || job.key, 'done', { mode: result && result.mode });
+      if (durableName) Promise.resolve().then(() => db.setConversionState(durableName, 'done')).catch(() => {});
       completedJobs += 1;
     }
   } catch (err) {
@@ -903,15 +1045,20 @@ async function runJob(job) {
     if (err.code !== 'NO_FFMPEG') {
       console.warn(`[derivative] ${job.name || job.key} failed: ${err.message}`);
       settle(job.name || job.key, 'failed', { reason: 'conversion-failed' });
+      if (durableName) Promise.resolve().then(() => db.setConversionState(durableName, 'failed', { lastError: err.message })).catch(() => {});
       try { if (job.onFail) await job.onFail(err); } catch { /* best-effort */ }
     } else {
       console.warn(`[derivative] skipped, ffmpeg unavailable: ${job.name || job.key}`);
+      if (durableName) Promise.resolve().then(() => db.setConversionState(durableName, 'pending', { lastError: 'ffmpeg unavailable' })).catch(() => {});
     }
+  } finally {
+    if (lease) clearInterval(lease);
   }
 }
 
 function pump() {
-  while ((mustQueue.length || optQueue.length) && activeJobs < encodingSlots() && hasMemoryHeadroom()) {
+  while ((mustQueue.length || optQueue.length) && activeJobs < encodingSlots()
+    && hasMemoryHeadroom() && canStartNewWork()) {
     // Convert-what-cannot-play first: an optional ladder on a file that already
     // streams must never delay a video the viewer cannot open at all.
     const job = mustQueue.length ? mustQueue.shift() : optQueue.shift();
@@ -954,8 +1101,60 @@ function enqueueDerive(job) {
   if (droppable) optQueue.push(job);
   else mustQueue.push(job);
   try { progress.set(key, { phase: 'queued' }); } catch { /* best-effort */ }
-  pump();
+  // Durable copy: if this process dies before the job finishes, the next
+  // session finds the row and resumes it (segments included). The pool starts
+  // only after the row exists, so a worker never races its own queue entry.
+  Promise.resolve()
+    .then(() => db.enqueueConversion({ name: job.name || key, plan: job.plan, size: job.size }))
+    .catch(() => {})
+    .then(() => pump());
   return true;
+}
+
+/* ---------------- resuming work left behind ---------------- */
+
+// Modules that know how to rebuild a job from a file row (the bucket path and
+// the Discord path each build their own source/sink). Registered at load time so
+// this module does not need to know about storage.
+const queuers = [];
+
+function registerQueuer(fn) {
+  if (typeof fn === 'function' && !queuers.includes(fn)) queuers.push(fn);
+}
+
+// Find work that nobody is holding and hand it back to a worker. This is the
+// whole recovery story: no signal handling, no cleanup step - a lease that is
+// not renewed is simply free again.
+async function resumePending(limit = 5) {
+  let rows = [];
+  try {
+    rows = await db.dueConversions(limit);
+  } catch {
+    return [];
+  }
+  const restarted = [];
+  for (const row of rows) {
+    let file = null;
+    try { file = await db.getFile(row.name); } catch { file = null; }
+    if (!file || file.preview_status === 'ready' || file.original_dropped) {
+      Promise.resolve().then(() => db.setConversionState(row.name, 'done')).catch(() => {});
+      continue;
+    }
+    let queued = false;
+    for (const queuer of queuers) {
+      try {
+        queued = Boolean(await queuer(file, row));
+      } catch { queued = false; }
+      if (queued) break;
+    }
+    if (!queued) {
+      Promise.resolve().then(() => db.setConversionState(row.name, 'failed', { lastError: 'no storage accepted the job' })).catch(() => {});
+      continue;
+    }
+    restarted.push(row.name);
+  }
+  if (restarted.length) console.log(`[derivative] resumed ${restarted.length} unfinished job(s): ${restarted.join(', ')}`);
+  return restarted;
 }
 
 module.exports = {
@@ -966,9 +1165,10 @@ module.exports = {
   deriveOnce,
   // Queue visibility for /api/metrics and for the capacity rules' tests.
   queueDepth, maxPending, canEnqueue, droppedCount: () => droppedForCapacity,
+  registerQueuer, resumePending,
   // Pool visibility: how many encodes are running, how many may run, and how
   // many threads each one is allowed.
-  encodingSlots, threadsPerJob,
+  encodingSlots, threadsPerJob, sessionRemainingMs,
   // Test-only hooks: swap the worker and reset the counters between cases.
   __setRunner(fn) { deriveRunner = typeof fn === 'function' ? fn : (job => deriveOnce(job)); },
   __resetPool() {

@@ -98,6 +98,19 @@ function getDb() {
     );
     CREATE INDEX IF NOT EXISTS idx_jobs_status ON upload_jobs(status);
 
+    CREATE TABLE IF NOT EXISTS conversion_jobs (
+      name          TEXT PRIMARY KEY,
+      plan          TEXT,
+      size          INTEGER NOT NULL DEFAULT 0,
+      state         TEXT NOT NULL DEFAULT 'pending',
+      lease_until   INTEGER NOT NULL DEFAULT 0,
+      attempts      INTEGER NOT NULL DEFAULT 0,
+      checkpoint    TEXT,
+      last_error    TEXT,
+      created_at    INTEGER NOT NULL,
+      updated_at    INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_conversion_state ON conversion_jobs(state, lease_until);
     CREATE TABLE IF NOT EXISTS nodes (
       node_id        TEXT PRIMARY KEY,
       hostname       TEXT NOT NULL,
@@ -787,6 +800,91 @@ function adminUpdate(table, key, value, patch) {
   return result.changes > 0;
 }
 
+/* ---------------- durable conversion queue ---------------- */
+
+// A conversion is a long job on a machine that can vanish between sessions.
+// The row is the queue: whoever holds the lease owns the work, and a lease that
+// stops being renewed (session cancelled, runner killed) is simply available
+// again to the next session. No signal handling is required for that to work.
+function enqueueConversion({ name, plan, size }) {
+  const now = Date.now();
+  getDb().prepare(`
+    INSERT INTO conversion_jobs (name, plan, size, state, lease_until, attempts, created_at, updated_at)
+    VALUES (?, ?, ?, 'pending', 0, 0, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET
+      plan = excluded.plan,
+      size = excluded.size,
+      state = CASE WHEN conversion_jobs.state = 'done' THEN conversion_jobs.state ELSE 'pending' END,
+      lease_until = 0,
+      updated_at = excluded.updated_at
+  `).run(name, JSON.stringify(plan || null), Number(size) || 0, now, now);
+}
+
+function claimConversion(name, leaseMs = 90 * 1000) {
+  const now = Date.now();
+  const result = getDb().prepare(`
+    UPDATE conversion_jobs
+       SET state = 'running', lease_until = ?, attempts = attempts + 1, updated_at = ?
+     WHERE name = ? AND (lease_until < ? OR state IN ('pending', 'interrupted'))
+  `).run(now + leaseMs, now, name, now);
+  return result.changes > 0;
+}
+
+function heartbeatConversion(name, leaseMs = 90 * 1000) {
+  const now = Date.now();
+  getDb().prepare('UPDATE conversion_jobs SET lease_until = ?, updated_at = ? WHERE name = ?')
+    .run(now + leaseMs, now, name);
+}
+
+function setConversionState(name, state, patch = {}) {
+  const now = Date.now();
+  const sets = ['state = ?', 'updated_at = ?'];
+  const values = [state, now];
+  if (patch.leaseUntil !== undefined) { sets.push('lease_until = ?'); values.push(Number(patch.leaseUntil) || 0); }
+  if (patch.checkpoint !== undefined) {
+    sets.push('checkpoint = ?');
+    values.push(patch.checkpoint === null ? null : JSON.stringify(patch.checkpoint));
+  }
+  if (patch.lastError !== undefined) { sets.push('last_error = ?'); values.push(patch.lastError ? String(patch.lastError).slice(0, 500) : null); }
+  values.push(name);
+  getDb().prepare(`UPDATE conversion_jobs SET ${sets.join(', ')} WHERE name = ?`).run(...values);
+}
+
+function saveConversionCheckpoint(name, checkpoint) {
+  const now = Date.now();
+  getDb().prepare('UPDATE conversion_jobs SET checkpoint = ?, updated_at = ? WHERE name = ?')
+    .run(JSON.stringify(checkpoint || null), now, name);
+}
+
+function getConversion(name) {
+  const row = getDb().prepare('SELECT * FROM conversion_jobs WHERE name = ?').get(name);
+  if (!row) return null;
+  let checkpoint = null;
+  try { checkpoint = row.checkpoint ? JSON.parse(row.checkpoint) : null; } catch { checkpoint = null; }
+  return { ...row, checkpoint };
+}
+
+// Work nobody is holding any more: never claimed, interrupted, or leased by a
+// session that has since died.
+function dueConversions(limit = 10) {
+  const now = Date.now();
+  return getDb().prepare(`
+    SELECT * FROM conversion_jobs
+     WHERE state IN ('pending', 'interrupted')
+        OR (state = 'running' AND lease_until < ?)
+     ORDER BY created_at ASC
+     LIMIT ?
+  `).all(now, limit).map(row => {
+    let checkpoint = null;
+    try { checkpoint = row.checkpoint ? JSON.parse(row.checkpoint) : null; } catch { checkpoint = null; }
+    return { ...row, checkpoint };
+  });
+}
+
+function deleteConversion(name) {
+  getDb().prepare('DELETE FROM conversion_jobs WHERE name = ?').run(name);
+}
+
 module.exports = {
   getDb, closeDb,
   createUser, findUserByName, findUserByEmail, findUserByHash, findUserById, setUserRole, setPassword,
@@ -794,6 +892,8 @@ module.exports = {
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
   expiredFiles, deleteFileRows, purgeExpiredFiles,
   findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
+  enqueueConversion, claimConversion, heartbeatConversion, setConversionState,
+  saveConversionCheckpoint, getConversion, dueConversions, deleteConversion,
   createAlbum, getAlbum, deleteAlbum, setAlbumMeta, albumFileNames, albumFiles,
   setAlbumFiles, addToAlbum, removeFromAlbum, albumCount, albumsByOwner,
   addMessage,
