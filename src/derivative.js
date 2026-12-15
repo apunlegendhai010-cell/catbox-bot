@@ -578,6 +578,30 @@ function moovBeforeMdat(buffer) {
   return null;
 }
 
+// Where the bytes come from and where the derivative goes. The bucket path
+// passes an `account` and gets the S3-style helpers below; a file on the
+// Discord path passes its own three functions, so a 12 MB .mkv converts exactly
+// like a 700 MB one.
+function jobAccess(job) {
+  const { account, key } = job;
+  if (typeof job.fetchSource === 'function') {
+    return {
+      readHead: job.readHead || (() => readSourceHead(account, key)),
+      fetchSource: job.fetchSource,
+      putObject: job.putObject,
+    };
+  }
+  return {
+    readHead: () => readSourceHead(account, key),
+    fetchSource: dest => download(account, key, dest),
+    putObject: async (objectKey, mime, localPath) => ({
+      key: objectKey,
+      size: await uploadFile(account, objectKey, mime, localPath),
+      url: account.publicUrl(objectKey),
+    }),
+  };
+}
+
 async function deriveOnce(job) {
   const { account, key, plan } = job;
   if (!(await hasFfmpeg())) {
@@ -589,12 +613,13 @@ async function deriveOnce(job) {
     // Refuse up front, before spending an hour of CPU on it.
     return { skip: true, reason: 'too-large-to-convert' };
   }
+  const access = jobAccess(job);
   const previewKey = previewKeyFor(key, plan);
   // A playable MP4 under the skip threshold needs no work at all. Answer that
   // from the first 64 KiB instead of downloading the whole object to find out.
   let faststart = null;
   if (plan.container === 'mp4') {
-    const head = await readSourceHead(account, key).catch(() => null);
+    const head = await access.readHead().catch(() => null);
     faststart = head ? moovBeforeMdat(head) : null;
     const sourceSize = Number(job.size) || 0;
     if (faststart === true && sourceSize > 0 && sourceSize <= FASTSTART_SKIP_BYTES) {
@@ -605,16 +630,24 @@ async function deriveOnce(job) {
   try {
     const input = path.join(dir, plan.kind === 'video' ? 'source.mov' : 'source.heic');
     const output = path.join(dir, `out.${plan.previewExt}`);
-    await download(account, key, input);
+    await access.fetchSource(input);
     const { size: inputBytes } = await fsp.stat(input);
     if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
 
     if (plan.kind !== 'video') {
       await runFfmpegArgs(buildFfmpegArgs('image', input, output), attemptBudgetMs(inputBytes, 2000, 2 * MINUTE, 10 * MINUTE));
-      const previewSize = await uploadFile(account, previewKey, plan.previewMime, output);
-      const renditions = [{ height: null, key: previewKey, mime: plan.previewMime, size: previewSize, url: account.publicUrl(previewKey) }];
+      const stored = await access.putObject(previewKey, plan.previewMime, output);
+      const renditions = [{ height: null, key: stored.key || previewKey, mime: plan.previewMime, size: stored.size, url: stored.url }];
       console.log(`[derivative] ${job.name || key} via image`);
-      return { previewKey, previewMime: plan.previewMime, previewUrl: account.publicUrl(previewKey), previewSize, renditions, mode: 'image' };
+      return {
+        previewKey: stored.key || previewKey,
+        previewMime: plan.previewMime,
+        previewUrl: stored.url,
+        previewSize: stored.size,
+        renditions,
+        storage: stored.extra || null,
+        mode: 'image',
+      };
     }
 
     // One probe decides everything: remux, encode, or nothing at all.
@@ -673,10 +706,11 @@ async function deriveOnce(job) {
       return { skip: true, reason: verdict.reason };
     }
 
-    const primarySize = await uploadFile(account, previewKey, plan.previewMime, output);
+    const primary = await access.putObject(previewKey, plan.previewMime, output);
+    const primarySize = primary.size;
     const renditions = [{
       height: probe && probe.height ? probe.height : null,
-      key: previewKey, mime: plan.previewMime, size: primarySize, url: account.publicUrl(previewKey),
+      key: primary.key || previewKey, mime: plan.previewMime, size: primarySize, url: primary.url,
     }];
     // A pure container rewrite copies the video bitstream and every audio
     // track, so the "original" is now a second copy of the same streams in a
@@ -686,7 +720,7 @@ async function deriveOnce(job) {
       || probe.audioCodecs.every(c => c === 'aac' || c === 'mp3');
     const dropOriginal = mode === 'remux' && audioCopied;
     let totalSize = primarySize;
-    if (decision.ladder.length) {
+    if (decision.ladder.length && typeof job.fetchSource !== 'function') {
       try {
         for (const rendition of await buildAdditionalRenditions({
           account, job, input, inputBytes, probe, previewKey, dir, heights: decision.ladder, decision,
@@ -701,11 +735,12 @@ async function deriveOnce(job) {
     renditions.sort((a, b) => (b.height || 0) - (a.height || 0));
     console.log(`[derivative] ${job.name || key} via ${mode} (${decision.reason}, crf ${decision.crf || '-'}, ${renditions.length} rendition(s), ${Math.round(outputBytes / 1024)} KiB${dropOriginal ? ', original redundant' : ''})`);
     return {
-      previewKey,
+      previewKey: primary.key || previewKey,
       previewMime: plan.previewMime,
-      previewUrl: account.publicUrl(previewKey),
+      previewUrl: primary.url,
       previewSize: totalSize,
       renditions,
+      storage: primary.extra || null,
       mode,
       dropOriginal,
     };

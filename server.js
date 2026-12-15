@@ -739,10 +739,32 @@ function renditionUrls(req, row) {
   } catch { return []; }
 }
 
+// The name a browser should save the bytes under: the upload's own name, but
+// with the extension of whatever is actually being served (a converted .mkv is
+// an MP4, a .heic preview is a JPEG).
+function downloadNameFor(row, servedMime) {
+  const original = String((row && (row.original_name || row.name)) || 'file');
+  const base = original.replace(/\.[A-Za-z0-9]{1,8}$/, '') || 'file';
+  if (!servedMime) return original;
+  const wanted = util.extForMime(servedMime);
+  if (!wanted || wanted === 'bin') return original;
+  return `${base}.${wanted}`;
+}
+
 function sendWatchPage(req, res, row) {
   const kind = mediaKindOf(row);
   const title = escHtml(row.original_name || row.name);
   const streamUrl = `/files/${encodeURIComponent(row.name)}?stream=1&v=${mediaVersion(row)}`;
+  const version = mediaVersion(row);
+  const fileUrl = `/files/${encodeURIComponent(row.name)}`;
+  // What the viewer downloads is the bytes that play, named for what they are.
+  // The original stays available next to it when a conversion kept it.
+  const downloadHref = `${fileUrl}?stream=1&download=1&v=${version}`;
+  const originalExt = (String(row.original_name || row.name).match(/\.[A-Za-z0-9]{1,8}$/) || [''])[0];
+  const originalHref = `${fileUrl}?original=1&stream=1&download=1&v=${version}`;
+  const links = row.preview_status === 'ready' && row.preview_key && !row.original_dropped
+    ? `<a href="${downloadHref}">Download</a><a href="${originalHref}">Original${originalExt ? ` (${escHtml(originalExt.slice(1))})` : ''}</a>`
+    : `<a href="${downloadHref}">Download</a>`;
   const renditions = kind === 'video' ? renditionUrls(req, row) : [];
   const media = kind === 'video'
     ? (renditions.length > 1
@@ -775,7 +797,7 @@ figcaption nav a:hover{text-decoration:underline}
 <main>
 <figure style="margin:0">
 ${media}
-<figcaption><span class="name">${title}</span><nav><a href="/files/${encodeURIComponent(row.name)}?original=1&amp;stream=1">${row.original_dropped ? 'Download' : 'Original file'}</a><a href="/">MewPocket home</a></nav></figcaption>
+<figcaption><span class="name">${title}</span><nav>${links}<a href="/">MewPocket home</a></nav></figcaption>
 </figure>
 </main>
 <script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
@@ -886,6 +908,14 @@ async function serveFile(req, res) {
   const servedMime = (servingPreview && row.preview_mime)
     ? row.preview_mime
     : util.resolveMime(row.mime, row.original_name, row.name);
+  // A saved file must carry the extension of the bytes it holds. The URL slug
+  // keeps the name of the *original* upload, so a converted .mkv was saved as
+  // "film.mkv" while the content was an MP4 - most players and phones then show
+  // it as broken, even though the bytes are fine.
+  const savedName = downloadNameFor(row, servingPreview ? servedMime : null);
+  if (req.query.download === '1') {
+    res.setHeader('Content-Disposition', `attachment; filename="${savedName}"; filename*=UTF-8''${encodeURIComponent(savedName)}`);
+  }
 
   if (row && row.storage === 'hf') {
     if (resolved.headers) {

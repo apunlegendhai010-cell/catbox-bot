@@ -197,6 +197,22 @@ extension — Safari refuses a file whose declared type contradicts its contents
 CRF and with what bitrate ceiling, is the compression policy: see
 [compression-policy.md](compression-policy.md).
 
+**Every path, not just the big one.** Conversion used to be wired to the bucket
+only, so a 12 MB `.mkv` or `.ts` - small enough for the Discord path - was never
+queued and never played. The worker now takes its three storage operations
+(read a head, fetch the source, store the result) from the job itself, so
+`src/discordDerivative.js` queues the same conversion for a Discord-resident
+file: the preview becomes its own stored file, serving prefers it, the original
+stays behind `?original=1`, and deleting the row deletes the preview too (its
+message handle travels in `preview_renditions`).
+
+**What comes out is always MP4, never the input container.** MP4 / H.264 High /
+8-bit 4:2:0 / AAC-LC stereo 48 kHz / faststart / `avc1` / 2 s GOP. The URL slug
+keeps the name of the *original* upload, so a converted `.mkv` still lives at
+`/files/<id>.mkv` - the served `Content-Type` is `video/mp4` and a download is
+named `<original stem>.mp4`, so a saved file never claims to be a container it
+is not.
+
 **Several at once, bounded.** The queue used to be strictly sequential, so with
 two videos uploaded together the second waited for the first to finish. It is a
 fixed worker pool now, and the rule that keeps it from thrashing is

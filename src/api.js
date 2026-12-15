@@ -78,6 +78,16 @@ async function commitUpload(context, tmpPath, originalName, mime, size, expiresA
   // Prime the edge for the first viewer. Fire and forget: the upload response
   // must never wait on the CDN, and a failure only costs a log line.
   edgeWarm.warmByName(name, () => db.getFile(name)).catch(() => {});
+  // A .mkv/.ts/.avi that lands here is under the large-file threshold, which
+  // used to mean it was never converted and never played. Queue it like any
+  // other unplayable video; the worker handles the storage difference.
+  require('./discordDerivative').queueForFile({
+    name,
+    mime: finalMime,
+    originalName: sanitizeOriginalName(originalName),
+    size,
+    expires_at: expiresAt || null,
+  });
   return name;
 }
 

@@ -180,6 +180,9 @@ function getStorage() {
         // Public buckets keep the stable, cacheable URL stored at upload time.
         return row.cdn_url || account.publicUrl(row.object_key);
       }
+      // A converted preview on this path is its own stored file (see
+      // discordDerivative), so serving prefers it exactly like a bucket object.
+      if (!original && row.preview_status === 'ready' && row.preview_url) return row.preview_url;
       return discord.resolve(row);
     },
 
@@ -205,6 +208,25 @@ function getStorage() {
         return;
       }
       const result = await discord.remove(row);
+      // A converted preview on this path is a second stored file; deleting the
+      // row must not leave it behind. Its bot/channel/message ids travel in the
+      // rendition list (see discordDerivative).
+      if (row.preview_status === 'ready' && Array.isArray(row.preview_renditions)) {
+        let list = [];
+        try { list = JSON.parse(row.preview_renditions) || []; } catch { list = []; }
+        for (const entry of Array.isArray(list) ? list : []) {
+          const handle = entry && entry.storage;
+          if (!handle || !handle.message_id) continue;
+          try {
+            await discord.remove({
+              bot_id: handle.bot_id,
+              channel_id: handle.channel_id,
+              message_id: handle.message_id,
+              attachment_id: handle.attachment_id,
+            });
+          } catch { /* best-effort: the row is going away regardless */ }
+        }
+      }
       await purgeEdgeForRow(row);
       return result;
     },
