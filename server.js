@@ -27,6 +27,8 @@ const adminApi = require('./src/adminApi');
 const metadataMirror = require('./src/metadataMirror');
 const nodeRouting = require('./src/nodeRouting');
 const mediaCache = require('./src/mediaCache');
+const { mediaVersion } = require('./src/mediaVersion');
+const edgeWarm = require('./src/edgeWarm');
 const cache = require('./src/cache');
 const edgePurge = require('./src/edgePurge');
 
@@ -364,6 +366,7 @@ app.get('/api/metrics', asyncRoute(async (req, res) => {
     storage: config.discord.transport,
     cache: cache.health(),
     edgePurge: edgePurge.configured(),
+    edgeWarm: edgeWarm.enabled(),
     jobs,
     journal,
     discord: storageStats,
@@ -675,20 +678,6 @@ function isWatchPageRequest(req, row) {
   if (!String(req.headers.accept || '').includes('text/html')) return false;
   if (BOT_UA_RE.test(String(req.headers['user-agent'] || ''))) return false;
   return true;
-}
-
-// Immutable cache entries need an immutable URL. A file's bytes stay the same
-// under a name, but the *served variant* changes once the transcoder finishes:
-// the same `?stream=1` URL switches from the original QuickTime/HEIC bytes to
-// the MP4 derivative. Every cache layer here (edge rule, browser, service
-// worker) is told the response is `immutable`, so that switch would leave
-// viewers on stale bytes for up to a year.
-//
-// Versioning the URL with the object the row currently resolves to makes the
-// switch a cache miss instead: new derivative, new URL, new cache entry.
-function mediaVersion(row) {
-  const identity = `${row.preview_key || row.object_key || ''}:${row.size}:${row.preview_status || ''}`;
-  return crypto.createHash('sha1').update(identity).digest('hex').slice(0, 8);
 }
 
 // Ladder renditions with player-ready URLs (highest first), for the

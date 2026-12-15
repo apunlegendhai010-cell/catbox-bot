@@ -43,6 +43,8 @@ Optional environment variables:
 | `UPSTASH_REDIS_REST_TOKEN` | unset           | Upstash REST token                                        |
 | `REDIS_HTTP_URL`     | unset                | Redis-over-HTTPS bridge (`{cmd,args}` POST) from the self-hosted stack; used for the media metadata/resolve cache |
 | `REDIS_HTTP_TOKEN`   | service key          | Token for `REDIS_HTTP_URL` (falls back to `SUPABASE_SERVICE_ROLE_KEY`) |
+| `EDGE_WARM`          | `on`                 | Warm the edge cache right after an upload (`off` disables) |
+| `EDGE_WARM_BYTES`    | `2mb`                | Bytes primed per warmed media URL                         |
 | `NODE_UPLOAD_SECRET` | unset                | Shared secret for `/internal/files` and node `/upload`    |
 | `ADMIN_TOKEN`        | unset                | Enables token exchange for the `/admin` operator console  |
 | `ADMIN_ALLOWED_ORIGINS` | Pages + API origins | Comma-separated HTTPS origins allowed to mutate admin state |

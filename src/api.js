@@ -23,6 +23,7 @@ const { config, publicUrl } = require('./config');
 const db = require('./dbAdapter');
 const { getStorage } = require('./storage');
 const mediaCache = require('./mediaCache');
+const edgeWarm = require('./edgeWarm');
 const {
   randomName, extOf, extForMime, sanitizeOriginalName, isBlockedUpload, mimeFor,
   hashFile, limitMessage,
@@ -70,6 +71,9 @@ async function commitUpload(context, tmpPath, originalName, mime, size, expiresA
     ...stored,
   });
   await fs.promises.unlink(tmpPath).catch(() => {});
+  // Prime the edge for the first viewer. Fire and forget: the upload response
+  // must never wait on the CDN, and a failure only costs a log line.
+  edgeWarm.warmByName(name, () => db.getFile(name)).catch(() => {});
   return name;
 }
 

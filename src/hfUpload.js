@@ -19,6 +19,7 @@ const { config, publicUrl } = require('./config');
 const db = require('./dbAdapter');
 const { getStorage } = require('./storage');
 const mediaCache = require('./mediaCache');
+const edgeWarm = require('./edgeWarm');
 const { HfError, randomObjectKey } = require('./storage/hf');
 const { derivativePlan, enqueueDerive } = require('./derivative');
 const {
@@ -103,6 +104,8 @@ function register(app) {
           // The serving cache still holds the pre-derivative row: drop it so
           // the player picks up the new renditions on the next request.
           await mediaCache.invalidate(name);
+          // The version (and therefore every URL) changed: warm the new ones.
+          edgeWarm.warmByName(name, () => db.getFile(name)).catch(() => {});
         } catch (err) {
           console.error('derivative save failed:', err);
         }
@@ -422,6 +425,8 @@ function register(app) {
           row = { name };
         }
         pool.commit(payload.k);
+        // Prime the edge for the first viewer of the original bytes.
+        edgeWarm.warmByName(row.name, () => db.getFile(row.name)).catch(() => {});
         if (createdNow || !row.preview_status) {
           queueDerivative(account, payload.k, row.name, payload.m, payload.n, payload.s, payload.x || null);
         }

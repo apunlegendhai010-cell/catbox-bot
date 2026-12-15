@@ -225,6 +225,30 @@ Browser, against `https://mew-pocket.de5.net` with the network set to **offline*
 after one prefetch: `readyState 4`, `currentTime 0.9 s`, `networkState 1` (idle),
 no media error — the clip plays with no connection at all.
 
+## Warming the edge on publish — `src/edgeWarm.js`
+
+The Cache Rule makes repeat views free, but the first view of a *new* upload is
+still cold (490 ms to first frame). So the origin warms itself the moment a file
+is published: one ranged GET against its own public URL (which travels through
+Cloudflare and lands in the same cache a browser uses), reads at most
+`EDGE_WARM_BYTES` (default 2 MiB), and stops.
+
+- It warms exactly the URL a player will ask for — the versioned `streamUrl`,
+  plus `&q=<smallest>` when a ladder exists (that is what a phone opens with).
+- Skipped for files under 512 KiB, non-media, and anything expiring within
+  15 minutes.
+- At most 2 in flight, serial per file, 20 s timeout, never awaited by the upload
+  response, and `EDGE_WARM=off` disables it.
+- Wired into `commitUpload` (Discord/mock paths) and `hfUpload` (large uploads,
+  again after the derivative finishes because the version — and therefore the
+  URL — changed).
+- `/api/metrics` reports `edgeWarm`.
+
+One bug worth remembering: the SQLite adapter returns a row directly, not a
+promise, so the first version's `loadRow().catch()` threw and **every warm-up
+vanished silently**. `warmByName` now accepts either shape and logs the
+failure; a test pins the synchronous case.
+
 ## Measured on production
 
 `curl` for the first 512 KiB of a 15 MB / 720p MP4, and the browser's own
