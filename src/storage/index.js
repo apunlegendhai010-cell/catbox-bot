@@ -73,7 +73,9 @@ function getStorage() {
             : (!original && row.preview_status === 'ready' && row.preview_key ? row.preview_key : row.object_key);
           if (config.large.privateDelivery === 'proxy'
             && typeof account.signedGetRequest === 'function') {
-            return account.signedGetRequest(key, { range, method: verb });
+            // ttlSeconds: 0 tells callers this result is request-bound and must
+            // never be shared between requests.
+            return { ...account.signedGetRequest(key, { range, method: verb }), ttlSeconds: 0 };
           }
           return {
             url: account.signedGetUrl(key, {
@@ -81,6 +83,7 @@ function getStorage() {
               method: verb,
             }),
             headers: null,
+            ttlSeconds: 0,
           };
         }
       }

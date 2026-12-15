@@ -17,11 +17,32 @@
  * HTML error page.
  *
  * Routing order:
- *   1. Backend routes -> proxied to API_ORIGIN (method, headers, query and
+ *   1. Media (`/files/*`, `/i/*`) -> range-chunked edge cache (see below).
+ *   2. Backend routes -> proxied to API_ORIGIN (method, headers, query and
  *      body — including streaming uploads and Range downloads — pass through).
- *   2. Browser pages (the SPA routes Express also serves) -> /index.html
+ *   3. Browser pages (the SPA routes Express also serves) -> /index.html
  *      from the project's own static assets.
- *   3. Everything else -> served from the project's static assets.
+ *   4. Everything else -> served from the project's static assets.
+ *
+ * ---------------------------------------------------------------------------
+ * Why media has its own path
+ * ---------------------------------------------------------------------------
+ * A `<video>` element asks for bytes with `Range: bytes=0-` and gets `206
+ * Partial Content`. Cloudflare does not store 206 responses on any plan below
+ * Enterprise, so a range request is a guaranteed cache bypass: every video
+ * byte of every play crosses Worker -> tunnel -> GitHub Actions runner ->
+ * Discord/HF CDN, and the first frame waits on all of that. That is the
+ * buffering.
+ *
+ * The fix is to cache media in fixed, boundary-aligned chunks. Each chunk is
+ * fetched from the origin once, stored in the edge cache as a plain 200
+ * object, and the client's range is reassembled from those chunks. Two viewers
+ * never request identical byte ranges, but their aligned chunks always
+ * coincide — which is the only way a shared cache accumulates a hit rate.
+ *
+ * Everything here fails open: any unexpected status, missing header or thrown
+ * error falls through to the plain streaming proxy, so delivering the media
+ * always wins over caching it.
  */
 
 const API_ORIGIN = 'https://api.mew-pocket.de5.net';
@@ -42,6 +63,7 @@ const PROXY_EXACT = new Set([
 
 // Backend prefixes (JSON API, file delivery).
 const PROXY_PREFIXES = ['/api/', '/files/', '/i/'];
+const MEDIA_PREFIXES = ['/files/', '/i/'];
 
 // SPA routes: the browser pages Express serves from index.html on the API
 // origin. /user/* here is only reached after the exact .php endpoints above,
@@ -65,6 +87,40 @@ const CACHE_TTL_SECONDS = 60;
 const PROXY_RETRIES = 1;
 const RETRY_DELAY_MS = 250;
 
+/* ------------------------- media cache settings ------------------------- */
+
+// Chunk size. Aligned chunks are what let two different viewers share cache
+// entries; 4 MiB is a good balance between origin chatter and wasted bytes.
+const CHUNK_BYTES = 4 * 1024 * 1024;
+
+// Store chunks for a week. File names are immutable (new upload = new name),
+// and a takedown can be forced with a cache purge of the `media` tag.
+const MEDIA_EDGE_TTL_SECONDS = 60 * 60 * 24 * 7;
+
+// Only the byte ranges that describe *which file/quality* belong in the cache
+// key. Cache-busters like `_=`, `t=` and UTM noise would otherwise fragment
+// every viewer into its own entry.
+const KEEP_QUERY = ['stream', 'q', 'original', 'v'];
+
+// Stop chunk-caching very large originals: one streaming response can only
+// make ~50 subrequests on the free plan, and a 2 GiB file would need 500.
+// Renditions (what the player actually uses) sit far below this.
+const MAX_CHUNKED_BYTES = 160 * 1024 * 1024;
+
+// Chunks fetched ahead after the first play so seeking and the next viewer
+// start from cache. 2 chunks = 8 MiB of instant-start runway.
+const WARM_CHUNKS = 2;
+
+// Status-based TTLs for the passthrough path: whole-object caching for files
+// under the 512 MB per-object limit, short TTLs for redirects and errors.
+const MEDIA_STATUS_TTL = {
+  '200-206': MEDIA_EDGE_TTL_SECONDS,
+  '301-302': 60,
+  '304': 60,
+  '404': 10,
+  '500-599': 0,
+};
+
 // waitUntil shim: set at the start of each fetch invocation so helper
 // functions can schedule background work (cache writes) without threading
 // the execution context through every call.
@@ -74,6 +130,10 @@ function ctxWaitFor(promise) { if (_waitUntil) _waitUntil(promise.catch(() => {}
 function isProxyPath(pathname) {
   if (PROXY_EXACT.has(pathname)) return true;
   return PROXY_PREFIXES.some(prefix => pathname.startsWith(prefix));
+}
+
+function isMediaPath(pathname) {
+  return MEDIA_PREFIXES.some(prefix => pathname.startsWith(prefix));
 }
 
 function isPagePath(pathname) {
@@ -88,14 +148,92 @@ function upstreamUrl(url) {
   return upstream.toString();
 }
 
-function buildProxyInit(request, url) {
+/* ---------------------------- media helpers ----------------------------- */
+
+// The cache identity of one media object: origin + path + the params that
+// select bytes. Everything else is dropped so cache entries are shared.
+function mediaKey(url) {
+  const kept = KEEP_QUERY
+    .filter(name => url.searchParams.has(name))
+    .sort()
+    .map(name => `${name}=${url.searchParams.get(name)}`);
+  return `${url.origin}${url.pathname}${kept.length ? `?${kept.join('&')}` : ''}`;
+}
+
+// "bytes=0-", "bytes=100-199", "bytes=-500" -> { start, end } (end null = open)
+// Returns null for anything unparseable, so the caller can fall back.
+function parseRange(header) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(header || '').trim());
+  if (!match) return null;
+  const start = match[1];
+  const end = match[2];
+  if (!start && !end) return null;
+  if (!start) {
+    const suffix = Number(end);
+    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    return { start: -suffix, end: null };
+  }
+  const from = Number(start);
+  const to = end ? Number(end) : null;
+  if (!Number.isFinite(from) || (to !== null && to < from)) return null;
+  return { start: from, end: to };
+}
+
+function totalFromContentRange(value) {
+  const match = /\/(\d+)\s*$/.exec(String(value || ''));
+  return match ? Number(match[1]) : 0;
+}
+
+function chunkCacheKey(key, index) {
+  const separator = key.includes('?') ? '&' : '?';
+  return `${key}${separator}__mc=${index}`;
+}
+
+// Only metadata a player needs. Never leak storage/CDN headers.
+const MEDIA_HEADERS = [
+  'content-type',
+  'accept-ranges',
+  'etag',
+  'last-modified',
+  'cache-control',
+];
+
+function copyMediaHeaders(from, to) {
+  for (const name of MEDIA_HEADERS) {
+    const value = from.get(name);
+    if (value) to.set(name, value);
+  }
+  if (!to.has('accept-ranges')) to.set('accept-ranges', 'bytes');
+}
+
+
+function buildProxyInit(request, url, { media = false } = {}) {
   const headers = new Headers(request.headers);
   // Keep the API's absolute-URL builder correct even when PUBLIC_BASE_URL
   // is unset: with TRUST_PROXY=1 Express reads these forwarded values.
   headers.set('X-Forwarded-Host', url.host);
   headers.set('X-Forwarded-Proto', 'https');
+  if (media) {
+    // Cookies are irrelevant to file bytes and would make the response
+    // uncacheable at the edge; they also leak the session into a subrequest
+    // that talks to a public URL.
+    headers.delete('cookie');
+    headers.delete('authorization');
+    headers.delete('cf-connecting-ip');
+  }
   const init = { method: request.method, headers, redirect: 'manual' };
   if (!['GET', 'HEAD'].includes(request.method)) init.body = request.body;
+  if (media) {
+    // Force the subrequest through the zone cache even though the origin is a
+    // tunnel and the response is generated by Express. Cache Rules still
+    // apply to this URL (the rule matches the fetched URL, not the visitor's),
+    // which is where Origin Range Requests is enabled.
+    init.cf = {
+      cacheEverything: true,
+      cacheTtlByStatus: MEDIA_STATUS_TTL,
+      cacheTags: ['media'],
+    };
+  }
   return init;
 }
 
@@ -108,7 +246,7 @@ function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 // client unchanged instead of being retried and masked by a 503.
 function isRetryable(status) { return status >= 520 && status <= 539; }
 
-async function proxyWithResilience(request, url) {
+async function proxyWithResilience(request, url, { media = false } = {}) {
   const hasBody = !['GET', 'HEAD'].includes(request.method);
   // The body stream can only be consumed once, so keep a clone for the retry.
   const retryCopy = hasBody ? request.clone() : null;
@@ -118,9 +256,20 @@ async function proxyWithResilience(request, url) {
     const attemptRequest = attempt === 0 ? request : retryCopy;
     let response;
     try {
-      response = await fetch(upstreamUrl(url), buildProxyInit(attemptRequest, url));
+      response = await fetch(upstreamUrl(url), buildProxyInit(attemptRequest, url, { media }));
     } catch {
       continue; // network error: retry, then degrade
+    }
+    if (media && (response.status === 200 || response.status === 206)) {
+      // The visitor's copy should be cacheable too: this is what makes a
+      // rewind or a second play free even without the edge chunk cache.
+      const headers = new Headers(response.headers);
+      if (!headers.has('cache-control') || /no-store|private/i.test(headers.get('cache-control') || '')) {
+        headers.set('cache-control', `public, max-age=${MEDIA_EDGE_TTL_SECONDS}`);
+      }
+      if (!headers.has('accept-ranges')) headers.set('accept-ranges', 'bytes');
+      headers.set('x-mewpocket-media', response.headers.get('cf-cache-status') || 'miss');
+      return new Response(response.body, { status: response.status, headers });
     }
     if (!isRetryable(response.status)) {
       if (request.method === 'GET' && CACHEABLE_EXACT.has(url.pathname) && response.status === 200) {
@@ -151,6 +300,159 @@ async function proxyWithResilience(request, url) {
   });
 }
 
+/* -------------------------- chunked media cache ------------------------- */
+
+// One aligned chunk, from the edge cache when possible. Returns null when the
+// origin cannot satisfy the chunk (404, 416, tunnel error) so the caller can
+// fall back to a plain proxy rather than guessing.
+async function loadChunk(key, index, inflight) {
+  const cacheKey = chunkCacheKey(key, index);
+  if (inflight.has(cacheKey)) return inflight.get(cacheKey);
+
+  const promise = (async () => {
+    const hit = await caches.default.match(new Request(cacheKey)).catch(() => null);
+    if (hit) {
+      const bytes = new Uint8Array(await hit.arrayBuffer());
+      const total = Number(hit.headers.get('x-chunk-total')) || bytes.byteLength;
+      return { bytes, total, contentType: hit.headers.get('content-type') || '', cached: true };
+    }
+
+    const start = index * CHUNK_BYTES;
+    const end = start + CHUNK_BYTES - 1;
+    const origin = upstreamUrl(new URL(key));
+    let upstream;
+    try {
+      upstream = await fetch(origin, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          range: `bytes=${start}-${end}`,
+          'user-agent': 'MewPocket-edge/1.0',
+        },
+      });
+    } catch {
+      return null;
+    }
+    if (upstream.status !== 200 && upstream.status !== 206) {
+      await upstream.body?.cancel().catch(() => {});
+      return null;
+    }
+
+    const bytes = new Uint8Array(await upstream.arrayBuffer());
+    if (!bytes.byteLength) return null;
+    const total = upstream.status === 206
+      ? totalFromContentRange(upstream.headers.get('content-range'))
+      : bytes.byteLength;
+    const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+    if (!total || total > MAX_CHUNKED_BYTES) {
+      // Out of subrequest budget: serve this chunk but do not keep it.
+      return { bytes, total: total || bytes.byteLength, contentType, cached: false };
+    }
+
+    const stored = new Response(bytes, {
+      status: 200,
+      headers: {
+        'content-type': contentType,
+        'content-length': String(bytes.byteLength),
+        'cache-control': `public, max-age=${MEDIA_EDGE_TTL_SECONDS}`,
+        'x-chunk-total': String(total),
+      },
+    });
+    ctxWaitFor(caches.default.put(new Request(cacheKey), stored).catch(() => {}));
+    return { bytes, total, contentType, cached: false };
+  })();
+
+  inflight.set(cacheKey, promise);
+  return promise;
+}
+
+// Reassemble the requested slice out of aligned chunks. Every chunk is either
+// a cache hit or a single origin range fetch, and chunks are pulled lazily as
+// the player consumes the stream — so playback starts on the first chunk.
+function chunkedBody(key, start, end, inflight) {
+  let offset = start;
+  return new ReadableStream({
+    async pull(controller) {
+      if (offset > end) { controller.close(); return; }
+      const index = Math.floor(offset / CHUNK_BYTES);
+      const chunk = await loadChunk(key, index, inflight);
+      if (!chunk) { controller.error(new Error('chunk unavailable')); return; }
+      const chunkStart = index * CHUNK_BYTES;
+      const from = offset - chunkStart;
+      const to = Math.min(chunk.bytes.byteLength, end - chunkStart + 1);
+      if (to <= from) { controller.close(); return; }
+      controller.enqueue(chunk.bytes.subarray(from, to));
+      offset = chunkStart + to;
+    },
+  });
+}
+
+// Fire-and-forget warm of the chunks just after the playhead so the next seek
+// (and the next viewer at this PoP) starts from cache.
+function warmChunks(key, firstIndex, total, inflight) {
+  const last = Math.min(
+    Math.floor((total - 1) / CHUNK_BYTES),
+    firstIndex + WARM_CHUNKS,
+  );
+  for (let index = firstIndex + 1; index <= last; index++) {
+    ctxWaitFor(loadChunk(key, index, inflight).catch(() => {}));
+  }
+}
+
+async function proxyMediaChunked(request, url, key) {
+  const range = parseRange(request.headers.get('range'));
+  if (!range) return proxyWithResilience(request, url, { media: true });
+
+  const inflight = new Map();
+  const probeIndex = range.start < 0 ? 0 : Math.floor(range.start / CHUNK_BYTES);
+  const probe = await loadChunk(key, probeIndex, inflight);
+  if (!probe) return proxyWithResilience(request, url, { media: true });
+
+  const total = probe.total;
+  if (!total || total > MAX_CHUNKED_BYTES) return proxyWithResilience(request, url, { media: true });
+
+  const start = range.start < 0 ? Math.max(0, total + range.start) : range.start;
+  const end = range.end === null ? total - 1 : Math.min(range.end, total - 1);
+  if (start >= total || start > end) {
+    return new Response(null, {
+      status: 416,
+      headers: { 'content-range': `bytes */${total}`, 'accept-ranges': 'bytes' },
+    });
+  }
+
+  const headers = new Headers();
+  headers.set('content-type', probe.contentType || 'application/octet-stream');
+  headers.set('accept-ranges', 'bytes');
+  headers.set('content-range', `bytes ${start}-${end}/${total}`);
+  headers.set('content-length', String(end - start + 1));
+  headers.set('cache-control', `public, max-age=${MEDIA_EDGE_TTL_SECONDS}`);
+  headers.set('x-mewpocket-media', probe.cached ? 'chunk-hit' : 'chunk-miss');
+
+  warmChunks(key, probeIndex, total, inflight);
+
+  if (start === 0 && end === total - 1 && probe.bytes.byteLength === total) {
+    return new Response(probe.bytes, { status: 206, headers });
+  }
+  return new Response(chunkedBody(key, start, end, inflight), { status: 206, headers });
+}
+
+// Entry point for `/files/*` and `/i/*`.
+async function proxyMedia(request, url) {
+  if (!['GET', 'HEAD'].includes(request.method)) return proxyWithResilience(request, url, { media: true });
+  const key = mediaKey(url);
+  if (request.method === 'HEAD' || !/^bytes=/i.test(request.headers.get('range') || '')) {
+    // No range: the plain proxy is right, and Cloudflare can store the whole
+    // object itself when it is under the per-object cache limit.
+    return proxyWithResilience(request, url, { media: true });
+  }
+  try {
+    return await proxyMediaChunked(request, url, key);
+  } catch {
+    // Never let the cache layer be the reason a video will not play.
+    return proxyWithResilience(request, url, { media: true });
+  }
+}
+
 // Cache a successful /api/config at the edge under the incoming request URL
 // (the same key cache.match uses during degradation). response.clone() tees
 // the stream so the client-facing response keeps its body. Fire and forget:
@@ -174,6 +476,12 @@ export default {
     _waitUntil = ctx && ctx.waitUntil ? ctx.waitUntil.bind(ctx) : null;
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    // Media first: bytes are the whole point of the site and they must not
+    // wait on the generic proxy path.
+    if (isMediaPath(path) && env.MEDIA_EDGE_CACHE !== 'off') {
+      return proxyMedia(request, url);
+    }
 
     if (isProxyPath(path)) {
       // /api/config is public, identical for everyone and already cached for
@@ -202,9 +510,9 @@ export default {
     if (asset.status !== 404 || !['GET', 'HEAD'].includes(request.method)) return asset;
 
     // SPA fallback: unknown browser routes render the app shell, exactly like
-    // the Pages project did. This lives here rather than in `not_found_handling`
-    // so that plain asset requests are served straight from the asset layer
-    // and never spend Workers request quota.
+    // the Pages project did. This lives here rather than in
+    // `not_found_handling` so that plain asset requests go straight from the
+    // asset layer and never spend Workers request quota.
     const shell = await env.ASSETS.fetch(new URL('/index.html', url.origin));
     if (shell.status !== 200) return asset;
     return new Response(request.method === 'HEAD' ? null : shell.body, {

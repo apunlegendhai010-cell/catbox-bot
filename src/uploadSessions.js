@@ -86,7 +86,9 @@ async function dedupeUrl(sha256, ownerHash, req, size, expiresAt) {
   // could expire underneath the returned link.
   if (Number(file.size) !== Number(size)) return null;
   if (!expiresAt && file.expires_at) return null;
-  if (expiresAt && file.expires_at && Number(file.expires_at) < expiresAt) return null;
+  // A temporary request must never be answered with a permanent file, nor
+  // with one that expires sooner than requested.
+  if (expiresAt && (!file.expires_at || Number(file.expires_at) < expiresAt)) return null;
   return { url: publicUrl(req, `/files/${file.name}`), name: file.name };
 }
 
@@ -121,6 +123,15 @@ function register(app, { enqueue }) {
     return config.litterboxTimes[key] ? Date.now() + config.litterboxTimes[key] : null;
   }
 
+  // An unrecognized expiry must be rejected, not silently treated as
+  // permanent (expiresAtFrom returns null for both absent and invalid).
+  function timeProblem(body) {
+    if (body && body.time && !config.litterboxTimes[String(body.time)]) {
+      return 'That expiry is not valid. Use 1h, 12h, 24h or 72h.';
+    }
+    return null;
+  }
+
   function newSession(body, req, extras = {}) {
     return {
       id: crypto.randomBytes(16).toString('hex'),
@@ -147,6 +158,8 @@ function register(app, { enqueue }) {
   // upload: the 201 response then carries `url` and no chunks are needed.
   app.post('/api/uploads', jsonBody, asyncRoute(async (req, res) => {
     const payload = newSession(req.body || {}, req);
+    const badTime = timeProblem(req.body);
+    if (badTime) return res.status(400).type('text/plain').send(badTime);
     const problem = validateFile(payload);
     if (problem) return res.status(problemStatus(problem)).type('text/plain').send(problem);
     const hit = await dedupeUrl(payload.h, payload.o, req, payload.s, payload.x);
@@ -175,6 +188,8 @@ function register(app, { enqueue }) {
     const ids = [];
     for (let i = 0; i < list.length; i++) {
       const payload = newSession(list[i] || {}, req, { b: batchId, i });
+      const badTime = timeProblem(list[i]);
+      if (badTime) return res.status(400).type('text/plain').send(`File ${i + 1}: ${badTime}`);
       const problem = validateFile(payload);
       if (problem) return res.status(problemStatus(problem)).type('text/plain').send(`File ${i + 1}: ${problem}`);
       const hit = await dedupeUrl(payload.h, payload.o, req, payload.s, payload.x);

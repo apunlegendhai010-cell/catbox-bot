@@ -527,7 +527,9 @@
         const sha256 = await sha256File(file);
         const existing = findSession(file);
         const { session, job } = await chunkedUpload(file, {
-          userhash, time, sha256, signal, onProgress, session: existing,
+          // Temporary (timed) small uploads stay ownerless; large files in
+          // the same batch still use the account hash above.
+          userhash: time ? null : userhash, time, sha256, signal, onProgress, session: existing,
         });
         if (session.url) { clearSession(file); return session.url; } // server deduped it
         saveSession(file, session);
@@ -896,12 +898,43 @@
       } catch { /* keep native controls */ }
     });
   }
+  // ------------------------- media warm-up -----------------------------
+  // The edge Worker caches chunks for everyone; the service worker caches the
+  // whole file for this browser. Both start before the click: hovering or
+  // focusing a play control is a strong enough signal to begin fetching, so
+  // the play itself finds bytes already in flight (or on disk).
+  const prefetchedMedia = new Set();
+  function prefetchMedia(url) {
+    if (!url || prefetchedMedia.has(url)) return;
+    prefetchedMedia.add(url);
+    try {
+      if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.controller.postMessage({ type: 'mewpocket-prefetch', url });
+      }
+    } catch { /* prefetch is optional */ }
+  }
+  function registerMediaWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    try { navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {}); } catch { /* unsupported */ }
+  }
+  registerMediaWorker();
+  ['pointerover', 'focusin', 'touchstart'].forEach(type => {
+    document.addEventListener(type, event => {
+      const target = event.target && event.target.closest && event.target.closest('[data-play], video');
+      if (!target) return;
+      const source = target.tagName === 'VIDEO'
+        ? (target.getAttribute('src') || target.querySelector('source')?.getAttribute('src'))
+        : target.getAttribute('data-play');
+      prefetchMedia(source);
+    }, { passive: true });
+  });
+
   let mediaModalState = null;
   function openMediaPlayer(url, title, opener, file) {
     closeMediaPlayer();
     const wrap = document.createElement('div');
     wrap.className = 'media-modal';
-    wrap.innerHTML = `<div class="media-modal-backdrop" data-close></div><figure class="media-modal-box" role="dialog" aria-modal="true" aria-label="${esc(title || 'Video player')}">${Array.isArray(file?.renditions) && file.renditions.length > 1 ? `<video class="plyr-player" controls playsinline preload="metadata">${file.renditions.map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="plyr-player" controls playsinline preload="metadata" src="${esc(url)}"></video>`}<figcaption><span>${esc(title || '')}</span><button type="button" class="icon-button" data-close aria-label="Close player">${icon('x', true)}</button></figcaption></figure>`;
+    wrap.innerHTML = `<div class="media-modal-backdrop" data-close></div><figure class="media-modal-box" role="dialog" aria-modal="true" aria-label="${esc(title || 'Video player')}">${Array.isArray(file?.renditions) && file.renditions.length > 1 ? `<video class="plyr-player" controls playsinline preload="auto">${file.renditions.map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="plyr-player" controls playsinline preload="auto" src="${esc(url)}"></video>`}<figcaption><span>${esc(title || '')}</span><button type="button" class="icon-button" data-close aria-label="Close player">${icon('x', true)}</button></figcaption></figure>`;
     document.body.appendChild(wrap);
     document.body.style.overflow = 'hidden';
     const video = wrap.querySelector('video');
@@ -1442,7 +1475,7 @@
       fileName.textContent = `${files.length} files selected`;
       let queue;
       batchUploadFiles(files, {
-        userhash: !isLitterbox ? getCookie('userhash') : null,
+        userhash: getCookie('userhash'),
         time: isLitterbox ? $('#expiry').value : null,
         onQueue: q => { queue = q; },
         onUpdate: (s, i) => renderBatch(s, i, queue),

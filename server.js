@@ -26,6 +26,7 @@ const runtimeFlags = require('./src/runtimeFlags');
 const adminApi = require('./src/adminApi');
 const metadataMirror = require('./src/metadataMirror');
 const nodeRouting = require('./src/nodeRouting');
+const mediaCache = require('./src/mediaCache');
 
 const app = express();
 app.disable('x-powered-by');
@@ -686,8 +687,11 @@ function sendWatchPage(req, res, row) {
   const renditions = kind === 'video' ? renditionUrls(req, row) : [];
   const media = kind === 'video'
     ? (renditions.length > 1
-      ? `<video class="plyr-player" controls playsinline preload="metadata">${renditions.map(r => `<source src="${escHtml(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>`
-      : `<video class="plyr-player" controls playsinline preload="metadata" src="${streamUrl}"></video>`)
+      // This page exists to play one file, so ask for the bytes immediately
+      // instead of waiting for a play click: the edge chunk cache answers the
+      // first range before the user reaches the button.
+      ? `<video class="plyr-player" controls playsinline preload="auto">${renditions.map(r => `<source src="${escHtml(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>`
+      : `<video class="plyr-player" controls playsinline preload="auto" src="${streamUrl}"></video>`)
     : `<img class="watch-image" src="${streamUrl}" alt="${title}">`;
   const html = `<!doctype html>
 <html lang="en">
@@ -717,6 +721,7 @@ ${media}
 </main>
 <script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
 <script>
+if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js',{scope:'/'}).catch(function(){});}
 document.addEventListener('DOMContentLoaded',function(){
   if(!window.Plyr)return;
   document.querySelectorAll('video.plyr-player').forEach(function(v){
@@ -734,23 +739,52 @@ document.addEventListener('DOMContentLoaded',function(){
 async function serveFile(req, res) {
   const name = String(req.params.name || '');
   if (!NAME_RE.test(name)) return res.status(404).type('text/plain').send('Not found.');
-  const row = await db.getFile(name);
+  // Metadata is cached in Redis (or in-process) for a minute: a player pulls
+  // many ranges per file and each one used to cost a metadata query.
+  const row = await mediaCache.getRow(name, () => db.getFile(name));
   if (!row || (row.expires_at && row.expires_at <= Date.now())) {
+    mediaCache.invalidate(name).catch(() => {});
     return res.status(404).type('text/plain').send('This file does not exist or has been deleted.');
   }
   if (!row.cdn_url) {
+    mediaCache.invalidate(name).catch(() => {});
     return res.status(503).type('text/plain').send('This file is still being uploaded. Try again shortly.');
+  }
+
+  // File names are immutable, so this validator never goes stale for a live
+  // file. A conditional GET becomes a 304 the browser answers from its own
+  // cache instead of re-asking the origin for a body it already has.
+  const etag = `"${row.name}.${Number(row.size) || 0}.${Number(row.expires_at) || 0}"`;
+  res.setHeader('ETag', etag);
+  res.setHeader('Accept-Ranges', 'bytes');
+  if (req.method === 'GET' && !req.headers.range && req.headers['if-none-match'] === etag) {
+    res.setHeader('Cache-Control', fileCacheControl(row.expires_at));
+    return res.status(304).end();
   }
   if (req.method === 'GET' && req.query.stream !== '1' && !req.query.original && isWatchPageRequest(req, row)) {
     return sendWatchPage(req, res, row);
   }
   let resolved;
   try {
-    resolved = await getStorage().resolveRequest(row, {
-      range: req.headers.range,
-      method: req.method,
-      original: req.query.original === '1',
-      quality: req.query.q ? Number(req.query.q) : undefined,
+    // One resolution per (file, quality) instead of one per range request.
+    // Header-signed variants are request-bound and never shared (mediaCache
+    // returns those without storing them).
+    const variant = req.query.original === '1'
+      ? 'original'
+      : (req.query.q ? `q:${Number(req.query.q)}` : 'default');
+    resolved = await mediaCache.resolve(name, variant, async () => {
+      const result = await getStorage().resolveRequest(row, {
+        range: req.headers.range,
+        method: req.method,
+        original: req.query.original === '1',
+        quality: req.query.q ? Number(req.query.q) : undefined,
+      });
+      // Private/presigned results are request-bound: their ttlSeconds is 0 and
+      // mediaCache returns them without storing anything. A shareable URL gets
+      // half the presign lifetime at most, so a cached entry can never hand a
+      // browser a dead link.
+      if (result.ttlSeconds === 0) return result;
+      return { ...result, ttlSeconds: Math.min(300, Math.floor(config.large.presignTtlSeconds / 2)) };
     });
   } catch (err) {
     console.error('file resolve failed:', err);
@@ -829,7 +863,15 @@ async function proxyBytes(sourceUrl, req, res, mime, expiresAt, extraHeaders = n
   }
   if (!res.getHeader('content-type')) res.type(mime || 'application/octet-stream');
   res.setHeader('Cache-Control', cacheControl || fileCacheControl(expiresAt));
-  res.setHeader('Vary', 'Accept');
+  if (!res.getHeader('accept-ranges')) res.setHeader('Accept-Ranges', 'bytes');
+  // Only the bare /files/<name> URL can answer with either the watch page or
+  // the bytes, so only that one needs to vary on Accept. `?stream=1`, `?q=`
+  // and `?original=1` are deterministic media: no Vary means the edge cache
+  // and the browser cache can share one entry per byte range.
+  const deterministic = req.query.stream === '1'
+    || req.query.q !== undefined
+    || req.query.original === '1';
+  if (!deterministic) res.setHeader('Vary', 'Accept');
   res.status(upstream.status);
 
   if (req.method === 'HEAD' || !upstream.body) {
@@ -1001,6 +1043,7 @@ async function purgeExpired() {
     try {
       await getStorage().remove(row);
       await db.deleteFileRows([row.name]);
+      await mediaCache.invalidate(row.name).catch(() => {});
     } catch (err) {
       console.error('purge failed for', row.name, err);
     }
@@ -1058,6 +1101,11 @@ if (require.main === module) {
       }
     };
     setInterval(reapStaleNodes, config.nodeHeartbeatMs).unref();
+
+    // Expire temporary files immediately at boot instead of waiting for the
+    // first hourly tick (restarts used to leave dead links' bytes behind
+    // until the next tick).
+    purgeExpired().catch(err => console.error('initial purge sweep failed:', err));
 
     // Large-upload capacity is our own accounting: seed it from metadata rows
     // and reconcile periodically, then reclaim abandoned reservations hourly.
@@ -1138,10 +1186,35 @@ async function litterboxUrlUpload(req, res, ttl) {
   let parsed;
   try { parsed = new URL(String(req.body.url || '').trim()); } catch { return send(400, 'That does not look like an http(s) URL.'); }
   if (!['http:', 'https:'].includes(parsed.protocol)) return send(400, 'That does not look like an http(s) URL.');
+  // Same SSRF discipline as the home URL upload: validate the host and
+  // re-validate every redirect hop, so a public URL cannot bounce the
+  // fetcher into internal addresses.
+  let target = parsed;
   let response;
-  try { response = await fetch(parsed, { redirect: 'follow', signal: AbortSignal.timeout(30_000), headers: { 'user-agent': 'FileSharingService/1.0' } }); }
-  catch { return send(412, 'Could not reach that URL.'); }
-  if (!response.ok || !response.body) return send(412, 'Could not download that file.');
+  try {
+    for (let hop = 0; hop <= 5; hop++) {
+      target = await api.assertPublicUrl(target);
+      response = await fetch(target, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(30_000),
+        headers: { 'user-agent': 'FileSharingService/1.0' },
+      });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = response.headers.get('location');
+        await response.body?.cancel().catch(() => {});
+        if (!location) break;
+        target = new URL(location, target);
+        continue;
+      }
+      break;
+    }
+  } catch (err) {
+    if (err && (err.message === 'blocked-host' || err.message === 'blocked-scheme')) {
+      return send(400, 'That URL points somewhere this service cannot fetch from.');
+    }
+    return send(412, 'Could not reach that URL.');
+  }
+  if (!response || !response.ok || !response.body) return send(412, 'Could not download that file.');
   if (Number(response.headers.get('content-length') || 0) > config.maxFileSize) return send(413, util.limitMessage());
   const mime = (response.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim();
   const disposition = response.headers.get('content-disposition') || '';

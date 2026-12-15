@@ -18,6 +18,7 @@ const express = require('express');
 const { config, publicUrl } = require('./config');
 const db = require('./dbAdapter');
 const { getStorage } = require('./storage');
+const mediaCache = require('./mediaCache');
 const { HfError, randomObjectKey } = require('./storage/hf');
 const { derivativePlan, enqueueDerive } = require('./derivative');
 const {
@@ -99,12 +100,18 @@ function register(app) {
       onReady: async ({ previewKey, previewMime, previewUrl, previewSize, renditions }) => {
         try {
           await db.setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, previewRenditions: renditions, status: 'ready' });
+          // The serving cache still holds the pre-derivative row: drop it so
+          // the player picks up the new renditions on the next request.
+          await mediaCache.invalidate(name);
         } catch (err) {
           console.error('derivative save failed:', err);
         }
       },
       onFail: async () => {
-        try { await db.setFilePreview(name, { status: 'failed' }); } catch { /* best-effort */ }
+        try {
+          await db.setFilePreview(name, { status: 'failed' });
+          await mediaCache.invalidate(name);
+        } catch { /* best-effort */ }
       },
     });
     return true;
@@ -187,6 +194,9 @@ function register(app) {
       const mime = String(body.mime || 'application/octet-stream').slice(0, 120);
       if (isBlockedUpload(originalName, mime)) {
         return text(res, 403, "That file type isn't allowed here.");
+      }
+      if (body.time && !config.litterboxTimes[String(body.time)]) {
+        return text(res, 400, 'That expiry is not valid. Use 1h, 12h, 24h or 72h.');
       }
 
       const owner = await ownerOf(req);

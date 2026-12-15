@@ -22,6 +22,7 @@ const net = require('net');
 const { config, publicUrl } = require('./config');
 const db = require('./dbAdapter');
 const { getStorage } = require('./storage');
+const mediaCache = require('./mediaCache');
 const {
   randomName, extOf, extForMime, sanitizeOriginalName, isBlockedUpload, mimeFor,
   hashFile, limitMessage,
@@ -309,7 +310,12 @@ async function handleDeleteFiles(req, res) {
       console.error('discord delete failed:', err);
       continue;
     }
-    if (await db.deleteFilesOwnedBy([name], userhash)) removed++;
+    if (await db.deleteFilesOwnedBy([name], userhash)) {
+      removed++;
+      // Drop the serving cache so a deleted file cannot be resolved from a
+      // cached row and a stale signed URL.
+      await mediaCache.invalidate(name).catch(() => {});
+    }
   }
   return text(res, 200, `Removed ${removed} file(s).`);
 }

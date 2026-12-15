@@ -1,0 +1,214 @@
+'use strict';
+
+// Edge media cache tests (workers/mew-pocket-edge).
+//
+// A <video> element asks for `Range: bytes=0-`; Cloudflare never stores a 206
+// below Enterprise, so the Worker reassembles ranges from aligned chunks it
+// caches as plain 200 objects. These tests pin that behaviour: correct
+// Content-Range/Content-Length on the first request, zero origin traffic on
+// the next one, and a passthrough whenever the origin cannot do better.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const WORKER_PATH = path.join(__dirname, '..', 'workers', 'mew-pocket-edge', 'index.js');
+
+async function loadWorker() {
+  const source = fs.readFileSync(WORKER_PATH, 'utf8');
+  const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
+  // The module is cached per URL, so append a nonce by re-encoding with a
+  // comment; that keeps each test's fresh globals (fetch/caches) effective.
+  const withNonce = `${source}\n// ${Math.random()}`;
+  return (await import(`data:text/javascript;base64,${Buffer.from(withNonce).toString('base64')}` ?? moduleUrl)).default;
+}
+
+function fakeCaches() {
+  const store = new Map();
+  return {
+    store,
+    default: {
+      async match(request) {
+        const key = typeof request === 'string' ? request : request.url;
+        const hit = store.get(key);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(request, response) {
+        const key = typeof request === 'string' ? request : request.url;
+        store.set(key, response.clone());
+      },
+      async delete(request) {
+        const key = typeof request === 'string' ? request : request.url;
+        return store.delete(key);
+      },
+    },
+  };
+}
+
+// Minimal origin: serves `bytes` for a path, honouring Range like the Express
+// media route does (206 + Content-Range, or 200 when the whole object fits).
+function originServer(files) {
+  const calls = [];
+  const fetchImpl = async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url);
+    const headers = init.headers instanceof Headers ? init.headers : new Headers(init.headers || {});
+    calls.push({ url: url.toString(), range: headers.get('range'), cookie: headers.get('cookie') });
+    const entry = files[url.pathname];
+    if (!entry) return new Response('not found', { status: 404 });
+    const file = entry.bytes;
+    const total = file.length;
+    const range = /^bytes=(\d+)-(\d*)$/.exec(headers.get('range') || '');
+    if (!range) {
+      return new Response(file, { status: 200, headers: { 'content-type': entry.type, 'accept-ranges': 'bytes', 'cache-control': 'public, max-age=31536000, immutable' } });
+    }
+    const start = Number(range[1]);
+    const end = range[2] ? Math.min(Number(range[2]), total - 1) : total - 1;
+    if (start >= total) {
+      return new Response(null, { status: 416, headers: { 'content-range': `bytes */${total}` } });
+    }
+    return new Response(file.subarray(start, end + 1), {
+      status: 206,
+      headers: {
+        'content-type': entry.type,
+        'content-range': `bytes ${start}-${end}/${total}`,
+        'content-length': String(end - start + 1),
+        'accept-ranges': 'bytes',
+      },
+    });
+  };
+  return { fetchImpl, calls };
+}
+
+function makeFile(bytes, type = 'video/mp4') {
+  const buffer = Buffer.alloc(bytes);
+  for (let i = 0; i < bytes; i += 4096) buffer[i] = i % 251;
+  return { bytes: buffer, type };
+}
+
+async function exercise({ files, request, env = {}, cache = fakeCaches() }) {
+  const { fetchImpl, calls } = originServer(files);
+  const realFetch = globalThis.fetch;
+  const realCaches = globalThis.caches;
+  globalThis.fetch = fetchImpl;
+  globalThis.caches = cache;
+  const pending = [];
+  try {
+    const worker = await loadWorker();
+    const response = await worker.fetch(request, { MEDIA_EDGE_CACHE: 'on', ASSETS: { fetch: async () => new Response('asset', { status: 200 }) }, ...env }, {
+      waitUntil: promise => pending.push(promise),
+    });
+    await Promise.allSettled(pending);
+    const body = new Uint8Array(await response.arrayBuffer());
+    return { response, body, calls, cache };
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.caches = realCaches;
+  }
+}
+
+const MIB = 1024 * 1024;
+
+test('a range request is reassembled from aligned chunks with exact headers', async () => {
+  const file = makeFile(10 * MIB);
+  const { response, body, calls } = await exercise({
+    files: { '/files/clip.mp4': file },
+    request: new Request('https://mew-pocket.de5.net/files/clip.mp4', { headers: { range: 'bytes=0-' } }),
+  });
+
+  assert.equal(response.status, 206);
+  assert.equal(body.byteLength, 10 * MIB);
+  assert.equal(response.headers.get('content-range'), `bytes 0-${10 * MIB - 1}/${10 * MIB}`);
+  assert.equal(response.headers.get('content-length'), String(10 * MIB));
+  assert.equal(response.headers.get('accept-ranges'), 'bytes');
+  assert.equal(response.headers.get('x-mewpocket-media'), 'chunk-miss');
+  // Bytes match the origin exactly, chunk boundary seams included.
+  assert.deepEqual(Buffer.from(body), file.bytes);
+  // One probe + warm chunks, never the whole file at once.
+  assert.ok(calls.length <= 4, `expected a few origin range fetches, got ${calls.length}`);
+  assert.ok(calls.every(call => call.range && call.range.startsWith('bytes=')));
+});
+
+test('a second viewer is served from the edge cache with no origin traffic', async () => {
+  const file = makeFile(9 * MIB);
+  const files = { '/files/warm.mp4': file };
+
+  const sharedCache = fakeCaches();
+  const first = await exercise({
+    files,
+    cache: sharedCache,
+    request: new Request('https://mew-pocket.de5.net/files/warm.mp4', { headers: { range: 'bytes=0-' } }),
+  });
+  assert.equal(first.response.status, 206);
+
+  // A different player, a different range, cache-busting query noise.
+  const second = await exercise({
+    files,
+    cache: sharedCache,
+    request: new Request('https://mew-pocket.de5.net/files/warm.mp4?_=1712345678&utm_source=chat', {
+      headers: { range: 'bytes=1048576-' },
+    }),
+  });
+
+  assert.equal(second.response.status, 206);
+  assert.equal(second.calls.length, 0, 'cached chunks must not touch the origin');
+  assert.equal(second.response.headers.get('x-mewpocket-media'), 'chunk-hit');
+  assert.equal(second.response.headers.get('content-range'), `bytes ${MIB}-${9 * MIB - 1}/${9 * MIB}`);
+  assert.deepEqual(Buffer.from(second.body), file.bytes.subarray(MIB));
+});
+
+test('suffix ranges resolve against the real object size', async () => {
+  const file = makeFile(6 * MIB);
+  const { response, body } = await exercise({
+    files: { '/files/tail.mp4': file },
+    request: new Request('https://mew-pocket.de5.net/files/tail.mp4', { headers: { range: 'bytes=-1024' } }),
+  });
+  assert.equal(response.status, 206);
+  assert.equal(body.byteLength, 1024);
+  assert.equal(response.headers.get('content-range'), `bytes ${6 * MIB - 1024}-${6 * MIB - 1}/${6 * MIB}`);
+  assert.deepEqual(Buffer.from(body), file.bytes.subarray(6 * MIB - 1024));
+});
+
+test('requests without a range, and HEAD, stay on the plain proxy', async () => {
+  const file = makeFile(2 * MIB);
+  for (const request of [
+    new Request('https://mew-pocket.de5.net/files/full.mp4'),
+    new Request('https://mew-pocket.de5.net/files/full.mp4', { method: 'HEAD' }),
+  ]) {
+    const { response } = await exercise({ files: { '/files/full.mp4': file }, request });
+    assert.ok([200, 206].includes(response.status));
+  }
+});
+
+test('cookies are stripped from media subrequests so responses stay cacheable', async () => {
+  const file = makeFile(1 * MIB);
+  const { calls } = await exercise({
+    files: { '/files/cookie.mp4': file },
+    request: new Request('https://mew-pocket.de5.net/files/cookie.mp4', {
+      headers: { range: 'bytes=0-', cookie: 'session=secret' },
+    }),
+  });
+  assert.ok(calls.length > 0);
+  assert.ok(calls.every(call => !call.cookie), 'no cookie may reach the origin for media');
+});
+
+test('a missing file falls back to the origin status instead of inventing bytes', async () => {
+  const { response } = await exercise({
+    files: {},
+    request: new Request('https://mew-pocket.de5.net/files/gone.mp4', { headers: { range: 'bytes=0-' } }),
+  });
+  assert.equal(response.status, 404);
+});
+
+test('MEDIA_EDGE_CACHE=off restores the plain proxy path', async () => {
+  const file = makeFile(5 * MIB);
+  const { response, calls, cache } = await exercise({
+    files: { '/files/off.mp4': file },
+    request: new Request('https://mew-pocket.de5.net/files/off.mp4', { headers: { range: 'bytes=0-' } }),
+    env: { MEDIA_EDGE_CACHE: 'off' },
+  });
+  assert.equal(response.status, 206);
+  assert.equal(cache.store.size, 0, 'no chunks stored when the cache is off');
+  // The passthrough forwards the client range verbatim.
+  assert.ok(calls.some(call => call.range === 'bytes=0-'));
+});
