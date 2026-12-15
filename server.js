@@ -27,6 +27,8 @@ const adminApi = require('./src/adminApi');
 const metadataMirror = require('./src/metadataMirror');
 const nodeRouting = require('./src/nodeRouting');
 const mediaCache = require('./src/mediaCache');
+const cache = require('./src/cache');
+const edgePurge = require('./src/edgePurge');
 
 const app = express();
 app.disable('x-powered-by');
@@ -360,6 +362,8 @@ app.get('/api/metrics', asyncRoute(async (req, res) => {
     ok: true,
     backend: db.backend || 'sqlite',
     storage: config.discord.transport,
+    cache: cache.health(),
+    edgePurge: edgePurge.configured(),
     jobs,
     journal,
     discord: storageStats,
@@ -1049,7 +1053,7 @@ async function purgeExpired() {
     try {
       await getStorage().remove(row);
       await db.deleteFileRows([row.name]);
-      await mediaCache.invalidate(row.name).catch(() => {});
+      await mediaCache.invalidate(row.name, { purge: true, row }).catch(() => {});
     } catch (err) {
       console.error('purge failed for', row.name, err);
     }

@@ -77,6 +77,50 @@ test('a Redis (or local) outage cannot break serving', async () => {
   assert.equal(resolved.url, 'https://cdn.example/ok.mp4');
 });
 
+test('a hot key is answered from memory, not from the bridge', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return new Response(JSON.stringify({ ok: true, result: null }), { status: 200 });
+  };
+  process.env.REDIS_HTTP_URL = 'https://bridge.invalid/functions/v1/redis-http';
+  try {
+    await cache.set('localtest:key', { warm: true }, 30); // 1 write
+    const before = calls;
+    const value = await cache.get('localtest:key');       // memory hit
+    assert.deepEqual(value, { warm: true });
+    assert.equal(calls, before, 'a hot key must not cost a bridge round trip');
+  } finally {
+    delete process.env.REDIS_HTTP_URL;
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('the breaker stops calling a dead bridge instead of queueing on it', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw new Error('bridge down'); };
+  process.env.REDIS_HTTP_URL = 'https://bridge.invalid/functions/v1/redis-http';
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    await cache.set('breakertest:a', 1, 30);  // failure 1
+    await cache.set('breakertest:b', 2, 30);  // failure 2 -> breaker opens
+    const afterOpen = calls;
+    await cache.set('breakertest:c', 3, 30);
+    await cache.get('breakertest:d');
+    assert.equal(calls, afterOpen, 'an open breaker must not touch the network');
+    const health = cache.health();
+    assert.equal(health.remoteReady, false);
+    assert.equal(health.backend, 'redis-http');
+  } finally {
+    console.warn = warn;
+    delete process.env.REDIS_HTTP_URL;
+    globalThis.fetch = realFetch;
+  }
+});
+
 /* ------------------------------ end to end ------------------------------- */
 
 let server;

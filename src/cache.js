@@ -10,6 +10,16 @@
 // When neither is configured it falls back to an in-process Map with TTLs, so
 // the code path is identical in tests and on a bare dev box.
 //
+// Two rules keep this layer from ever costing latency:
+//
+//   * Local first. A process-local copy is checked before any network call, so
+//     the second range request for a file never waits on Redis. Remote hits are
+//     mirrored locally for a few seconds.
+//   * Circuit breaker. The self-hosted Redis disappears for a minute or two
+//     whenever the Actions runner is replaced. Two consecutive transport errors
+//     open the breaker for 30 s, after which reads are local-only instead of
+//     queueing on a dead tunnel.
+//
 // Keys used by the architecture:
 //   rl:bot:{id} / rl:channel:{id}  - rate-limit counters
 //   job:{jobId}                   - async job state
@@ -18,15 +28,20 @@
 //   media:resolve:{name}:{v}      - resolved storage URL (never video bytes)
 //   media:lock:{name}:{v}         - single-flight guard for the resolve above
 //
-// Video bytes never go in Redis: Upstash/bridge round trips cost more than a
-// CDN hit, the memory is small, and the edge chunk cache in the Worker is the
-// layer that actually removes the stalls. Redis holds the metadata that keeps
-// the *origin* from re-querying Postgres and re-signing URLs on every 4 MiB
-// chunk a player pulls.
+// Video bytes never go in Redis: a bridge round trip costs more than a CDN
+// hit, the memory is small, and the edge cache (Cloudflare's own for ranged
+// requests) is the layer that removes the stalls. Redis holds the metadata that
+// keeps the origin from re-querying Postgres and re-signing URLs per chunk.
 
 const local = new Map();
 
-const BRIDGE_TIMEOUT_MS = 1500;
+const BRIDGE_TIMEOUT_MS = 800;
+const MIRROR_TTL_MS = 15000;
+const BREAKER_FAILURES = 2;
+const BREAKER_COOLDOWN_MS = 30_000;
+
+let consecutiveFailures = 0;
+let remoteDownUntil = 0;
 
 function upstash() {
   return Boolean(process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN);
@@ -38,6 +53,22 @@ function bridge() {
 
 function configured() {
   return upstash() || bridge();
+}
+
+function remoteReady() {
+  return configured() && Date.now() >= remoteDownUntil;
+}
+
+function noteRemote(ok) {
+  if (ok) {
+    consecutiveFailures = 0;
+    remoteDownUntil = 0;
+    return;
+  }
+  consecutiveFailures += 1;
+  if (consecutiveFailures >= BREAKER_FAILURES) {
+    remoteDownUntil = Date.now() + BREAKER_COOLDOWN_MS;
+  }
 }
 
 // Upstash takes a bare command array: ["SET", "key", "value", "EX", "60"].
@@ -56,7 +87,7 @@ async function upstashCommand(command) {
 }
 
 // The Supabase-Actions bridge takes {cmd, args} and answers {result} (or
-// {value} / a bare string depending on the function build). Accept all three
+// {value}, or a bare string depending on the function build). Accept all three
 // so a bridge upgrade cannot silently disable caching.
 async function bridgeCommand(command) {
   const token = process.env.REDIS_HTTP_TOKEN || process.env.SUPABASE_SERVICE_ROLE_KEY || '';
@@ -84,78 +115,106 @@ function command(args) {
   return upstash() ? upstashCommand(args) : bridgeCommand(args);
 }
 
+function decode(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') {
+    try { return JSON.parse(value); } catch { return value; }
+  }
+  return value;
+}
+
 function cleanLocal(key) {
   const entry = local.get(key);
-  if (entry && entry.expiresAt <= Date.now()) { local.delete(key); return null; }
-  return entry ? entry.value : null;
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) { local.delete(key); return null; }
+  return entry.value;
+}
+
+function mirror(key, value) {
+  local.set(key, { value, expiresAt: Date.now() + MIRROR_TTL_MS });
 }
 
 async function get(key) {
-  if (configured()) {
-    try {
-      const value = await command(['GET', key]);
-      if (value === null || value === undefined) return null;
-      if (typeof value === 'string') {
-        try { return JSON.parse(value); } catch { return value; }
-      }
-      return value;
-    } catch {
-      // A cache read must never break a request: fall through to local.
-      return cleanLocal(key);
-    }
+  // Local first: the hot path for a player pulling many ranges out of one file.
+  const cached = cleanLocal(key);
+  if (cached !== null) return cached;
+  if (!remoteReady()) return null;
+  try {
+    const value = decode(await command(['GET', key]));
+    noteRemote(true);
+    if (value !== null) mirror(key, value);
+    return value;
+  } catch {
+    noteRemote(false);
+    return null;
   }
-  return cleanLocal(key);
 }
 
 async function set(key, value, ttlSeconds = 0) {
-  const serialized = JSON.stringify(value);
-  if (configured()) {
-    try {
-      if (ttlSeconds > 0) await command(['SET', key, serialized, 'EX', String(Math.ceil(ttlSeconds))]);
-      else await command(['SET', key, serialized]);
-      return value;
-    } catch {
-      // Best effort: keep the local copy so this process still benefits.
-    }
+  const expiresAt = ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : Infinity;
+  local.set(key, { value, expiresAt });
+  if (!remoteReady()) return value;
+  try {
+    const serialized = JSON.stringify(value);
+    if (ttlSeconds > 0) await command(['SET', key, serialized, 'EX', String(Math.ceil(ttlSeconds))]);
+    else await command(['SET', key, serialized]);
+    noteRemote(true);
+  } catch {
+    // Best effort: the local copy above still serves this process.
+    noteRemote(false);
   }
-  local.set(key, { value, expiresAt: Date.now() + (ttlSeconds > 0 ? ttlSeconds * 1000 : Infinity) });
   return value;
 }
 
 async function del(key) {
-  if (configured()) {
-    try { await command(['DEL', key]); } catch { /* best effort */ }
-  }
   local.delete(key);
+  if (!remoteReady()) return;
+  try {
+    await command(['DEL', key]);
+    noteRemote(true);
+  } catch {
+    noteRemote(false);
+  }
 }
 
 // Cross-process single-flight guard. Returns true when this caller owns the
 // lock. Without Redis this is always true, and the local in-flight map in
 // src/mediaCache.js already collapses concurrent resolves in this process.
 async function lock(key, ttlSeconds = 10) {
-  if (configured()) {
-    try {
-      const result = await command(['SET', key, '1', 'NX', 'EX', String(Math.ceil(ttlSeconds))]);
-      return result === 'OK';
-    } catch {
-      return true;
-    }
+  if (!remoteReady()) return true;
+  try {
+    const result = await command(['SET', key, '1', 'NX', 'EX', String(Math.ceil(ttlSeconds))]);
+    noteRemote(true);
+    return result === 'OK';
+  } catch {
+    // A broken lock service must not block a serve: take the lock locally.
+    noteRemote(false);
+    return true;
   }
-  return true;
 }
 
 async function unlock(key) {
-  if (!configured()) return;
-  try { await command(['DEL', key]); } catch { /* best effort */ }
+  if (!remoteReady()) return;
+  try {
+    await command(['DEL', key]);
+    noteRemote(true);
+  } catch {
+    noteRemote(false);
+  }
 }
 
 // Fixed-window counter. Returns the new count. Bots/channels also read Discord's
 // X-RateLimit headers; this is a coarse secondary guard.
 async function incr(key, windowSeconds = 1) {
-  if (configured()) {
-    const count = await command(['INCR', key]);
-    if (count === 1) await command(['EXPIRE', key, String(windowSeconds)]);
-    return Number(count);
+  if (remoteReady()) {
+    try {
+      const count = await command(['INCR', key]);
+      if (count === 1) await command(['EXPIRE', key, String(windowSeconds)]);
+      noteRemote(true);
+      return Number(count);
+    } catch {
+      noteRemote(false);
+    }
   }
   const now = Date.now();
   const entry = local.get(key);
@@ -173,4 +232,10 @@ function backend() {
   return 'memory';
 }
 
-module.exports = { get, set, del, incr, lock, unlock, configured, backend };
+// Exposed for /api/metrics: operators need to see whether the shared cache is
+// actually carrying traffic or the breaker is holding it open.
+function health() {
+  return { backend: backend(), remoteReady: remoteReady(), failures: consecutiveFailures };
+}
+
+module.exports = { get, set, del, incr, lock, unlock, configured, backend, health };

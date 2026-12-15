@@ -28,39 +28,27 @@ front and the first frame does not need the tail of the file.
 
 ## The four layers now in place
 
-### 1. Edge chunk cache — `workers/mew-pocket-edge/index.js`
+### 1. Edge cache for ranged requests — Cloudflare Cache Rule (live)
 
-Cloudflare will not store a `206`, but it happily stores a `200`. The Worker
-therefore caches media in fixed, boundary-aligned 4 MiB chunks:
+`mew-pocket.de5.net` is a proxied CNAME to the `catbox-api` tunnel, and there is
+**no Worker route** on the zone, so the zone CDN is the edge layer. A Cache Rule
+for `/files/*` and `/i/*` with **Origin Range Requests: On** is what makes a
+`206` cacheable — the missing piece described above. Verified in production:
 
-- one origin range fetch per chunk, stored in `caches.default` as a plain `200`
-  with `x-chunk-total`;
-- the client's arbitrary range is reassembled from those chunks and streamed
-  lazily, so playback starts on the first chunk;
-- two viewers never request the same byte range, but their *aligned chunks*
-  always coincide — that is what accumulates a hit rate;
-- after a first play the next 2 chunks (8 MiB) are warmed in the background;
-- the cache key keeps only `stream`, `q`, `original`, `v`, so cache-busters
-  (`_=`, `utm_*`) do not fragment entries;
-- cookies and `authorization` are stripped from media subrequests, otherwise
-  the response is uncacheable;
-- the subrequest uses `cf.cacheEverything` with status TTLs, which is also what
-  lets zone Cache Rules (including Origin Range Requests) apply.
+```
+request 1  Range: bytes=0-          206  cf-cache-status: MISS
+request 2  Range: bytes=0-          206  cf-cache-status: HIT   (Age: 0)
+request 3  Range: bytes=20480-40959 206  cf-cache-status: HIT   (mid-file seek)
+```
 
-Everything fails open: unknown status, missing `Content-Range`, an origin that
-ignores `Range` (see below), or any thrown error falls back to the plain
-streaming proxy. Delivering bytes always wins over caching them.
+TTLs follow the origin (`respect_origin`), so a permanent file caches for a year
+and a temporary one only until its expiry, and `private`/`no-store` responses
+are never stored.
 
-Hard limits, deliberately:
-
-- `MAX_CHUNKED_BYTES = 160 MiB`. One response can make ~50 subrequests on the
-  free plan; a 2 GiB file would need 500. Larger originals keep the old direct
-  streaming path. Renditions — what the player actually uses — sit far below it.
-- An origin that answers `200` with the whole object for a ranged request can
-  only be cached as chunk 0. Any other chunk index returns `null` and the
-  request falls through, because those bytes always start at offset 0 and
-  splicing them in as chunk N would corrupt playback.
-- `MEDIA_EDGE_CACHE=off` (Worker env var) disables the whole path instantly.
+The rule is created through the Rulesets API (see "Cloudflare setup"), and
+`workers/mew-pocket-edge/index.js` still carries a full aligned-chunk cache for
+the day the Worker is put back in the request path — it is the rollback lever,
+not the current path.
 
 ### 2. Browser cache + prefetch — `public/sw.js`, `public/app.js`
 
@@ -126,29 +114,39 @@ runner sessions harmless.
   either the watch page or the bytes). `?stream=1`, `?q=` and `?original=1` are
   deterministic media, so their cache entries are shared.
 
-## Cloudflare dashboard steps (required for layer 1 to reach the zone cache)
+## Cloudflare setup (applied)
 
-The Worker is deployed with `wrangler deploy`; the zone needs two settings. The
-Worker's compatibility date is `2026-12-12`, so the Fetch API's `cf` settings
-already take precedence over Cache Rules (`request_cf_overrides_cache_rules`,
-on by default from `2025-04-02`).
+The zone has one Cache Rule, created with the Rulesets API:
 
-1. **Caching → Cache Rules → Create rule**
-   - Expression:
-     `(http.host eq "mew-pocket.de5.net" and starts_with(http.request.uri.path, "/files/"))`
-   - Cache eligibility: **Eligible**
-   - Edge TTL: **1 month** (Override origin)
-   - Browser TTL: **1 year**
-   - **Origin Range Requests: On** — this is the setting that lets Cloudflare
-     fetch and admit partial content. GA on all plans since Oct 2026.
-   - Cache key: nothing to do. Custom cache keys (`cf.cacheKey`) are
-     Enterprise-only, so the Worker normalizes the subrequest URL itself,
-     keeping only `q`, `stream`, `original` and `v`.
-2. **Verify** with the `X-MewPocket-Media` and `CF-Cache-Status` headers (below).
+```bash
+PUT https://api.cloudflare.com/client/v4/zones/$ZONE/rulesets/phases/http_request_cache_settings/entrypoint
+{
+  "rules": [{
+    "action": "set_cache_settings",
+    "enabled": true,
+    "description": "MewPocket: edge-cache /files and /i, including ranged requests",
+    "expression": "(starts_with(http.request.uri.path, \"/files/\") or starts_with(http.request.uri.path, \"/i/\"))",
+    "action_parameters": {
+      "cache": true,
+      "edge_ttl": { "mode": "respect_origin" },
+      "browser_ttl": { "mode": "respect_origin" },
+      "origin_range_requests": { "mode": "on" }
+    }
+  }]
+}
+```
 
-Note: the Cloudflare CDN still caps a single cached object at 512 MB
-(Enterprise 5 GB). Files above that only benefit from the Worker's chunk cache,
-which is why chunking exists.
+Notes:
+
+- The entrypoint endpoint rejects `name`/`kind`/`phase` fields (`invalid JSON:
+  unknown field "kind"`); send `{"rules": [...]}` only.
+- Custom cache keys (`cf.cacheKey`) are Enterprise-only, so the Worker (when in
+  path) normalizes the subrequest URL itself, and on the zone the rule keeps the
+  full query string — `?q=720` and `?stream=1` therefore cache separately, which
+  is what we want per rendition.
+- Cloudflare's per-object cache limit is 512 MB (Enterprise 5 GB). Larger
+  originals only benefit from the Worker chunk cache.
+- The delete paths purge by URL (see "Purging").
 
 ## Verifying
 
@@ -178,24 +176,38 @@ npm test                              # full suite
 
 ## Purging
 
-Chunk entries carry the cache tag `media` and a 7 day TTL. To force a refresh
-after a takedown:
+A delete purges automatically. `src/edgePurge.js` builds every cached URL for
+the file (`/files/<name>`, `?stream=1`, and one `?stream=1&q=<height>` per
+rendition) and calls `purge_cache` from the same paths that delete the metadata
+(`src/api.js`, `src/adminApi.js`, the hourly expiry sweep). It is fire-and-forget
+and best effort: a failed purge logs a warning and never blocks the delete.
+
+Configuration for the control plane (already wired in `catbox-bot.yml`):
+
+| variable | value |
+| --- | --- |
+| `CLOUDFLARE_ZONE_ID` | repository variable (already used by the firewall step) |
+| `CLOUDFLARE_CACHE_PURGE_TOKEN` | the `CLOUDFLARE_FIREWALL_TOKEN` secret — it carries Zone → Cache Purge |
+
+Manual purge of everything media:
 
 ```bash
-curl -X POST "https://api.cloudflare.com/client/v4/zones/$CLOUDFLARE_ZONE_ID/purge_cache" \
-  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-  -H 'Content-Type: application/json' \
-  --data '{"tags":["media"]}'
+curl -X POST "https://api.cloudflare.com/client/v4/zones/$CLOUDFLARE_ZONE_ID/purge_cache"   -H "Authorization: Bearer $CLOUDFLARE_FIREWALL_TOKEN"   -H 'Content-Type: application/json'   --data '{"files":["https://mew-pocket.de5.net/files/<name>?stream=1"]}'
 ```
-
-A user-initiated delete already invalidates the origin metadata immediately; the
-edge chunk cache is the only layer that needs the purge.
 
 ## Deliberately not done
 
 - **Video bytes in Redis.** A Redis round trip (REST or the HTTPS bridge) is
-  slower than a CDN hit, the memory is small, and the edge chunk cache is the
-  layer that actually removes the stall. Redis holds metadata only.
+  slower than a CDN hit, the memory is small, and the edge cache is the layer
+  that actually removes the stall. Redis holds metadata only.
+- **Redis for the media metadata on the self-hosted stack.** Measured on the
+  live bridge (`https://supabase.mew-pocket.de5.net/functions/v1/redis-http`):
+  `SET` ~0.86–1.02 s, `GET` ~0.82–0.94 s per operation. That is slower than the
+  Postgres lookup it would replace, so `REDIS_HTTP_URL` is deliberately not set
+  for the control plane; the in-process cache in `src/mediaCache.js` covers the
+  hot path (local-first, circuit breaker, single-flight). Point
+  `UPSTASH_REDIS_REST_URL` at Upstash instead if a shared metadata cache is
+  wanted — `src/cache.js` uses whichever is configured.
 - **HLS/CMAF segmentation.** It is the next step if a single file needs to
   exceed `MAX_CHUNKED_BYTES` (160 MiB) or if adaptive bitrate for very uneven
   mobile connections becomes a requirement. It means re-encoding the ladder into

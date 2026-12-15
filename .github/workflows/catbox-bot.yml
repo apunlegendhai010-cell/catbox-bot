@@ -478,6 +478,15 @@ jobs:
           ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
           TURNSTILE_SECRET_KEY: ${{ secrets.TURNSTILE_SECRET_KEY }}
           MAX_FILE_SIZE: 20mb
+          # Edge cache maintenance. The zone id is already a repository variable;
+          # the firewall token carries Zone -> Cache Purge, so a deleted file
+          # stops streaming from the CDN immediately instead of at TTL expiry.
+          # REDIS_HTTP_URL is deliberately NOT set for the media metadata cache:
+          # a measured round trip through the Supabase-Actions bridge is ~0.9 s,
+          # which is slower than the metadata query it would replace. The
+          # in-process cache plus the edge cache already cover this path.
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+          CLOUDFLARE_CACHE_PURGE_TOKEN: ${{ secrets.CLOUDFLARE_FIREWALL_TOKEN }}
           UPLOAD_MAX_PER_MIN: ${{ vars.UPLOAD_MAX_PER_MIN || '40' }}
           DISCORD_REQUEST_CONCURRENCY: ${{ vars.DISCORD_REQUEST_CONCURRENCY || '8' }}
           DISCORD_MAX_CONCURRENCY: ${{ vars.DISCORD_MAX_CONCURRENCY || '16' }}

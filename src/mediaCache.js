@@ -19,6 +19,7 @@
 // processes of a node fleet.
 
 const cache = require('./cache');
+const edgePurge = require('./edgePurge');
 
 const ROW_TTL_SECONDS = 60;
 const RESOLVE_TTL_SECONDS = 300;
@@ -121,13 +122,23 @@ async function resolve(name, variant, resolver) {
   }
 }
 
-// Called on delete, expiry purge and re-upload of a name so a stale row can
+// Called on delete, expiry purge and derivative completion so a stale row can
 // never outlive the file it points at.
-async function invalidate(name) {
+//
+// `purge: true` additionally drops the edge copies. It is opt-in because some
+// callers invalidate speculatively (a 404 on a still-uploading file), and a
+// purge there would be wasted API calls. Delete paths pass the row so the
+// rendition URLs can be purged too.
+async function invalidate(name, { purge = false, row = null } = {}) {
   rowInflight.delete(name);
   await cache.del(`media:row:${name}`);
   for (const variant of ['default', 'original', 'q:360', 'q:720', 'q:1080', 'q:1440', 'q:2160']) {
     await cache.del(resolveKey(name, variant));
+  }
+  if (purge) {
+    // Fire and forget: the metadata is already gone, and a slow purge must not
+    // hold the delete response open.
+    edgePurge.purgeFile(name, row || {}).catch(() => {});
   }
 }
 

@@ -122,7 +122,7 @@ async function purgeFiles(names) {
       continue;
     }
     if (!row) {
-      await mediaCache.invalidate(name).catch(() => {});
+      await mediaCache.invalidate(name, { purge: true }).catch(() => {});
       result.deleted.push(name); // already gone; treat as idempotent
       continue;
     }
@@ -136,7 +136,8 @@ async function purgeFiles(names) {
       await db.deleteFileRows([name]);
       // The serving cache must forget the row in the same breath, or the next
       // request resolves a stale signed URL and answers 502 instead of 404.
-      await mediaCache.invalidate(name).catch(() => {});
+      // The purge stops the edge from serving the bytes it just cached.
+      await mediaCache.invalidate(name, { purge: true, row }).catch(() => {});
       result.deleted.push(name);
     } catch (err) {
       result.failed.push({ name, error: `metadata: ${safeError(err)}` });

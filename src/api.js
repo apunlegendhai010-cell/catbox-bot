@@ -313,8 +313,9 @@ async function handleDeleteFiles(req, res) {
     if (await db.deleteFilesOwnedBy([name], userhash)) {
       removed++;
       // Drop the serving cache so a deleted file cannot be resolved from a
-      // cached row and a stale signed URL.
-      await mediaCache.invalidate(name).catch(() => {});
+      // cached row and a stale signed URL, and purge the edge copies so the
+      // file stops streaming from the CDN immediately.
+      await mediaCache.invalidate(name, { purge: true, row }).catch(() => {});
     }
   }
   return text(res, 200, `Removed ${removed} file(s).`);
