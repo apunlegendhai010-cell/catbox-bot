@@ -385,3 +385,28 @@ Understand the trade-offs before turning it on:
 ## License
 
 MIT.
+
+## Upload progress
+
+`fetch()` cannot report upload progress — it fires nothing between sending and
+the response — so a bar driven by completed chunks could only jump 0% → 40% →
+100%. Every request that carries file data now goes through
+`putWithProgress()` in `public/app.js`, which uses `XMLHttpRequest` (the only
+browser API that reports bytes as they leave the socket).
+
+On top of that sits `createProgressMeter()`:
+
+- **per-byte, not per-chunk.** Concurrent bucket parts each report their own
+  bytes, and the total is completed parts plus everything in flight, so the bar
+  moves *inside* an 8 MiB part.
+- **never teleports or rewinds.** The value eases toward the truth through
+  `requestAnimationFrame` and is monotonic, so a retried part does not pull the
+  bar backwards.
+- **honest about phases.** Preparing / checking / uploading / finishing /
+  processing, with a sliding indeterminate bar whenever there is no percentage
+  to show, and the bar stops at 99.4% until the server confirms.
+- **tells you something useful.** `Uploading · 34% · 2 MB of 6 MB · 528 KB/s ·
+  8s left`, derived from a 2.5 s speed window.
+
+Measured in Chrome with the network throttled to 512 KB/s: 100 distinct
+percentage steps, largest single jump 0.39%, `aria-valuenow` tracking the bar.

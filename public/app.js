@@ -131,6 +131,194 @@
   }
   const retryableStatus = status => !status || status === 408 || status === 409 || status === 429 || status >= 500;
 
+  /* ----------------------------- upload progress -----------------------------
+   * fetch() reports no upload progress at all: it fires nothing between the
+   * send and the response, so a bar driven by completed chunks can only jump
+   * 0% -> 40% -> 100%. XMLHttpRequest is the one browser API that reports
+   * bytes as they leave the socket, so every request that carries file data
+   * goes through putWithProgress().
+   */
+  function putWithProgress(url, body, { headers = null, signal, onProgress, timeoutMs = 5 * 60_000 } = {}) {
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        const aborted = new Error('Upload cancelled.');
+        aborted.name = 'AbortError';
+        reject(aborted);
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', url, true);
+      xhr.timeout = timeoutMs;
+      // The browser sets the multipart boundary itself; only explicit headers
+      // are applied.
+      if (headers) {
+        for (const [name, value] of Object.entries(headers)) {
+          try { xhr.setRequestHeader(name, value); } catch { /* forbidden header */ }
+        }
+      }
+      const cleanup = () => { if (signal) signal.removeEventListener('abort', onAbort); };
+      const onAbort = () => xhr.abort();
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      if (onProgress) {
+        xhr.upload.onprogress = event => {
+          if (event.lengthComputable) onProgress(event.loaded, event.total);
+        };
+      }
+      xhr.onload = () => {
+        cleanup();
+        const retryAfter = xhr.getResponseHeader('Retry-After');
+        resolve({
+          ok: xhr.status >= 200 && xhr.status < 300,
+          status: xhr.status,
+          text: xhr.responseText || '',
+          etag: xhr.getResponseHeader('etag') || xhr.getResponseHeader('ETag') || '',
+          // uploadError() and the retry backoff read this the same way they
+          // read a fetch Response.
+          headers: { get: name => (String(name).toLowerCase() === 'retry-after' ? retryAfter : null) },
+        });
+      };
+      xhr.onerror = () => {
+        cleanup();
+        const error = new Error('network error');
+        error.name = 'NetworkError';
+        reject(error);
+      };
+      xhr.ontimeout = () => {
+        cleanup();
+        const error = new Error('timeout');
+        error.name = 'TimeoutError';
+        reject(error);
+      };
+      xhr.onabort = () => {
+        cleanup();
+        const error = new Error('Upload cancelled.');
+        error.name = 'AbortError';
+        reject(error);
+      };
+      xhr.send(body);
+    });
+  }
+
+  // One progress bar per upload. Transports report raw byte counts (which
+  // arrive in bursts, and reset when a part is retried); this turns them into
+  // a number that only ever moves forward, eases toward the truth so the bar
+  // never teleports, and derives speed and time remaining from a short window.
+  function createProgressMeter({ track, bar, status, label = 'Uploading', setStatus } = {}) {
+    let total = 0;
+    let sent = 0;
+    let shown = 0;
+    let goal = 0;
+    let phase = 'uploading';
+    let raf = 0;
+    let painted = 0;
+    let lastText = 0;
+    const samples = [];
+
+    const writeText = text => {
+      if (typeof setStatus === 'function') setStatus(text);
+      else if (status) status.textContent = text;
+    };
+
+    function rate() {
+      if (samples.length < 2) return 0;
+      const first = samples[0];
+      const last = samples[samples.length - 1];
+      const dt = (last.t - first.t) / 1000;
+      if (dt <= 0) return 0;
+      return Math.max(0, (last.bytes - first.bytes) / dt);
+    }
+
+    function render(now) {
+      const target = phase === 'uploading' && total > 0
+        ? Math.min((sent / total) * 100, 99.4) // never claim 100% before the server confirms
+        : goal;
+      // Ease toward the target so bursts read as continuous motion.
+      shown += (target - shown) * 0.14;
+      if (target - shown < 0.05) shown = target;
+      bar.style.width = `${shown.toFixed(2)}%`;
+      if (track) track.setAttribute('aria-valuenow', String(Math.round(shown)));
+      if (now - lastText > 160) {
+        lastText = now;
+        writeText(describe());
+      }
+      raf = showsMotion() ? requestAnimationFrame(render) : 0;
+    }
+
+    function showsMotion() {
+      return phase === 'uploading' ? Math.abs(goalTarget() - shown) > 0.05 : Math.abs(goal - shown) > 0.05;
+    }
+
+    function goalTarget() {
+      return phase === 'uploading' && total > 0 ? Math.min((sent / total) * 100, 99.4) : goal;
+    }
+
+    function describe() {
+      if (phase === 'preparing') return 'Preparing your upload…';
+      if (phase === 'hashing') return 'Checking the file…';
+      if (phase === 'finalizing') return 'Finishing the upload…';
+      if (phase === 'processing') return 'Processing on the server…';
+      if (phase === 'done') return 'Upload complete.';
+      if (!total) return `${label}…`;
+      const percent = Math.min(99, Math.floor((sent / total) * 100));
+      const speed = rate();
+      const parts = [`${label} · ${percent}%`, `${formatBytes(sent)} of ${formatBytes(total)}`];
+      if (speed > 0) {
+        parts.push(`${formatBytes(speed)}/s`);
+        const remaining = Math.max(0, total - sent) / speed;
+        if (remaining >= 1) parts.push(remaining < 60 ? `${Math.round(remaining)}s left` : `${Math.ceil(remaining / 60)} min left`);
+      }
+      return parts.join(' · ');
+    }
+
+    function start() {
+      if (track) {
+        track.hidden = false;
+        track.classList.toggle('is-indeterminate', phase !== 'uploading');
+      }
+      if (!raf) raf = requestAnimationFrame(render);
+    }
+
+    return {
+      // Byte counts from the transport. Never moves the bar backwards, even
+      // when a retried part rewinds its own counter.
+      update(nextSent, nextTotal) {
+        const bytes = Math.max(0, Number(nextSent) || 0);
+        const size = Number(nextTotal) || 0;
+        if (size > 0) total = size;
+        sent = Math.max(sent, Math.min(bytes, total || bytes));
+        samples.push({ t: performance.now(), bytes: sent });
+        while (samples.length > 2 && performance.now() - samples[0].t > 2500) samples.shift();
+        start();
+      },
+      // preparing | hashing | uploading | finalizing | processing | done
+      setPhase(next) {
+        phase = next;
+        if (track) track.classList.toggle('is-indeterminate', next !== 'uploading' && next !== 'done');
+        if (next === 'uploading') {
+          samples.length = 0;
+          sent = Math.max(sent, 0);
+        }
+        if (next === 'finalizing') goal = 99.4;
+        if (next === 'done') {
+          goal = 100;
+          sent = total;
+        }
+        start();
+      },
+      finish() {
+        phase = 'done';
+        goal = 100;
+        sent = total;
+        if (track) track.classList.remove('is-indeterminate');
+        if (!raf) raf = requestAnimationFrame(render);
+      },
+      stop() {
+        if (raf) cancelAnimationFrame(raf);
+        raf = 0;
+      },
+    };
+  }
+
   // Resumable sessions are signed capabilities, not secrets belonging to the
   // site. Keep only the minimum needed to match a reselected file, with a TTL.
   const RESUME_KEY = 'mewpocket.uploads.v1';
@@ -233,25 +421,28 @@
       let advanced = false;
       for (let attempt = 0; attempt < 3 && !advanced; attempt++) {
         try {
-          const response = await fetch(`/api/uploads/${session.uploadId}`, {
-            method: 'PUT',
+          const chunkStart = received;
+          const response = await putWithProgress(`/api/uploads/${session.uploadId}`, chunk, {
             headers: {
               'Content-Type': 'application/octet-stream',
               'X-Upload-Token': session.token,
-              'X-Upload-Offset': String(received),
+              'X-Upload-Offset': String(chunkStart),
             },
-            body: chunk,
             signal: withDeadline(signal, 60_000),
+            timeoutMs: 60_000,
+            // Chunk-relative bytes become file-relative bytes, so the bar moves
+            // inside a chunk instead of only when one finishes.
+            onProgress: loaded => onProgress?.(Math.min(chunkStart + loaded, session.size), session.size),
           });
           if (response.status === 409) {
             // Another attempt already wrote this chunk; resume at the offset
             // the server has instead of duplicating bytes.
-            received = (await response.json()).received;
+            received = (JSON.parse(response.text || '{}').received) || received;
             advanced = true;
             break;
           }
-          if (!response.ok) throw uploadError((await response.text()).trim() || 'A chunk could not be uploaded.', response);
-          received = (await response.json()).received;
+          if (!response.ok) throw uploadError(String(response.text || '').trim() || 'A chunk could not be uploaded.', response);
+          received = (JSON.parse(response.text || '{}').received) || received;
           advanced = true;
         } catch (error) {
           if (signal.aborted || !retryableStatus(error.status)) throw error;
@@ -416,6 +607,16 @@
       return Math.max(0, Math.min(partSize, file.size - start));
     };
 
+    // Parts upload concurrently, so a single counter is not enough: each part
+    // reports its own bytes and the total is completed parts + everything
+    // currently in flight. Without this the bar only moved when a part landed.
+    const inFlight = new Map();
+    const reportBytes = () => {
+      let sent = received;
+      for (const bytes of inFlight.values()) sent += bytes;
+      onProgress?.(Math.min(sent, file.size), file.size);
+    };
+
     async function uploadPart(number) {
       const start = (number - 1) * partSize;
       const end = Math.min(start + partSize, file.size);
@@ -426,23 +627,31 @@
           // Re-resolve on every attempt so an expired signature is refreshed
           // instead of failing a long upload that outlived its part URLs.
           await urlsFor([number]);
-          const response = await fetch(partUrls.get(number), {
-            method: 'PUT',
+          const response = await putWithProgress(partUrls.get(number), blob, {
             headers: { 'Content-Type': 'application/octet-stream' },
-            body: blob,
             signal: withDeadline(signal, 5 * 60_000),
+            timeoutMs: 5 * 60_000,
+            onProgress: loaded => {
+              inFlight.set(number, loaded);
+              reportBytes();
+            },
           });
           if (!response.ok) {
-            const detail = (await response.text().catch(() => '')).replace(/<[^>]+>/g, ' ').trim().slice(0, 160);
+            const detail = String(response.text || '').replace(/<[^>]+>/g, ' ').trim().slice(0, 160);
             if (response.status === 403) partUrls.delete(number);
             throw uploadError(detail || 'A part of the file could not be uploaded.', response);
           }
-          const etag = response.headers.get('etag') || response.headers.get('ETag') || '';
+          const etag = response.etag || '';
           uploaded.set(number, etag.replace(/^"|"$/g, ''));
+          inFlight.delete(number);
           received += blob.size;
-          onProgress?.(Math.min(received, file.size), file.size);
+          reportBytes();
           return;
         } catch (error) {
+          // A failed attempt may have sent bytes already; drop them so the next
+          // attempt counts from zero (the meter itself never rewinds).
+          inFlight.delete(number);
+          reportBytes();
           lastError = error;
           if (signal && signal.aborted) throw error;
           // 403 on a presigned PUT means the signature aged out; retrying with
@@ -616,7 +825,7 @@
       ? '<a href="/user/index.php">My files</a><a href="/user/albums.php">Albums</a>'
       : '<a href="/user/login.php">Sign in</a><a href="/user/register.php">Create account</a>';
     const links = `${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Legal / Privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Dark theme</button>`;
-    return `<div class="classic-home ${temporary ? 'is-temporary' : ''}"><main id="main" class="classic-main"><section class="classic-uploader" aria-label="Upload a file"><div class="upload-panel" id="panel-file"><label class="dropzone" id="dropzone" for="file-input"><input class="file-picker" id="file-input" type="file" multiple aria-label="Select one or more files to upload"><span class="dropzone-title">Select or drop a file</span><span class="dropzone-hint">or tap to choose from your device · ${uploadLimitHint()}</span><span class="upload-file-name" id="file-name"></span></label></div><div class="urlUploads"><p><button class="classic-link" id="tab-url" type="button" aria-expanded="false" aria-controls="url-form">Upload via URL</button></p><form class="url-form" id="url-form" hidden><label class="field-label" for="file-url">Paste a direct file link</label><div class="url-input-row"><input class="field" id="file-url" name="url" type="url" placeholder="https://example.com/file.png" required><button class="classic-go" type="submit">Upload</button></div><button class="classic-link" id="tab-file-return" type="button" aria-expanded="false">Choose a file instead</button></form></div>${temporary ? '<div class="classic-expiry"><label for="expiry">Remove after</label><select id="expiry" class="select-small"><option value="1h">1 hour</option><option value="12h">12 hours</option><option value="24h" selected>24 hours</option><option value="72h">72 hours</option></select><small class="field-hint">The link works until this time, then the file is removed.</small></div>' : ''}${visibilitySelectMarkup()}<div class="upload-status" id="upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="progress-track" hidden><span id="progress-bar"></span></div><div id="upload-result"></div></section><nav class="classic-nav" aria-label="Main navigation">${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Terms &amp; privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Go Dark?</button></nav><details class="mobile-nav"><summary>Menu</summary><nav aria-label="Mobile navigation">${links}</nav></details><section class="classic-support"><p><strong>Simple file sharing, with clear limits.</strong></p><div class="classic-support-links"><a href="/faq.php">How uploads work</a><a href="/tools.php">Upload options</a><a href="/user/register.php">Create an account</a></div><div class="classic-support-bar"><span>Up to ${formatBytes(MAX_UPLOAD_BYTES)} · ${LARGE_UPLOADS ? `≤ ${formatBytes(MAX_FILE_BYTES)} → Discord · larger → ${DEFAULT_VISIBILITY === 'private' ? 'private' : 'public'} bucket · account required above ${formatBytes(MAX_FILE_BYTES)}` : 'No account required'}</span></div></section><section class="classic-notice"><b>Need a temporary link?</b><br><a href="/litterbox.php">Use temporary uploads</a> to choose when the file expires.</section><p class="classic-privacy-note">${temporary ? 'Anyone with a temporary link can open the file until it expires.' : 'Anyone with a file link can open it. Sign in before uploading if you want to manage the file later.'}</p><footer class="legacy-footer"><a href="/contact.php">Contact</a></footer></main></div>`;
+    return `<div class="classic-home ${temporary ? 'is-temporary' : ''}"><main id="main" class="classic-main"><section class="classic-uploader" aria-label="Upload a file"><div class="upload-panel" id="panel-file"><label class="dropzone" id="dropzone" for="file-input"><input class="file-picker" id="file-input" type="file" multiple aria-label="Select one or more files to upload"><span class="dropzone-title">Select or drop a file</span><span class="dropzone-hint">or tap to choose from your device · ${uploadLimitHint()}</span><span class="upload-file-name" id="file-name"></span></label></div><div class="urlUploads"><p><button class="classic-link" id="tab-url" type="button" aria-expanded="false" aria-controls="url-form">Upload via URL</button></p><form class="url-form" id="url-form" hidden><label class="field-label" for="file-url">Paste a direct file link</label><div class="url-input-row"><input class="field" id="file-url" name="url" type="url" placeholder="https://example.com/file.png" required><button class="classic-go" type="submit">Upload</button></div><button class="classic-link" id="tab-file-return" type="button" aria-expanded="false">Choose a file instead</button></form></div>${temporary ? '<div class="classic-expiry"><label for="expiry">Remove after</label><select id="expiry" class="select-small"><option value="1h">1 hour</option><option value="12h">12 hours</option><option value="24h" selected>24 hours</option><option value="72h">72 hours</option></select><small class="field-hint">The link works until this time, then the file is removed.</small></div>' : ''}${visibilitySelectMarkup()}<div class="upload-status" id="upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="progress-track" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span id="progress-bar"></span></div><div id="upload-result"></div></section><nav class="classic-nav" aria-label="Main navigation">${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Terms &amp; privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Go Dark?</button></nav><details class="mobile-nav"><summary>Menu</summary><nav aria-label="Mobile navigation">${links}</nav></details><section class="classic-support"><p><strong>Simple file sharing, with clear limits.</strong></p><div class="classic-support-links"><a href="/faq.php">How uploads work</a><a href="/tools.php">Upload options</a><a href="/user/register.php">Create an account</a></div><div class="classic-support-bar"><span>Up to ${formatBytes(MAX_UPLOAD_BYTES)} · ${LARGE_UPLOADS ? `≤ ${formatBytes(MAX_FILE_BYTES)} → Discord · larger → ${DEFAULT_VISIBILITY === 'private' ? 'private' : 'public'} bucket · account required above ${formatBytes(MAX_FILE_BYTES)}` : 'No account required'}</span></div></section><section class="classic-notice"><b>Need a temporary link?</b><br><a href="/litterbox.php">Use temporary uploads</a> to choose when the file expires.</section><p class="classic-privacy-note">${temporary ? 'Anyone with a temporary link can open the file until it expires.' : 'Anyone with a file link can open it. Sign in before uploading if you want to manage the file later.'}</p><footer class="legacy-footer"><a href="/contact.php">Contact</a></footer></main></div>`;
   }
 
   function mountArtworks(variant = 'page') {
@@ -1157,6 +1366,13 @@
       progress.hidden = false;
       progress.setAttribute('aria-valuenow', '0');
       progressBar.style.width = '0%';
+      const meter = createProgressMeter({
+        track: progress,
+        bar: progressBar,
+        setStatus: text => { status.textContent = text; },
+        label: 'Uploading',
+      });
+      meter.setPhase('preparing');
       input.disabled = true;
       $('#library-upload-close').disabled = true;
       triggers().forEach(button => { button.disabled = true; });
@@ -1172,43 +1388,37 @@
         try {
           let url;
           if (useLarge) {
+            meter.setPhase('uploading');
             url = await largeUpload(file, {
               userhash: getCookie('userhash'),
               signal: controller.signal,
-              onProgress: (sent, total) => {
-                const percent = Math.round(sent / total * 100);
-                progressBar.style.width = `${percent}%`;
-                progress.setAttribute('aria-valuenow', String(percent));
-                status.textContent = `Uploading · ${percent}%`;
-              },
+              onProgress: (sent, total) => meter.update(sent, total),
             });
-            progress.hidden = true;
+            meter.setPhase('finalizing');
           } else {
+            meter.setPhase('hashing');
             const sha256 = await sha256File(file);
             const existing = findSession(file);
+            meter.setPhase('uploading');
             const { session, job } = await chunkedUpload(file, {
               userhash: getCookie('userhash'), sha256, session: existing,
               signal: controller.signal,
-              onProgress: (sent, total) => {
-                const percent = Math.round(sent / total * 100);
-                progressBar.style.width = `${percent}%`;
-                progress.setAttribute('aria-valuenow', String(percent));
-                status.textContent = `Uploading · ${percent}%`;
-              },
+              onProgress: (sent, total) => meter.update(sent, total),
             });
-            progress.hidden = true;
+            meter.setPhase('finalizing');
             if (session.url) {
               url = session.url;
               clearSession(file);
             } else {
               saveSession(file, session);
-              status.textContent = 'Queued for upload…';
+              meter.setPhase('processing');
               url = await pollJob(job.status_url, state => {
-                status.textContent = state === 'uploading' ? 'Uploading to storage…' : 'Queued for upload…';
+                meter.setPhase(state === 'uploading' ? 'finalizing' : 'processing');
               });
               clearSession(file);
             }
           }
+          meter.finish();
           const name = new URL(url, location.origin).pathname.split('/').pop();
           data.files.unshift({ name, originalName: file.name, mime: file.type || 'application/octet-stream', size: file.size, uploadedAt: Date.now(), url });
           $('#file-count').textContent = data.files.length;
@@ -1219,7 +1429,9 @@
           result.innerHTML = `<div class="result-link"><a href="${esc(url)}" target="_blank" rel="noopener">Open uploaded file</a><button class="classic-copy" type="button" data-upload-copy>Copy link</button></div>`;
           $('[data-upload-copy]', result).addEventListener('click', () => copyText(url));
         } catch (error) {
+          meter.stop();
           progress.hidden = true;
+          progress.classList.remove('is-indeterminate');
           status.textContent = controller.signal.aborted ? 'Upload cancelled.' : (error.message || 'The upload could not be completed.');
           status.dataset.kind = 'error';
         } finally {
@@ -1559,52 +1771,53 @@
       request = controller;
       result.innerHTML = '<button class="button button-quiet button-small" type="button" data-cancel-upload>Cancel upload</button>';
       result.querySelector('[data-cancel-upload]').onclick = () => controller.abort();
-      if (progress) { progress.hidden = false; bar.style.width = '0%'; }
+      const meter = progress && bar
+        ? createProgressMeter({ track: progress, bar, setStatus: text => setStatus(text), label: 'Uploading' })
+        : null;
+      if (progress) { progress.hidden = false; bar.style.width = '0%'; progress.setAttribute('aria-valuenow', '0'); }
+      meter?.setPhase('preparing');
       (async () => {
         try {
           let url;
           if (useLarge) {
+            meter?.setPhase('uploading');
             url = await largeUpload(file, {
               userhash: getCookie('userhash'),
               // Expiry applies to large temporary uploads too.
               time: isLitterbox ? $('#expiry').value : null,
               signal: controller.signal,
-              onProgress: (sent, total) => {
-                const percent = Math.round(sent / total * 100);
-                if (progress) bar.style.width = `${percent}%`;
-                setStatus(`Uploading · ${percent}%`);
-              },
+              onProgress: (sent, total) => meter?.update(sent, total),
             });
-            if (progress) progress.hidden = true;
+            meter?.setPhase('finalizing');
           } else {
+            meter?.setPhase('hashing');
             const sha256 = await sha256File(file);
             const existing = findSession(file);
+            meter?.setPhase('uploading');
             const { session, job } = await chunkedUpload(file, {
               userhash: !isLitterbox ? getCookie('userhash') : null,
               time: isLitterbox ? $('#expiry').value : null,
               sha256, session: existing,
               signal: controller.signal,
-              onProgress: (sent, total) => {
-                const percent = Math.round(sent / total * 100);
-                if (progress) bar.style.width = `${percent}%`;
-                setStatus(`Uploading · ${percent}%`);
-              },
+              onProgress: (sent, total) => meter?.update(sent, total),
             });
-            if (progress) progress.hidden = true;
+            meter?.setPhase('finalizing');
             if (session.url) {
               url = session.url;
               clearSession(file);
             } else {
               saveSession(file, session);
-              setStatus('Queued for upload…');
-              url = await pollJob(job.status_url, state => setStatus(state === 'uploading' ? 'Uploading to storage…' : 'Queued for upload…'));
+              meter?.setPhase('processing');
+              url = await pollJob(job.status_url, state => meter?.setPhase(state === 'uploading' ? 'finalizing' : 'processing'));
               clearSession(file);
             }
           }
+          meter?.finish();
           setStatus((isLitterbox ? 'Upload complete. This file will expire as selected.' : 'Upload complete.') + embedHint(file), 'success');
           showLink(url);
         } catch (error) {
-          if (progress) progress.hidden = true;
+          meter?.stop();
+          if (progress) { progress.hidden = true; progress.classList.remove('is-indeterminate'); }
           const msg = controller.signal.aborted ? 'Upload cancelled.' : messageForError(error, 'The upload could not be completed.');
           setStatus(msg, 'error');
         } finally {
