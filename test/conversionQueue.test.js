@@ -86,3 +86,21 @@ test('the attempt counter records how many sessions tried', () => {
   db.claimConversion('g.mkv');
   assert.equal(Number(db.getConversion('g.mkv').attempts), 2);
 });
+
+test('a skipped conversion is settled, not retried every session', async () => {
+  const derivative = require('../src/derivative');
+  derivative.__resetPool();
+  derivative.__setRunner(async () => ({ skip: true, reason: 'already-streamable' }));
+  enqueue('skipme.mp4');
+  derivative.enqueueDerive({
+    name: 'skipme.mp4',
+    plan: { kind: 'video', container: 'mp4', previewMime: 'video/mp4', previewExt: 'mp4' },
+    size: 10,
+    onSkip: async () => {},
+  });
+  for (let i = 0; i < 50 && db.getConversion('skipme.mp4').state !== 'done'; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(db.getConversion('skipme.mp4').state, 'done');
+  assert.match(String(db.getConversion('skipme.mp4').last_error), /skipped/);
+});

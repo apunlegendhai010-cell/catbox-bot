@@ -183,6 +183,10 @@ function migrateFilesTable() {
     // same bitstream (a pure container rewrite). ?original=1 falls back to the
     // preview instead of 404ing.
     original_dropped: 'INTEGER NOT NULL DEFAULT 0',
+    // When the reclaim sweep last looked at this row. Without it a file that is
+    // legitimately not a duplicate (a re-encode) stays at the front of the queue
+    // forever and starves every newer file.
+    reclaim_checked_at: 'INTEGER',
   };
   for (const [name, type] of Object.entries(additions)) {
     if (!columns.has(name)) db.exec(`ALTER TABLE files ADD COLUMN ${name} ${type}`);
@@ -813,9 +817,17 @@ function findReclaimable(limit = 10) {
        AND storage = 'hf'
        AND preview_key IS NOT NULL
        AND object_key IS NOT NULL
+       AND reclaim_checked_at IS NULL
      ORDER BY uploaded_at ASC
      LIMIT ?
   `).all(bounded);
+}
+
+// Settle a row the sweep examined: dropped originals are marked by
+// setFilePreview(originalDropped), kept ones are stamped so the next pass moves
+// on instead of re-probing them forever.
+function markReclaimChecked(name, at = Date.now()) {
+  getDb().prepare('UPDATE files SET reclaim_checked_at = ? WHERE name = ?').run(at, name);
 }
 
 /* ---------------- durable conversion queue ---------------- */
@@ -910,7 +922,7 @@ module.exports = {
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
   expiredFiles, deleteFileRows, purgeExpiredFiles,
   findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
-  findReclaimable,
+  findReclaimable, markReclaimChecked,
   enqueueConversion, claimConversion, heartbeatConversion, setConversionState,
   saveConversionCheckpoint, getConversion, dueConversions, deleteConversion,
   createAlbum, getAlbum, deleteAlbum, setAlbumMeta, albumFileNames, albumFiles,

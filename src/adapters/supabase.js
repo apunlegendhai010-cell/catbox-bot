@@ -271,8 +271,12 @@ async function findReclaimable(limit = 10) {
   const bounded = Math.max(1, Math.min(50, Number(limit) || 10));
   return rawSelect(
     'files',
-    `preview_status=eq.ready&original_dropped=eq.false&storage=eq.hf&preview_key=not.is.null&object_key=not.is.null&order=uploaded_at.asc&limit=${bounded}`,
+    `preview_status=eq.ready&original_dropped=eq.false&storage=eq.hf&preview_key=not.is.null&object_key=not.is.null&reclaim_checked_at=is.null&order=uploaded_at.asc&limit=${bounded}`,
   );
+}
+
+async function markReclaimChecked(name, at = Date.now()) {
+  await patch('files', { name: `eq.${name}` }, { reclaim_checked_at: at });
 }
 
 /* ---------------- durable conversion queue ---------------- */
@@ -773,7 +777,7 @@ module.exports = {
   createSession, getSession, destroySession,
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
   findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
-  findReclaimable,
+  findReclaimable, markReclaimChecked,
   enqueueConversion, claimConversion, heartbeatConversion, setConversionState,
   saveConversionCheckpoint, getConversion, dueConversions, deleteConversion,
   expiredFiles, deleteFileRows, purgeExpiredFiles,

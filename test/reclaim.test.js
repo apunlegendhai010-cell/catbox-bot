@@ -117,3 +117,25 @@ test('a file whose probe disagrees is left alone and drops out of the queue', as
   assert.deepEqual(removed, []);
   assert.equal(Number((await db.getFile(name)).original_dropped), 0);
 });
+
+test('a row the sweep keeps is stamped, so it stops blocking newer files', async () => {
+  db.getDb();
+  const name = 'stamped.mkv';
+  await db.recordFile({
+    name, ownerHash: null, originalName: 'stamped.mkv', mime: 'video/x-matroska', size: 1000,
+    sha256: 'z', expiresAt: null, storage: 'hf', accountId: 'pub', objectKey: 'f/ee/ff/stamped.mkv',
+    attachmentId: null, cdnUrl: 'https://bucket.example/f/ee/ff/stamped.mkv',
+  });
+  await db.setFilePreview(name, {
+    previewKey: 'f/ee/ff/stamped.mp4', previewMime: 'video/mp4',
+    previewUrl: 'https://bucket.example/f/ee/ff/stamped.mp4', previewSize: 900, status: 'ready',
+  });
+
+  const pool = { get: () => ({ publicUrl: key => `https://bucket.example/${key}`, visibility: 'public' }), removeObject: async () => { throw new Error('must not delete'); } };
+  const probe = async url => (String(url).endsWith('.mp4') ? { ...PREVIEW, videoCodec: 'vp9' } : ORIGINAL);
+
+  const first = await reclaim.sweep({ limit: 20, probe, pool, signature: async () => SAME, log: { log: () => {} } });
+  assert.equal(first.dropped, 0);
+  const rows = await db.findReclaimable(50);
+  assert.equal(rows.some(r => r.name === name), false, 'the settled row is out of the queue');
+});

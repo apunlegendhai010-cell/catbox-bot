@@ -75,6 +75,14 @@ function codecGate(original, preview) {
   return { ok: true };
 }
 
+// A row the sweep decided to keep leaves the queue. A row it could not examine
+// (unreachable object, probe failure) stays, so a transient outage is retried.
+async function stampChecked(name) {
+  try {
+    if (typeof db.markReclaimChecked === 'function') await db.markReclaimChecked(name);
+  } catch { /* the next pass simply looks again */ }
+}
+
 function urlFor(account, key) {
   if (!account || !key) return null;
   if (account.visibility === 'private' && typeof account.signedGetUrl === 'function') {
@@ -94,11 +102,15 @@ async function reclaimOne(row, { probe, pool, signature = frameSignature }) {
 
   const [original, preview] = await Promise.all([probe(originalUrl), probe(previewUrl)]);
   const gate = codecGate(original, preview);
-  if (!gate.ok) return { name: row.name, action: 'kept', reason: gate.reason };
+  if (!gate.ok) {
+    await stampChecked(row.name);
+    return { name: row.name, action: 'kept', reason: gate.reason };
+  }
 
   const [here, there] = await Promise.all([signature(originalUrl), signature(previewUrl)]);
   if (!here || !there) return { name: row.name, action: 'kept', reason: 'could not hash the picture' };
   if (here.hash !== there.hash) {
+    await stampChecked(row.name);
     return { name: row.name, action: 'kept', reason: `frames differ (${here.frames} checked)` };
   }
 

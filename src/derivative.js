@@ -1076,6 +1076,11 @@ async function runJob(job) {
       // re-queue the same already-fine file on every session forever.
       console.log(`[derivative] ${job.name || job.key} left as uploaded (${result.reason})`);
       settle(job.name || job.key, 'skipped', { reason: result.reason });
+      if (durableName) {
+        Promise.resolve()
+          .then(() => db.setConversionState(durableName, 'done', { lastError: `skipped: ${result.reason || 'no work needed'}` }))
+          .catch(() => {});
+      }
       if (job.onSkip) await job.onSkip(result);
       completedJobs += 1;
     } else if (job.onReady) {
