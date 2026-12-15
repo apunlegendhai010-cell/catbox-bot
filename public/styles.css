@@ -59,6 +59,27 @@ video.album-image {
 	overflow: hidden;
 }
 
+.album-caption {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 8px;
+}
+
+.album-duration {
+	flex: none;
+	font-size: 12px;
+	font-weight: 600;
+	padding: 2px 8px;
+	border-radius: 999px;
+	background: rgba(20, 16, 29, .82);
+	color: #fff;
+}
+
+.file-thumb[data-play] {
+	cursor: pointer;
+}
+
 .media-modal {
 	position: fixed;
 	inset: 0;
@@ -1487,7 +1508,7 @@ a:hover { color: #3f8694; text-decoration: underline; }
 .album-view { width:min(980px,calc(100% - 32px)); display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,240px),1fr)); gap:14px; margin:20px auto 40px; }
 .album-file { min-width:0; overflow:hidden; border:1px solid #a6c4c9; border-radius:12px; background:rgba(255,255,255,.9); }
 .album-file a { display:block; color:#24464e; text-decoration:none; }
-.album-image { width:100%; aspect-ratio:4/3; display:block; object-fit:contain; background:#eef5f6; }
+.album-image { width:100%; aspect-ratio:16/9; display:block; object-fit:contain; background:#eef5f6; }
 .album-file p { margin:0; padding:10px 12px; overflow-wrap:anywhere; }
 .account-identity strong { overflow-wrap:anywhere; }
 .file-row[hidden] { display:none; }

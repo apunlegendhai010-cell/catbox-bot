@@ -50,6 +50,34 @@ function previewKeyFor(key, plan) {
     : `${clean}.${plan.previewExt}`;
 }
 
+// Additional ladder renditions below the source height. The primary
+// derivative already covers the source height; these give the player its
+// quality selector. Sources at/below 480p get no ladder (nothing to gain).
+function ladderHeights(sourceHeight) {
+  const src = Number(sourceHeight) || 0;
+  if (src <= 480) return [];
+  return [360, 720, 1080, 1440, 2160].filter(h => h < src);
+}
+
+function renditionKeyFor(primaryKey, height) {
+  return String(primaryKey).replace(/\.mp4$/i, `.${height}p.mp4`);
+}
+
+// One ffmpeg invocation, one decode, N scaled encodes (split filter).
+function buildLadderArgs(input, outputs, { copyAudio = false } = {}) {
+  const splits = outputs.map((_, i) => `[f${i}]`).join('');
+  const filters = outputs.map((out, i) => `[f${i}]scale=-2:${out.height}[v${i}]`).join(';');
+  const args = ['-y', '-i', input, '-filter_complex', `[0:v]split=${outputs.length}${splits};${filters}`];
+  outputs.forEach((out, i) => {
+    const crf = out.height <= 480 ? '26' : '23';
+    args.push('-map', `[v${i}]`, '-map', '0:a?', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', crf);
+    if (copyAudio) args.push('-c:a', 'copy');
+    else args.push('-c:a', 'aac', '-b:a', '96k');
+    args.push('-movflags', '+faststart', out.path);
+  });
+  return args;
+}
+
 const HW_ENCODERS = ['h264_nvenc', 'h264_qsv', 'h264_amf'];
 
 function buildFfmpegArgs(kind, input, output, { encoder = 'libx264', hwaccel = false, copyAudio = false } = {}) {
@@ -190,10 +218,10 @@ function attemptBudgetMs(sizeBytes, msPerMb, minMs, maxMs) {
 //   2. Hardware encode (NVENC/QSV/AMF) when the ffmpeg build offers it and
 //      the machine has the GPU; failure falls through automatically.
 //   3. Software libx264 ultrafast (4K sources keep their resolution).
-async function transcodeVideo(input, output, sizeBytes) {
-  const probe = await probeMedia(input).catch(() => null);
-  const copyAudio = Boolean(probe && probe.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
-  if (probe && probe.videoCodec === 'h264') {
+async function transcodeVideo(input, output, sizeBytes, probe) {
+  const meta = probe || await probeMedia(input).catch(() => null);
+  const copyAudio = Boolean(meta && meta.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
+  if (meta && meta.videoCodec === 'h264') {
     const args = buildFfmpegArgs('video', input, output, { encoder: 'remux', copyAudio });
     await runFfmpegArgs(args, attemptBudgetMs(sizeBytes, 600, 2 * MINUTE, 15 * MINUTE));
     return 'remux';
@@ -304,6 +332,28 @@ async function uploadFile(account, key, mime, localPath) {
   return size;
 }
 
+// Encode the below-source ladder renditions in one decode pass and upload
+// them next to the primary derivative. Best-effort: callers keep the primary
+// even if the ladder fails.
+async function buildAdditionalRenditions({ account, job, input, inputBytes, probe, previewKey, dir }) {
+  const heights = ladderHeights(probe && probe.height);
+  if (!heights.length) return [];
+  if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
+  const copyAudio = Boolean(probe && probe.audioCodecs.every(c => c === 'aac' || c === 'mp3'));
+  const outputs = heights.map(h => ({ height: h, path: path.join(dir, `out-${h}.mp4`) }));
+  await runFfmpegArgs(
+    buildLadderArgs(input, outputs, { copyAudio }),
+    attemptBudgetMs(inputBytes, 6000, 2 * MINUTE, 45 * MINUTE),
+  );
+  const uploaded = [];
+  for (const out of outputs) {
+    const key = renditionKeyFor(previewKey, out.height);
+    const size = await uploadFile(account, key, 'video/mp4', out.path);
+    uploaded.push({ height: out.height, key, mime: 'video/mp4', size, url: account.publicUrl(key) });
+  }
+  return uploaded;
+}
+
 async function deriveOnce(job) {
   const { account, key, plan } = job;
   if (!(await hasFfmpeg())) {
@@ -320,16 +370,34 @@ async function deriveOnce(job) {
     const { size: inputBytes } = await fsp.stat(input);
     if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
     let mode;
+    let probe = null;
     if (plan.kind === 'video') {
-      mode = await transcodeVideo(input, output, inputBytes);
+      probe = await probeMedia(input).catch(() => null);
+      mode = await transcodeVideo(input, output, inputBytes, probe);
     } else {
       await runFfmpegArgs(buildFfmpegArgs('image', input, output), attemptBudgetMs(inputBytes, 2000, 2 * MINUTE, 10 * MINUTE));
       mode = 'image';
     }
     if (job.stillExists && !(await job.stillExists())) throw new Error('source file no longer exists');
-    const previewSize = await uploadFile(account, previewKey, plan.previewMime, output);
-    console.log(`[derivative] ${job.name || key} via ${mode}`);
-    return { previewKey, previewMime: plan.previewMime, previewUrl: account.publicUrl(previewKey), previewSize, mode };
+    const primarySize = await uploadFile(account, previewKey, plan.previewMime, output);
+    const renditions = [{
+      height: probe && probe.height ? probe.height : null,
+      key: previewKey, mime: plan.previewMime, size: primarySize, url: account.publicUrl(previewKey),
+    }];
+    let totalSize = primarySize;
+    if (plan.kind === 'video') {
+      try {
+        for (const rendition of await buildAdditionalRenditions({ account, job, input, inputBytes, probe, previewKey, dir })) {
+          renditions.push(rendition);
+          totalSize += rendition.size;
+        }
+      } catch (err) {
+        console.warn(`[derivative] ladder for ${job.name || key} failed: ${err.message}`);
+      }
+    }
+    renditions.sort((a, b) => (b.height || 0) - (a.height || 0));
+    console.log(`[derivative] ${job.name || key} via ${mode} (${renditions.length} rendition(s))`);
+    return { previewKey, previewMime: plan.previewMime, previewUrl: account.publicUrl(previewKey), previewSize: totalSize, renditions, mode };
   } finally {
     await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -370,4 +438,7 @@ function enqueueDerive(job) {
   void pump();
 }
 
-module.exports = { derivativePlan, previewKeyFor, buildFfmpegArgs, enqueueDerive, hasFfmpeg, probeMedia, detectVideoEncoder };
+module.exports = {
+  derivativePlan, previewKeyFor, buildFfmpegArgs, enqueueDerive, hasFfmpeg,
+  probeMedia, detectVideoEncoder, ladderHeights, renditionKeyFor, buildLadderArgs,
+};

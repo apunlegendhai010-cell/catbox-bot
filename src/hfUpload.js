@@ -96,9 +96,9 @@ function register(app) {
       stillExists: async () => {
         try { return Boolean(await db.getFile(name)); } catch { return false; }
       },
-      onReady: async ({ previewKey, previewMime, previewUrl, previewSize }) => {
+      onReady: async ({ previewKey, previewMime, previewUrl, previewSize, renditions }) => {
         try {
-          await db.setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, status: 'ready' });
+          await db.setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, previewRenditions: renditions, status: 'ready' });
         } catch (err) {
           console.error('derivative save failed:', err);
         }

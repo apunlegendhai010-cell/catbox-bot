@@ -2,7 +2,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { derivativePlan, previewKeyFor, buildFfmpegArgs } = require('../src/derivative');
+const {
+  derivativePlan, previewKeyFor, buildFfmpegArgs,
+  ladderHeights, renditionKeyFor, buildLadderArgs,
+} = require('../src/derivative');
 
 const MB = 1024 * 1024;
 
@@ -61,6 +64,27 @@ test('hardware encoder args are available', () => {
   const args = buildFfmpegArgs('video', 'in.mov', 'out.mp4', { encoder: 'h264_nvenc', hwaccel: true });
   assert.ok(args.includes('h264_nvenc'));
   assert.ok(args.includes('-hwaccel'));
+});
+
+test('ladder heights stay below the source height', () => {
+  assert.deepEqual(ladderHeights(2160), [360, 720, 1080, 1440]);
+  assert.deepEqual(ladderHeights(1080), [360, 720]);
+  assert.deepEqual(ladderHeights(720), [360]);
+  assert.deepEqual(ladderHeights(480), []);
+  assert.deepEqual(ladderHeights(null), []);
+});
+
+test('rendition keys carry their height', () => {
+  assert.equal(renditionKeyFor('f/ab/cd/0123.mp4', 720), 'f/ab/cd/0123.720p.mp4');
+});
+
+test('ladder args split one decode into scaled ultrafast outputs', () => {
+  const args = buildLadderArgs('in.mov', [{ height: 360, path: 'o360.mp4' }, { height: 720, path: 'o720.mp4' }], { copyAudio: true });
+  const graph = args.join(' ');
+  assert.match(graph, /split=2/);
+  assert.match(graph, /scale=-2:360/);
+  assert.match(graph, /scale=-2:720/);
+  assert.ok(args.includes('o360.mp4') && args.includes('o720.mp4'));
 });
 
 test('image ffmpeg args produce a JPEG', () => {

@@ -28,6 +28,18 @@ function createPool() {
   return new HfPool(config.large.accounts, { logger: console, usageProvider });
 }
 
+// A specific ladder rendition by height (the ?q=720 player selector), or
+// null when the row has no such rendition stored.
+function renditionFor(row, quality) {
+  const wanted = Number(quality);
+  if (!wanted || !row || !row.preview_renditions) return null;
+  try {
+    const list = JSON.parse(row.preview_renditions);
+    if (!Array.isArray(list)) return null;
+    return list.find(r => Number(r.height) === wanted) || null;
+  } catch { return null; }
+}
+
 function getStorage() {
   if (instance) return instance;
   const discord = config.discord.transport === 'mock'
@@ -45,7 +57,7 @@ function getStorage() {
     // Everything a caller needs to fetch the bytes. Public objects are a plain
     // URL. A private object is either a presigned URL (redirect mode) or a
     // header-signed request the caller must fetch itself (proxy mode).
-    async resolveRequest(row, { range, method, original } = {}) {
+    async resolveRequest(row, { range, method, original, quality } = {}) {
       const verb = method === 'HEAD' ? 'HEAD' : 'GET';
       if (row && row.storage === 'hf') {
         const account = hf && hf.get(row.account_id);
@@ -55,9 +67,10 @@ function getStorage() {
           // streams them through this origin; redirect mode hands the browser a
           // signature bound to this exact HTTP method (S3 presigned URLs are not
           // method-agnostic, so a HEAD must be signed as HEAD).
-          const key = !original && row.preview_status === 'ready' && row.preview_key
-            ? row.preview_key
-            : row.object_key;
+          const rendition = !original ? renditionFor(row, quality) : null;
+          const key = rendition
+            ? rendition.key
+            : (!original && row.preview_status === 'ready' && row.preview_key ? row.preview_key : row.object_key);
           if (config.large.privateDelivery === 'proxy'
             && typeof account.signedGetRequest === 'function') {
             return account.signedGetRequest(key, { range, method: verb });
@@ -71,7 +84,7 @@ function getStorage() {
           };
         }
       }
-      return { url: await this.resolve(row, { original }), headers: null };
+      return { url: await this.resolve(row, { original, quality }), headers: null };
     },
 
     // A large-path row carries its bucket account and object key. Public
@@ -79,14 +92,16 @@ function getStorage() {
     // Once a transcoded derivative is ready it is served instead of the
     // original (MP4/JPG plays inline where QuickTime/HEIC does not), unless
     // the caller asks for the original bytes.
-    resolve(row, { original } = {}) {
+    resolve(row, { original, quality } = {}) {
       if (row && row.storage === 'hf') {
+        const rendition = !original ? renditionFor(row, quality) : null;
         const usePreview = !original && row.preview_status === 'ready' && row.preview_key;
         const account = hf && hf.get(row.account_id);
         if (!account) {
           // The account may have been retired from config after the upload. The
           // stored CDN URLs still work for public buckets, so keep serving the
           // file instead of breaking every existing link.
+          if (rendition && rendition.url) return rendition.url;
           if (usePreview && row.preview_url) return row.preview_url;
           if (row.cdn_url) return row.cdn_url;
           throw new Error(`Unknown storage account for ${row.name}`);
@@ -95,10 +110,12 @@ function getStorage() {
           // Private buckets are not anonymously readable, so every request
           // gets a fresh short-lived signature. Flipping a bucket from public
           // to private therefore takes effect immediately, with no backfill.
-          return account.signedGetUrl(usePreview ? row.preview_key : row.object_key, {
+          const key = rendition ? rendition.key : (usePreview ? row.preview_key : row.object_key);
+          return account.signedGetUrl(key, {
             expires: config.large.presignTtlSeconds,
           });
         }
+        if (rendition) return rendition.url || account.publicUrl(rendition.key);
         if (usePreview) return row.preview_url || account.publicUrl(row.preview_key);
         // Public buckets keep the stable, cacheable URL stored at upload time.
         return row.cdn_url || account.publicUrl(row.object_key);

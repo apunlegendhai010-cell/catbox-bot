@@ -240,12 +240,15 @@ async function findFileByObjectKey(objectKey) {
 
 // Derivative lifecycle for one file; only explicitly provided fields are
 // written (see src/db.js for the same contract).
-async function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, status } = {}) {
+async function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, previewRenditions, status } = {}) {
   const row = {};
   if (previewKey !== undefined) row.preview_key = previewKey || null;
   if (previewMime !== undefined) row.preview_mime = previewMime || null;
   if (previewUrl !== undefined) row.preview_url = previewUrl || null;
   if (previewSize !== undefined) row.preview_size = Number(previewSize) || 0;
+  if (previewRenditions !== undefined) {
+    row.preview_renditions = Array.isArray(previewRenditions) ? JSON.stringify(previewRenditions) : (previewRenditions || null);
+  }
   if (status !== undefined) row.preview_status = status || null;
   if (!Object.keys(row).length) return;
   await patch('files', { name: `eq.${name}` }, row);

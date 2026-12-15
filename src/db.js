@@ -162,6 +162,7 @@ function migrateFilesTable() {
     preview_status: 'TEXT',
     preview_url: 'TEXT',
     preview_size: 'INTEGER',
+    preview_renditions: 'TEXT',
   };
   for (const [name, type] of Object.entries(additions)) {
     if (!columns.has(name)) db.exec(`ALTER TABLE files ADD COLUMN ${name} ${type}`);
@@ -308,13 +309,17 @@ function findFileByObjectKey(objectKey) {
 
 // Derivative lifecycle for one file. Only fields explicitly provided are
 // written, so partial updates (e.g. status-only on failure) keep the rest.
-function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, status } = {}) {
+function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize, previewRenditions, status } = {}) {
   const sets = [];
   const values = [];
   if (previewKey !== undefined) { sets.push('preview_key = ?'); values.push(previewKey || null); }
   if (previewMime !== undefined) { sets.push('preview_mime = ?'); values.push(previewMime || null); }
   if (previewUrl !== undefined) { sets.push('preview_url = ?'); values.push(previewUrl || null); }
   if (previewSize !== undefined) { sets.push('preview_size = ?'); values.push(Number(previewSize) || 0); }
+  if (previewRenditions !== undefined) {
+    sets.push('preview_renditions = ?');
+    values.push(Array.isArray(previewRenditions) ? JSON.stringify(previewRenditions) : (previewRenditions || null));
+  }
   if (status !== undefined) { sets.push('preview_status = ?'); values.push(status || null); }
   if (!sets.length) return;
   values.push(name);

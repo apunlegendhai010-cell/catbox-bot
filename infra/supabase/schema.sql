@@ -63,7 +63,8 @@ create table if not exists files (
   preview_mime   text,
   preview_status text,
   preview_url    text,
-  preview_size   bigint
+  preview_size   bigint,
+  preview_renditions text
 );
 alter table files add column if not exists storage text not null default 'discord';
 alter table files add column if not exists account_id text;
@@ -73,6 +74,7 @@ alter table files add column if not exists preview_mime text;
 alter table files add column if not exists preview_status text;
 alter table files add column if not exists preview_url text;
 alter table files add column if not exists preview_size bigint;
+alter table files add column if not exists preview_renditions text;
 create index if not exists idx_files_account on files(account_id) where account_id is not null;
 create index if not exists idx_files_object_key on files(object_key) where object_key is not null;
 create index if not exists idx_files_owner on files(owner_hash);

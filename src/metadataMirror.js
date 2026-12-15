@@ -36,7 +36,7 @@ const TABLES = [
   { table: 'files', columns: ['name', 'owner_hash', 'original_name', 'mime', 'size', 'sha256',
     'uploaded_at', 'expires_at', 'bot_id', 'channel_id', 'message_id', 'attachment_id',
     'cdn_url', 'cdn_expires_at', 'status', 'storage', 'account_id', 'object_key',
-    'preview_key', 'preview_mime', 'preview_status', 'preview_url', 'preview_size'] },
+    'preview_key', 'preview_mime', 'preview_status', 'preview_url', 'preview_size', 'preview_renditions'] },
   { table: 'albums', columns: ['short', 'owner_hash', 'title', 'description', 'created_at'] },
   { table: 'album_files', columns: ['album_short', 'file_name', 'position'] },
   { table: 'messages', columns: ['name', 'email', 'body', 'created_at'] },

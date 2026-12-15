@@ -453,6 +453,7 @@ app.get('/api/dashboard', asyncRoute(async (req, res) => {
       size: file.size,
       uploadedAt: file.uploaded_at,
       url: publicUrl(req, `/files/${file.name}`),
+      renditions: renditionUrls(req, file),
     })),
     albums,
   });
@@ -470,6 +471,7 @@ app.get('/api/albums/:short', asyncRoute(async (req, res) => {
       mime: file.mime,
       size: file.size,
       url: publicUrl(req, `/files/${file.name}`),
+      renditions: renditionUrls(req, file),
     })),
   });
 }));
@@ -664,12 +666,28 @@ function isWatchPageRequest(req, row) {
   return true;
 }
 
+// Ladder renditions with player-ready URLs (highest first), for the
+// dashboard/album APIs and the watch page quality selector.
+function renditionUrls(req, row) {
+  try {
+    const list = JSON.parse(row.preview_renditions || '[]');
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter(r => Number(r.height) > 0)
+      .sort((a, b) => b.height - a.height)
+      .map(r => ({ height: r.height, url: publicUrl(req, `/files/${row.name}?stream=1&q=${r.height}`) }));
+  } catch { return []; }
+}
+
 function sendWatchPage(req, res, row) {
   const kind = mediaKindOf(row);
   const title = escHtml(row.original_name || row.name);
   const streamUrl = `/files/${encodeURIComponent(row.name)}?stream=1`;
+  const renditions = kind === 'video' ? renditionUrls(req, row) : [];
   const media = kind === 'video'
-    ? `<video class="plyr-player" controls playsinline preload="metadata" src="${streamUrl}"></video>`
+    ? (renditions.length > 1
+      ? `<video class="plyr-player" controls playsinline preload="metadata">${renditions.map(r => `<source src="${escHtml(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>`
+      : `<video class="plyr-player" controls playsinline preload="metadata" src="${streamUrl}"></video>`)
     : `<img class="watch-image" src="${streamUrl}" alt="${title}">`;
   const html = `<!doctype html>
 <html lang="en">
@@ -732,6 +750,7 @@ async function serveFile(req, res) {
       range: req.headers.range,
       method: req.method,
       original: req.query.original === '1',
+      quality: req.query.q ? Number(req.query.q) : undefined,
     });
   } catch (err) {
     console.error('file resolve failed:', err);
