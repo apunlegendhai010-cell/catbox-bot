@@ -94,3 +94,12 @@ test('a video above half a gigabyte still gets a conversion plan', () => {
   assert.ok(plan, 'an unplayable 700 MB container must be planned');
   assert.equal(plan.previewMime, 'video/mp4');
 });
+
+test('a stale version query still resolves to the current best bytes', () => {
+  // The shared link is /files/<name>; ?v= is only a cache key. A link copied
+  // before a conversion must keep working after it, not 404 or serve the old
+  // container, so the version never takes part in resolution.
+  const source = require('fs').readFileSync(require('path').join(__dirname, '..', 'server.js'), 'utf8');
+  const resolver = source.slice(source.indexOf('async function serveFile'), source.indexOf('function fileCacheControl'));
+  assert.ok(!/query\.v\b/.test(resolver.replace(/mediaVersion\(row\)/g, '')), 'resolution must not branch on ?v=');
+});

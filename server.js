@@ -1269,6 +1269,36 @@ if (!config.nodeMode) {
   }, 60 * 60 * 1000).unref();
 }
 
+// Reclaim originals whose only unique content is the container. Runs after any
+// conversion settles and on a timer, because the session that finished a remux
+// may have died before it could delete the source (which is how a 711 MB .ts
+// ended up sitting next to its own MP4).
+if (!config.nodeMode) {
+  const reclaimState = { running: false, lastRun: 0 };
+  const reclaimTick = async () => {
+    if (reclaimState.running) return;
+    const derivative = require('./src/derivative');
+    const storage = getStorage();
+    const pool = typeof storage.hfPool === 'function' ? storage.hfPool() : null;
+    if (!pool || !pool.enabled) return;
+    reclaimState.running = true;
+    try {
+      const result = await require('./src/reclaim').sweep({ limit: 4, probe: derivative.probeMedia, pool });
+      reclaimState.lastRun = Date.now();
+      if (result.dropped) {
+        console.log(`[reclaim] freed ${Math.round(result.bytes / 1048576)} MiB from ${result.dropped} file(s)`);
+      }
+    } catch (err) {
+      console.warn('reclaim sweep failed:', err.message);
+    } finally {
+      reclaimState.running = false;
+    }
+  };
+  app.get('/api/reclaim', (req, res) => res.json({ ok: true, lastRun: reclaimState.lastRun, running: reclaimState.running }));
+  setTimeout(() => { reclaimTick(); }, 45 * 1000).unref();
+  setInterval(reclaimTick, 60 * 60 * 1000).unref();
+}
+
 // Recover conversions that a previous session left unfinished. The durable queue
 // knows which ones nobody holds any more (a cancelled run, a killed runner), so
 // this needs no signal handling and no shutdown step: whatever was in flight is

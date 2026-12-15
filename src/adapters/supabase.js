@@ -265,6 +265,16 @@ async function findFilesByPreviewStatus(status, limit = 20) {
   );
 }
 
+/* ---------------- redundant originals ---------------- */
+
+async function findReclaimable(limit = 10) {
+  const bounded = Math.max(1, Math.min(50, Number(limit) || 10));
+  return rawSelect(
+    'files',
+    `preview_status=eq.ready&original_dropped=eq.false&storage=eq.hf&preview_key=not.is.null&object_key=not.is.null&order=uploaded_at.asc&limit=${bounded}`,
+  );
+}
+
 /* ---------------- durable conversion queue ---------------- */
 
 // Same contract as the SQLite queue in src/db.js: the row is the queue, and a
@@ -763,6 +773,7 @@ module.exports = {
   createSession, getSession, destroySession,
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
   findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
+  findReclaimable,
   enqueueConversion, claimConversion, heartbeatConversion, setConversionState,
   saveConversionCheckpoint, getConversion, dueConversions, deleteConversion,
   expiredFiles, deleteFileRows, purgeExpiredFiles,

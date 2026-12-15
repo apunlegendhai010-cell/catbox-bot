@@ -800,6 +800,24 @@ function adminUpdate(table, key, value, patch) {
   return result.changes > 0;
 }
 
+/* ---------------- redundant originals ---------------- */
+
+// Rows whose preview is ready but whose original was never settled: either the
+// session died before the cleanup ran, or the preview was adopted later.
+function findReclaimable(limit = 10) {
+  const bounded = Math.max(1, Math.min(50, Number(limit) || 10));
+  return getDb().prepare(`
+    SELECT * FROM files
+     WHERE preview_status = 'ready'
+       AND COALESCE(original_dropped, 0) = 0
+       AND storage = 'hf'
+       AND preview_key IS NOT NULL
+       AND object_key IS NOT NULL
+     ORDER BY uploaded_at ASC
+     LIMIT ?
+  `).all(bounded);
+}
+
 /* ---------------- durable conversion queue ---------------- */
 
 // A conversion is a long job on a machine that can vanish between sessions.
@@ -892,6 +910,7 @@ module.exports = {
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
   expiredFiles, deleteFileRows, purgeExpiredFiles,
   findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
+  findReclaimable,
   enqueueConversion, claimConversion, heartbeatConversion, setConversionState,
   saveConversionCheckpoint, getConversion, dueConversions, deleteConversion,
   createAlbum, getAlbum, deleteAlbum, setAlbumMeta, albumFileNames, albumFiles,

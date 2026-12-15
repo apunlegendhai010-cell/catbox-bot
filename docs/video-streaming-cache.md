@@ -253,6 +253,31 @@ never playing. `HF_DERIV_MAX_SIZE` still overrides both if you want a lower cap.
 `DERIVATIVE_QUEUE_MAX`, and only work on an already-playable MP4 is ever dropped
 under pressure — a file that cannot play as uploaded is never dropped.
 
+## One file, one link, one copy
+
+A conversion must not leave the library in a state a person cannot reason about:
+two objects for one video, a link that stops working, or bytes nobody meant to
+keep.
+
+**The link never changes.** The share URL is `/files/<name>`; the `?v=` in
+player URLs is a cache key, not part of resolution, so a link copied before a
+conversion still plays the converted file afterwards (verified against a
+version query captured before the conversion: it serves the MP4). Downloads are
+named for the bytes served, so a converted `.ts` saves as `.mp4`.
+
+**The redundant original is deleted, but only when proven.** `src/reclaim.js`
+compares the two files as media - same video codec, same duration, same audio
+codecs - and deletes the original only then. A re-encode (vp9 -> h264), a
+rebuilt audio track or a duration that drifts keeps both. Adoption is the same
+rule from the other side: if the preview object already exists (a session died
+after the upload but before the row update), it is taken as-is instead of being
+rebuilt, and the original is not touched in that pass - the sweep settles it
+afterwards.
+
+The sweep runs 45 s after boot (limit 4 per pass) and every hour, logs what it
+freed, and reports through `/api/reclaim`. `?original=1` falls back to the
+preview once the original is gone, so old "original" links keep working.
+
 ## Surviving the end of a session
 
 A session is a GitHub Actions job with a 360-minute limit, and a cancelled run
