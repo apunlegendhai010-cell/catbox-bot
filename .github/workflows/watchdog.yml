@@ -81,7 +81,7 @@ jobs:
           last_conclusion="$(echo "$json" | jq -r '.workflow_runs[0].conclusion // "none"')"
           chain=$((last_number + 1))
 
-          gh workflow run "$BOT_WORKFLOW" --ref "$branch" \
+          gh workflow run "$BOT_WORKFLOW" --repo "$repo" --ref "$branch" \
             -f triggered_by="session-chain:$chain"
           echo "Dispatched $BOT_WORKFLOW (session-chain:$chain); previous session concluded: $last_conclusion."
 
