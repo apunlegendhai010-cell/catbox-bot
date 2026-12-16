@@ -131,9 +131,21 @@ async function activeRuns(env, repo, workflow) {
 }
 
 async function dispatchWorkflow(env, repo, workflow) {
+  // Resolve the repo's current default branch at dispatch time. A hardcoded
+  // REF breaks silently when a repo is migrated/renamed and its default
+  // branch changes: every dispatch then 422s ('No ref found for: master')
+  // and the service stays down no matter how many ticks fire (this exact
+  // failure kept Supabase down ~5h on 2026-12-16).
+  let ref = cfg(env).REF;
+  try {
+    const repoRes = await ghFetch(env, `/repos/${repo}`);
+    if (repoRes.status === 200 && repoRes.body && repoRes.body.default_branch) {
+      ref = repoRes.body.default_branch;
+    }
+  } catch { /* fall back to the configured REF */ }
   const res = await ghFetch(env, `/repos/${repo}/actions/workflows/${workflow}/dispatches`, {
     method: 'POST',
-    body: JSON.stringify({ ref: cfg(env).REF }),
+    body: JSON.stringify({ ref }),
   });
   return { ok: res.status === 204, status: res.status, error: res.body && res.body.message };
 }
