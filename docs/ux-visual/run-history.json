@@ -1,0 +1,13 @@
+{
+  "runs": [
+    {
+      "date": "2026-12-16",
+      "url": "https://mew-pocket.de5.net/",
+      "clusters_fixed": ["F1-internal-proxy", "F3-user-redirect", "F4-favicon", "F6-scroll-restore", "F7-tap-target"],
+      "clusters_partial": ["F5-asset-caching (blocked by Pages/zone cache layer; content fresh)"],
+      "deferred": ["F2-credits-orphan", "F8-contact-fold", "F9-turnstile-headless", "F10-fileview-title", "admin+dashboard (no test account)"],
+      "commits": ["edge /internal/ proxy", "watchman default-branch fix", "ux fixes (favicon, /user/, cache, scroll, tap targets)", "purge-cdn workflow", "marker header added+removed"],
+      "worker_versions": ["9ef94441 (edge /internal/)", "50be5268 (ux fixes)", "19bebd9c (final)"]
+    }
+  ]
+}
