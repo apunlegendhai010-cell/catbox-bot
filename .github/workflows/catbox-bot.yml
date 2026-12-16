@@ -2,7 +2,7 @@ name: Catbox Bot (Supabase metadata)
 
 # Runs on a windows-latest GitHub-hosted runner. This workflow exists only to
 # keep the Catbox control plane online. Supabase/Redis are hosted by a SEPARATE
-# workflow in the mew-pocket/Supabase-Actions repo; they must overlap because
+# workflow in the apunlegendhai010-cell/Supabase-Actions repo; they must overlap because
 # the bot uses them for metadata. Each service owns its own Cloudflare tunnel,
 # so concurrent sessions do not fight over ingress.
 #
@@ -715,4 +715,4 @@ jobs:
           if-no-files-found: ignore
 
 
-# Re-indexed after repository migration to iamoxyg3nnn-cloud.
+# Re-indexed after repository migration to apunlegendhai010-cell.

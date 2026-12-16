@@ -19,7 +19,7 @@ Everything below was set up and verified live. No user actions remain.
 ## Deploy credentials
 - API token `mewpocket-pages-deploy` (Pages Write + Account Settings Read,
   expires 2027-12-02) is stored in local `.env` as `CLOUDFLARE_PAGES_DEPLOY_TOKEN`
-  and as the repo secret `CLOUDFLARE_API_TOKEN` on `iamoxyg3nnn-cloud/catbox-bot`.
+  and as the repo secret `CLOUDFLARE_API_TOKEN` on `apunlegendhai010-cell/catbox-bot`.
 
 ## Notes
 - The Pages project remains direct-upload (Cloudflare does not allow attaching

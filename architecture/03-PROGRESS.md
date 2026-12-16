@@ -516,7 +516,7 @@ Security: the token was shared in chat and the owner will rotate it later.
 When rotating, update BOTH places or the per-start IP refresh silently stops
 (it only prints a warning; the ASN rule keeps the DB working regardless):
 
-  1. repo secret  `gh secret set CLOUDFLARE_FIREWALL_TOKEN --repo iamoxyg3nnn-cloud/catbox-bot`
+  1. repo secret  `gh secret set CLOUDFLARE_FIREWALL_TOKEN --repo apunlegendhai010-cell/catbox-bot`
   2. local `.env`  `CLOUDFLARE_FIREWALL_TOKEN=...`
 
 A rotated token needs Zone -> Firewall Services: Edit on mew-pocket.de5.net.

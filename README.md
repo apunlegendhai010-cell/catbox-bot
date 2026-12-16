@@ -270,7 +270,7 @@ returns the spoke's plain-text URL unchanged. If no spoke is healthy, it falls
 back to its own bots, so a dead spoke never causes downtime. Stale spokes (no
 heartbeat for 60s) are reaped automatically. See `PLAN.md` for the full design.
 
-Supabase + Redis remain in the separate, unmodified `mew-pocket/Supabase-Actions` repository with their own tunnel. This repository owns only the control plane.
+Supabase + Redis remain in the separate, unmodified `apunlegendhai010-cell/Supabase-Actions` repository with their own tunnel. This repository owns only the control plane.
 
 ### Enabling large uploads
 
