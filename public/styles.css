@@ -3646,6 +3646,21 @@ html[data-theme="light"] {
 }
 .bulk-delete:hover:not(:disabled) { background: rgba(140, 57, 57, .1); background: color-mix(in srgb, var(--error-text, #8c3939) 12%, transparent); }
 .bulk-delete:disabled { opacity: .45; cursor: not-allowed; }
+.bulk-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--border, #b0c9cd);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--foreground, #24464e);
+  font-weight: 600;
+  cursor: pointer;
+}
+.bulk-clear:hover:not(:disabled) { background: var(--muted, rgba(36,70,78,.08)); }
+.bulk-clear:disabled { opacity: .45; cursor: not-allowed; }
 .row-select { width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; cursor: pointer; }
 .row-select:hover { background: var(--muted, rgba(36,70,78,.08)); }
 .file-row:has(.row-select input:checked) { background: var(--muted, rgba(36,70,78,.08)); }
@@ -3656,7 +3671,8 @@ html[data-theme="light"] {
 .album-card:has(.album-select input:checked) { border-color: var(--primary, #a54d80); box-shadow: 0 0 0 1px var(--primary, #a54d80) inset; }
 .album-card h3 { padding-right: 32px; }
 @media (max-width: 760px) {
-  .bulk-bar { gap: 6px 10px; padding: 6px 8px 6px 12px; }
+  .bulk-bar { gap: 6px 8px; padding: 6px 8px 6px 12px; }
   .bulk-count { flex: 1 1 auto; }
+  .bulk-clear { padding: 0 9px; }
   .bulk-delete { flex: 1 0 100%; }
 }
