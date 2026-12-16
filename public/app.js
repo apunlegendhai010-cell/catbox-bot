@@ -1202,12 +1202,12 @@
   }
 
   function renderLibrary() {
-    const content = `<section class="page-intro"><div><span class="eyebrow">YOUR ACCOUNT</span><h1>My files</h1><p>Files uploaded while you were signed in. Signed-out uploads do not appear here.</p></div><button class="button button-primary" type="button" data-open-library-upload aria-expanded="false" aria-controls="library-upload-panel">${icon('upload', true)} Upload a file</button></section><section class="library-upload-panel" id="library-upload-panel" aria-labelledby="library-upload-title" hidden><div class="library-upload-heading"><div><span class="eyebrow">ADD TO YOUR LIBRARY</span><h2 id="library-upload-title">Upload a file</h2><p>Files uploaded here are saved to your account. Up to ${formatBytes(MAX_UPLOAD_BYTES)} per file.</p></div><button class="button button-quiet button-small" id="library-upload-close" type="button">Close</button></div><label class="library-upload-dropzone" id="library-upload-dropzone" for="library-file-input"><input class="library-upload-input" id="library-file-input" type="file" multiple aria-describedby="library-upload-hint"><span class="library-upload-prompt">${icon('upload', true)} Choose a file or drop it here</span><span class="field-hint" id="library-upload-hint">The file will be added to your account library.</span><span class="library-upload-filename" id="library-upload-filename"></span></label><div class="upload-status" id="library-upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="library-upload-progress" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" hidden><span id="library-upload-progress-bar"></span></div><div id="library-upload-result"></div></section><section class="metric-row" id="metrics"><div class="metric-card"><div class="metric-label">Files</div><div class="metric-value" id="file-count">—</div><div class="metric-foot">Available in your library</div></div><div class="metric-card"><div class="metric-label">Albums</div><div class="metric-value" id="album-count">—</div><div class="metric-foot"><a href="/user/albums.php">View albums</a></div></div><div class="metric-card"><div class="metric-label">Sharing reminder</div><div class="metric-value metric-note">${icon('shield', true)} Link access</div><div class="metric-foot">Anyone with a link can open that file</div></div></section><section class="library-card"><div class="library-head"><div><h2>Your uploads</h2><p>Search, open, copy, or remove a file you own.</p></div><label class="search-label" for="file-search">Find a file<input class="search-box" id="file-search" type="search" placeholder="Search filenames" autocomplete="off"></label></div><div class="table-labels" id="file-table-head" hidden><span>File</span><span>Size</span><span>Added</span><span class="actions-label">Actions</span></div><div class="file-list" id="file-list" aria-live="polite"><div class="loading-state" role="status">Loading your files…</div></div><p class="search-empty" id="file-search-empty" hidden>No files match that search. Try another filename.</p></section>`;
+    const content = `<section class="page-intro"><div><span class="eyebrow">YOUR ACCOUNT</span><h1>My files</h1><p>Files uploaded while you were signed in. Signed-out uploads do not appear here.</p></div><button class="button button-primary" type="button" data-open-library-upload aria-expanded="false" aria-controls="library-upload-panel">${icon('upload', true)} Upload a file</button></section><section class="library-upload-panel" id="library-upload-panel" aria-labelledby="library-upload-title" hidden><div class="library-upload-heading"><div><span class="eyebrow">ADD TO YOUR LIBRARY</span><h2 id="library-upload-title">Upload a file</h2><p>Files uploaded here are saved to your account. Up to ${formatBytes(MAX_UPLOAD_BYTES)} per file.</p></div><button class="button button-quiet button-small" id="library-upload-close" type="button">Close</button></div><label class="library-upload-dropzone" id="library-upload-dropzone" for="library-file-input"><input class="library-upload-input" id="library-file-input" type="file" multiple aria-describedby="library-upload-hint"><span class="library-upload-prompt">${icon('upload', true)} Choose a file or drop it here</span><span class="field-hint" id="library-upload-hint">The file will be added to your account library.</span><span class="library-upload-filename" id="library-upload-filename"></span></label><div class="upload-status" id="library-upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="library-upload-progress" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" hidden><span id="library-upload-progress-bar"></span></div><div id="library-upload-result"></div></section><section class="metric-row" id="metrics"><div class="metric-card"><div class="metric-label">Files</div><div class="metric-value" id="file-count">—</div><div class="metric-foot">Available in your library</div></div><div class="metric-card"><div class="metric-label">Albums</div><div class="metric-value" id="album-count">—</div><div class="metric-foot"><a href="/user/albums.php">View albums</a></div></div><div class="metric-card"><div class="metric-label">Sharing reminder</div><div class="metric-value metric-note">${icon('shield', true)} Link access</div><div class="metric-foot">Anyone with a link can open that file</div></div></section><section class="library-card"><div class="library-head"><div><h2>Your uploads</h2><p>Search, open, copy, or remove a file you own.</p></div><label class="search-label" for="file-search">Find a file<input class="search-box" id="file-search" type="search" placeholder="Search filenames" autocomplete="off"></label></div><div class="bulk-bar" id="file-bulk-bar" role="region" aria-label="Bulk file actions" hidden><label class="bulk-check"><input type="checkbox" id="file-select-all"><span>Select all</span></label><span class="bulk-count" id="file-selected-count" aria-live="polite">0 selected</span><button class="bulk-delete" id="file-bulk-delete" type="button" disabled>Delete selected</button></div><div class="table-labels" id="file-table-head" hidden><span class="select-cell" aria-hidden="true"></span><span>File</span><span>Size</span><span>Added</span><span class="actions-label">Actions</span></div><div class="file-list" id="file-list" aria-live="polite"><div class="loading-state" role="status">Loading your files…</div></div><p class="search-empty" id="file-search-empty" hidden>No files match that search. Try another filename.</p></section>`;
     return shell('library', content);
   }
 
   function renderAlbums() {
-    const content = `<section class="page-intro"><div><span class="eyebrow">YOUR ACCOUNT</span><h1>Albums</h1><p>Group files you own into one shareable page. Anyone with its link can view it.</p></div><a class="button button-quiet" href="/user/index.php">My files</a></section><section class="library-card"><div class="library-head"><div><h2>Your albums</h2><p>Each album has a title, an optional note, and selected files.</p></div><button class="button button-dark button-small" id="new-album" aria-expanded="false" aria-controls="album-form-wrap">${icon('album', true)} New album</button></div><div class="album-grid" id="album-grid" aria-live="polite"><div class="loading-state" role="status">Loading your albums…</div></div></section><section class="library-card album-form-card" id="album-form-wrap" hidden><div class="library-head"><div><h2 id="album-form-title">Create an album</h2><p>Give it a title, then select at least one file from your library.</p></div></div><form class="album-form" id="album-form"><div class="field-group"><label class="field-label" for="album-title">Album title</label><input class="field" id="album-title" name="title" maxlength="200" required></div><div class="field-group"><label class="field-label" for="album-desc">Description <span class="muted">(optional)</span></label><textarea class="field field-textarea" id="album-desc" name="desc" maxlength="2000" rows="3"></textarea><small class="field-hint">Up to 2,000 characters.</small></div><fieldset id="album-files" class="album-file-picker" tabindex="-1" aria-describedby="album-error"><legend class="field-label">Choose files</legend><div class="loading-state" role="status">Loading your files…</div></fieldset><div id="album-error" class="auth-error" role="alert" aria-live="polite"></div><div class="album-form-actions"><button class="button button-dark" type="submit">Create album ${icon('arrow', true)}</button><button class="button button-quiet" id="cancel-album" type="button">Cancel</button></div></form></section>`;
+    const content = `<section class="page-intro"><div><span class="eyebrow">YOUR ACCOUNT</span><h1>Albums</h1><p>Group files you own into one shareable page. Anyone with its link can view it.</p></div><a class="button button-quiet" href="/user/index.php">My files</a></section><section class="library-card"><div class="library-head"><div><h2>Your albums</h2><p>Each album has a title, an optional note, and selected files.</p></div><button class="button button-dark button-small" id="new-album" aria-expanded="false" aria-controls="album-form-wrap">${icon('album', true)} New album</button></div><div class="bulk-bar" id="album-bulk-bar" role="region" aria-label="Bulk album actions" hidden><label class="bulk-check"><input type="checkbox" id="album-select-all"><span>Select all</span></label><span class="bulk-count" id="album-selected-count" aria-live="polite">0 selected</span><button class="bulk-delete" id="album-bulk-delete" type="button" disabled>Delete selected</button></div><div class="album-grid" id="album-grid" aria-live="polite"><div class="loading-state" role="status">Loading your albums…</div></div></section><section class="library-card album-form-card" id="album-form-wrap" hidden><div class="library-head"><div><h2 id="album-form-title">Create an album</h2><p>Give it a title, then select at least one file from your library.</p></div></div><form class="album-form" id="album-form"><div class="field-group"><label class="field-label" for="album-title">Album title</label><input class="field" id="album-title" name="title" maxlength="200" required></div><div class="field-group"><label class="field-label" for="album-desc">Description <span class="muted">(optional)</span></label><textarea class="field field-textarea" id="album-desc" name="desc" maxlength="2000" rows="3"></textarea><small class="field-hint">Up to 2,000 characters.</small></div><fieldset id="album-files" class="album-file-picker" tabindex="-1" aria-describedby="album-error"><legend class="field-label">Choose files</legend><div class="loading-state" role="status">Loading your files…</div></fieldset><div id="album-error" class="auth-error" role="alert" aria-live="polite"></div><div class="album-form-actions"><button class="button button-dark" type="submit">Create album ${icon('arrow', true)}</button><button class="button button-quiet" id="cancel-album" type="button">Cancel</button></div></form></section>`;
     return shell('albums', content, 'Albums');
   }
 
@@ -1330,7 +1330,7 @@
             : ['play-large', 'play', 'rewind', 'fast-forward', 'progress', 'current-time', 'duration', 'mute', 'volume', 'settings', 'pip', 'fullscreen'],
           speed: { selected: 1, options: [0.5, 0.75, 1, 1.25, 1.5, 2] },
           seekTime: 10,
-          iconUrl: '/vendor/plyr-lucide.svg',
+          iconUrl: '/vendor/plyr-lucide.svg?v=2',
           keyboard: { global: false },
           tooltips: { controls: true, seek: true },
           invertTime: false,
@@ -1511,7 +1511,7 @@
 
   function fileRow(file) {
     const originalName = file.originalName || file.name;
-    return `<article class="file-row" data-file-name="${esc(originalName.toLowerCase())}"><div class="file-main">${mediaPreview(file) ? `<span class="file-thumb"${mediaKind(file) === 'video' ? ` data-play="${esc(file.streamUrl || file.url)}" data-title="${esc(originalName)}" aria-label="Play ${esc(originalName)}"` : ''}>${mediaPreview(file)}</span>` : `<span class="file-type">${icon(fileKind(file))}</span>`}<div class="file-labels"><div class="file-name" title="${esc(originalName)}">${esc(originalName)}</div><div class="file-sub">${esc(file.name)}</div>${processingChip(file)}</div></div><span class="file-size">${fileSize(file.size)}</span><span class="file-date">${dateShort(file.uploadedAt)}</span><div class="row-actions">${mediaKind(file) === 'video' ? `<button class="icon-button" type="button" data-play="${esc(file.streamUrl || file.url)}" data-title="${esc(originalName)}" aria-label="Play ${esc(originalName)}">${icon('play', true)}</button>` : ''}<button class="icon-button" type="button" data-copy="${esc(file.url)}" aria-label="Copy link for ${esc(originalName)}">${icon('copy', true)}</button><a class="icon-button" href="${esc(file.url)}" target="_blank" rel="noopener" aria-label="Open ${esc(originalName)}">${icon('external', true)}</a><button class="icon-button" type="button" data-delete="${esc(file.name)}" aria-label="Delete ${esc(originalName)}">${icon('trash', true)}</button></div></article>`;
+    return `<article class="file-row" data-file-name="${esc(originalName.toLowerCase())}"><label class="row-select" title="Select file"><input type="checkbox" data-select-file value="${esc(file.name)}" aria-label="Select ${esc(originalName)}"></label><div class="file-main">${mediaPreview(file) ? `<span class="file-thumb"${mediaKind(file) === 'video' ? ` data-play="${esc(file.streamUrl || file.url)}" data-title="${esc(originalName)}" aria-label="Play ${esc(originalName)}"` : ''}>${mediaPreview(file)}</span>` : `<span class="file-type">${icon(fileKind(file))}</span>`}<div class="file-labels"><div class="file-name" title="${esc(originalName)}">${esc(originalName)}</div><div class="file-sub">${esc(file.name)}</div>${processingChip(file)}</div></div><span class="file-size">${fileSize(file.size)}</span><span class="file-date">${dateShort(file.uploadedAt)}</span><div class="row-actions">${mediaKind(file) === 'video' ? `<button class="icon-button" type="button" data-play="${esc(file.streamUrl || file.url)}" data-title="${esc(originalName)}" aria-label="Play ${esc(originalName)}">${icon('play', true)}</button>` : ''}<button class="icon-button" type="button" data-copy="${esc(file.url)}" aria-label="Copy link for ${esc(originalName)}">${icon('copy', true)}</button><a class="icon-button" href="${esc(file.url)}" target="_blank" rel="noopener" aria-label="Open ${esc(originalName)}">${icon('external', true)}</a><button class="icon-button" type="button" data-delete="${esc(file.name)}" aria-label="Delete ${esc(originalName)}">${icon('trash', true)}</button></div></article>`;
   }
   function renderFileList(files) {
     const target = $('#file-list');
@@ -1520,6 +1520,42 @@
       target.innerHTML = `<div class="empty-state"><span class="upload-glyph">${icon('folder')}</span><h3>Your library is ready when you are.</h3><p>Uploads you make while signed in will appear here. Keep this little space for the files you want to find again.</p><button class="button button-quiet button-small" type="button" data-open-library-upload aria-expanded="false" aria-controls="library-upload-panel">Upload your first file ${icon('arrow', true)}</button></div>`;
     } else target.innerHTML = files.map(fileRow).join('');
     startProcessingPoll(files);
+    syncFileBulkBar();
+  }
+  // Shared multi-select state for the file list and the album grid. Hidden
+  // search rows are dropped from the selection so "Delete selected" can never
+  // touch a row the user cannot see.
+  function syncBulkBar(prefix, itemSelector, rowSelector) {
+    const bar = $(`#${prefix}-bulk-bar`);
+    if (!bar) return [];
+    const all = $$(itemSelector);
+    const visible = all.filter(input => {
+      const row = input.closest(rowSelector);
+      return !row || !row.hidden;
+    });
+    const checked = all.filter(input => input.checked);
+    bar.hidden = all.length === 0;
+    const selectAll = $(`#${prefix}-select-all`);
+    if (selectAll) {
+      selectAll.disabled = visible.length === 0;
+      selectAll.checked = visible.length > 0 && visible.every(input => input.checked);
+      selectAll.indeterminate = checked.length > 0 && !selectAll.checked;
+    }
+    const count = $(`#${prefix}-selected-count`);
+    if (count) count.textContent = `${checked.length} selected`;
+    const remove = $(`#${prefix}-bulk-delete`);
+    if (remove) remove.disabled = checked.length === 0;
+    return checked.map(input => input.value);
+  }
+  function syncFileBulkBar() {
+    $$('#file-list [data-select-file]').forEach(input => {
+      const row = input.closest('.file-row');
+      if (row && row.hidden && input.checked) input.checked = false;
+    });
+    return syncBulkBar('file', '#file-list [data-select-file]', '.file-row');
+  }
+  function syncAlbumBulkBar() {
+    return syncBulkBar('album', '#album-grid [data-select-album]', '.album-card');
   }
   async function initLibrary() {
     signOut($('[data-logout]'));
@@ -1535,6 +1571,7 @@
         let visible = 0;
         $$('.file-row').forEach(row => { row.hidden = !row.dataset.fileName.includes(query); if (!row.hidden) visible++; });
         $('#file-search-empty').hidden = !data.files.length || !query || visible > 0;
+        syncFileBulkBar();
       };
       $('#file-search').oninput = applySearch;
       const fileListEl = $('#file-list');
@@ -1545,6 +1582,45 @@
       fileListEl.addEventListener('mouseout', event => {
         const v = event.target.closest('.file-thumb video');
         if (v) { v.pause(); v.currentTime = 0; }
+      });
+      fileListEl.addEventListener('change', event => {
+        if (event.target.matches('[data-select-file]')) syncFileBulkBar();
+      });
+      const selectAllFiles = $('#file-select-all');
+      if (selectAllFiles) selectAllFiles.addEventListener('change', () => {
+        $$('#file-list [data-select-file]').forEach(input => {
+          const row = input.closest('.file-row');
+          if (!row || !row.hidden) input.checked = selectAllFiles.checked;
+        });
+        syncFileBulkBar();
+      });
+      const bulkDeleteFiles = $('#file-bulk-delete');
+      if (bulkDeleteFiles) bulkDeleteFiles.addEventListener('click', async () => {
+        const names = syncFileBulkBar();
+        if (!names.length) return;
+        const label = names.length === 1 ? '1 selected file' : `${names.length} selected files`;
+        if (!window.confirm(`Delete ${label}? ${names.length === 1 ? 'Its link' : 'Their links'} will stop working. This cannot be undone.`)) return;
+        bulkDeleteFiles.disabled = true;
+        bulkDeleteFiles.textContent = 'Deleting…';
+        try {
+          const body = new FormData();
+          body.append('reqtype', 'deletefiles');
+          body.append('userhash', getCookie('userhash'));
+          body.append('files', names.join(' '));
+          const result = await fetch('/user/api.php', { method: 'POST', body });
+          const message = await result.text();
+          if (!result.ok) { toast(friendlyServerMessage(message, result) || 'The selected files could not be deleted. Try again.', 'error'); return; }
+          const removed = new Set(names);
+          data.files = data.files.filter(item => !removed.has(item.name));
+          $('#file-count').textContent = data.files.length;
+          renderFileList(data.files);
+          applySearch();
+          toast(`Deleted ${names.length} file${names.length === 1 ? '' : 's'}.`);
+        } catch (error) {
+          toast(messageForError(error, 'The selected files could not be deleted. Try again.'), 'error');
+        } finally {
+          if (bulkDeleteFiles.isConnected) { bulkDeleteFiles.textContent = 'Delete selected'; syncFileBulkBar(); }
+        }
       });
       initLibraryUpload(data, applySearch);
       $('#file-list').onclick = async event => {
@@ -1829,26 +1905,69 @@
       const newAlbumButton = $('#new-album');
       const wrap = $('#album-form-wrap');
       const fieldset = $('#album-files');
+      const fillFieldset = () => {
+        fieldset.dataset.loaded = 'true';
+        fieldset.innerHTML = data.files.length ? data.files.map(file => `<label class="album-file-option"><input type="checkbox" name="files" value="${esc(file.name)}"><span>${esc(file.originalName || file.name)} <small>${fileSize(file.size)}</small></span></label>`).join('') : '<p class="option-note">You do not have any files to add yet. Upload a file while signed in, then return here.</p>';
+      };
       function openAlbumForm() {
         wrap.hidden = false;
         newAlbumButton.setAttribute('aria-expanded', 'true');
         wrap.scrollIntoView({ behavior: 'smooth', block: 'start' });
         $('#album-title').focus();
-        if (fieldset.dataset.loaded) return;
-        fieldset.dataset.loaded = 'true';
-        fieldset.innerHTML = data.files.length ? data.files.map(file => `<label class="album-file-option"><input type="checkbox" name="files" value="${esc(file.name)}"><span>${esc(file.originalName || file.name)} <small>${fileSize(file.size)}</small></span></label>`).join('') : '<p class="option-note">You do not have any files to add yet. Upload a file while signed in, then return here.</p>';
+        if (!fieldset.dataset.loaded) fillFieldset();
       }
       const showAlbums = () => {
         if (data.albums.length) {
-          grid.innerHTML = data.albums.map(album => `<article class="album-card"><span class="album-icon">${icon('album')}</span><h3>${esc(album.title)}</h3><p>${esc(album.description || 'A collection of your files.')}</p><div class="album-url"><a href="/a/${esc(album.short)}">/a/${esc(album.short)}</a><span class="album-actions"><button class="icon-button" type="button" data-copy="${esc(location.origin)}/a/${esc(album.short)}" aria-label="Copy album link">${icon('copy', true)}</button><button class="icon-button" type="button" data-delete-album="${esc(album.short)}" aria-label="Delete album ${esc(album.title)}">${icon('trash', true)}</button></span></div></article>`).join('');
+          grid.innerHTML = data.albums.map(album => `<article class="album-card"><label class="album-select" title="Select album"><input type="checkbox" data-select-album value="${esc(album.short)}" aria-label="Select album ${esc(album.title)}"></label><span class="album-icon">${icon('album')}</span><h3>${esc(album.title)}</h3><p>${esc(album.description || 'A collection of your files.')}</p><div class="album-url"><a href="/a/${esc(album.short)}">/a/${esc(album.short)}</a><span class="album-actions"><button class="icon-button" type="button" data-copy="${esc(location.origin)}/a/${esc(album.short)}" aria-label="Copy album link">${icon('copy', true)}</button><button class="icon-button" type="button" data-delete-album="${esc(album.short)}" aria-label="Delete album ${esc(album.title)}">${icon('trash', true)}</button></span></div></article>`).join('');
+          syncAlbumBulkBar();
           return;
         }
         grid.innerHTML = data.files.length
           ? `<div class="empty-state" style="grid-column:1/-1"><span class="upload-glyph">${icon('album')}</span><h3>Your files are ready.</h3><p>You have ${data.files.length} file${data.files.length === 1 ? '' : 's'} in your library. Group them into an album to get one shareable link.</p><button class="button button-dark button-small" type="button" data-create-album>Create your first album</button></div>`
           : `<div class="empty-state" style="grid-column:1/-1"><span class="upload-glyph">${icon('album')}</span><h3>No albums yet.</h3><p>Upload a file while signed in, then come back here to group it into an album.</p><a class="button button-dark button-small" href="/user/index.php#library-upload-panel">Upload a file</a></div>`;
         grid.querySelector('[data-create-album]')?.addEventListener('click', openAlbumForm);
+        syncAlbumBulkBar();
+      };
+      const syncAfterDelete = async removedShorts => {
+        try {
+          const fresh = await getDashboard();
+          data.albums = fresh.albums;
+          data.files = fresh.files;
+        } catch {
+          data.albums = data.albums.filter(item => !removedShorts.includes(item.short));
+        }
+        fieldset.dataset.loaded = '';
+        if (!wrap.hidden) fillFieldset();
+        const count = $('#album-count'); if (count) count.textContent = data.albums.length;
+        showAlbums();
       };
       showAlbums();
+      grid.addEventListener('change', event => {
+        if (event.target.matches('[data-select-album]')) syncAlbumBulkBar();
+      });
+      const selectAllAlbums = $('#album-select-all');
+      if (selectAllAlbums) selectAllAlbums.addEventListener('change', () => {
+        $$('#album-grid [data-select-album]').forEach(input => { input.checked = selectAllAlbums.checked; });
+        syncAlbumBulkBar();
+      });
+      const bulkDeleteAlbums = $('#album-bulk-delete');
+      if (bulkDeleteAlbums) bulkDeleteAlbums.addEventListener('click', async () => {
+        const shorts = syncAlbumBulkBar();
+        if (!shorts.length) return;
+        const label = shorts.length === 1 ? '1 selected album' : `${shorts.length} selected albums`;
+        if (!window.confirm(`Delete ${label}? Their links will stop working for everyone. The videos and files in ${shorts.length === 1 ? 'this album' : 'these albums'} will also be deleted permanently.`)) return;
+        bulkDeleteAlbums.disabled = true;
+        bulkDeleteAlbums.textContent = 'Deleting…';
+        try {
+          const message = await requestDeleteAlbums(shorts);
+          await syncAfterDelete(shorts);
+          toast(message || `Deleted ${shorts.length} album${shorts.length === 1 ? '' : 's'}.`);
+        } catch (error) {
+          toast(messageForError(error, 'The selected albums could not be deleted. Try again.'), 'error');
+        } finally {
+          if (bulkDeleteAlbums.isConnected) { bulkDeleteAlbums.textContent = 'Delete selected'; syncAlbumBulkBar(); }
+        }
+      });
       grid.onclick = async event => {
         const copyButton = event.target.closest('[data-copy]');
         if (copyButton) { copyText(copyButton.dataset.copy); return; }
@@ -1856,14 +1975,12 @@
         if (!deleteButton) return;
         const album = data.albums.find(item => item.short === deleteButton.dataset.deleteAlbum);
         if (!album) return;
-        if (!window.confirm(`Delete album “${album.title}”? Its link will stop working for everyone. Files stay in your library.`)) return;
+        if (!window.confirm(`Delete album “${album.title}”? Its link will stop working for everyone. The videos and files in this album will also be deleted permanently.`)) return;
         deleteButton.disabled = true;
         try {
-          await requestDeleteAlbum(album.short);
-          data.albums = data.albums.filter(item => item.short !== album.short);
-          const count = $('#album-count'); if (count) count.textContent = data.albums.length;
-          showAlbums();
-          toast('Album deleted. Its link no longer works.');
+          const message = await requestDeleteAlbum(album.short);
+          await syncAfterDelete([album.short]);
+          toast(message || 'Album deleted. Its link no longer works.');
         } catch (error) {
           toast(messageForError(error, 'The album could not be deleted. Try again.'), 'error');
         } finally { if (deleteButton.isConnected) deleteButton.disabled = false; }
@@ -1888,23 +2005,37 @@
     } catch (error) { if (error.message !== 'Please sign in.') { const msg = messageForError(error, 'Could not load your albums. Please try again.'); $('#album-grid').innerHTML = `<div class="empty-state"><h3>We couldn't load your albums.</h3><p>${esc(msg)} Your albums have not been changed.</p><button class="button button-quiet" type="button" data-retry>Try again</button></div>`; $('#album-grid [data-retry]')?.addEventListener('click', () => location.reload()); } }
   }
   function getCookie(name) { return document.cookie.split('; ').find(cookie => cookie.startsWith(`${name}=`))?.split('=').slice(1).join('=') || ''; }
-  // Deleting an album is the plain API's deletealbum reqtype. The session
-  // cookie (or the userhash field) is checked server-side for ownership; on
-  // success the album row and its file links disappear while the files
-  // themselves stay in the library.
+  // Deleting an album uses the plain API's deletealbum reqtype. Ownership is
+  // checked server-side; on success the album, its links and the files it owns
+  // (storage objects included) are removed, and the server's summary is
+  // returned for the toast.
   async function requestDeleteAlbum(short) {
     const body = new FormData();
     body.append('reqtype', 'deletealbum');
     body.append('userhash', getCookie('userhash'));
     body.append('short', short);
     const response = await fetch('/user/api.php', { method: 'POST', body });
-    const message = await response.text();
+    const message = (await response.text()).trim();
     if (!response.ok) {
       const error = new Error(friendlyServerMessage(message, response) || 'The album could not be deleted. Try again.');
       error.status = response.status;
       throw error;
     }
-    return true;
+    return message;
+  }
+  async function requestDeleteAlbums(shorts) {
+    const body = new FormData();
+    body.append('reqtype', 'deletealbums');
+    body.append('userhash', getCookie('userhash'));
+    body.append('shorts', shorts.join(' '));
+    const response = await fetch('/user/api.php', { method: 'POST', body });
+    const message = (await response.text()).trim();
+    if (!response.ok) {
+      const error = new Error(friendlyServerMessage(message, response) || 'The selected albums could not be deleted. Try again.');
+      error.status = response.status;
+      throw error;
+    }
+    return message;
   }
 
   // Follow a 202 job response until the background Discord upload finishes.
@@ -2271,11 +2402,11 @@
       const deleteAlbumButton = $('#delete-album');
       if (deleteAlbumButton) {
         deleteAlbumButton.addEventListener('click', async () => {
-          if (!window.confirm(`Delete album “${data.album.title}”? Its link will stop working for everyone. Files stay in your library.`)) return;
+          if (!window.confirm(`Delete album “${data.album.title}”? Its link will stop working for everyone. The videos and files in this album will also be deleted permanently.`)) return;
           deleteAlbumButton.disabled = true;
           try {
-            await requestDeleteAlbum(short);
-            toast('Album deleted. Its link no longer works.');
+            const message = await requestDeleteAlbum(short);
+            toast(message || 'Album deleted. Its link no longer works.');
             location.assign('/user/albums.php');
           } catch (error) {
             toast(messageForError(error, 'The album could not be deleted. Try again.'), 'error');

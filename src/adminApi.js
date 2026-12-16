@@ -138,6 +138,7 @@ async function purgeFiles(names) {
       // request resolves a stale signed URL and answers 502 instead of 404.
       // The purge stops the edge from serving the bytes it just cached.
       await mediaCache.invalidate(name, { purge: true, row }).catch(() => {});
+      try { await require('./storyboard').forget(name); } catch { /* best effort */ }
       result.deleted.push(name);
     } catch (err) {
       result.failed.push({ name, error: `metadata: ${safeError(err)}` });
@@ -452,6 +453,22 @@ function register(app) {
       const result = await purgeFiles([value]);
       record(req, 'admin.file.delete', { name: String(value).slice(0, 200) });
       return res.json(result);
+    }
+    if (table === 'albums') {
+      // Deleting an album in the console must also delete the files it owns,
+      // not just the album row and links.
+      const album = await db.getAlbum(String(value));
+      if (!album) return res.status(404).json({ error: 'Album not found.' });
+      const names = await db.albumFileNames(album.short);
+      const owned = [];
+      for (const name of names) {
+        const row = await db.getFile(name);
+        if (row && row.owner_hash && row.owner_hash === album.owner_hash) owned.push(name);
+      }
+      const purged = owned.length ? await purgeFiles(owned) : { requested: 0, deleted: [], failed: [] };
+      await db.deleteAlbum(album.short);
+      record(req, 'admin.album.delete', { short: album.short, files: purged.deleted.length });
+      return res.json({ ok: true, table, value, files: purged.deleted.length, purged });
     }
     if (table === 'users') {
       // Deleting a user through the generic table API must purge everything the

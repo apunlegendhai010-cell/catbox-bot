@@ -151,9 +151,10 @@
   transition: transform 0.18s ease, opacity 0.16s ease;
 }
 
+/* The solid play triangle is already optically centred in its viewBox. */
 .plyr__control[data-plyr="play"] svg,
-.plyr__control--overlaid svg {
-  transform: translateX(2px);
+.plyr .plyr__control--overlaid svg {
+  transform: none;
 }
 
 .plyr__control--pressed .icon--not-pressed,
@@ -169,39 +170,59 @@
 /* --------------------------------------------------------------------------
    Big play button
    -------------------------------------------------------------------------- */
-.plyr__control--overlaid {
+/* Plyr's own rules (`plyr button { width:auto }`, the 3-class display:block
+   and hover background) outrank a single `.plyr__control--overlaid` selector,
+   which squashed the button to 38x76 and let the hover background swallow the
+   gradient. Matching its specificity (and loading later) keeps the circle
+   round, flex-centred and pink on hover. */
+.plyr.plyr--full-ui .plyr__control--overlaid {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   width: 76px;
   height: 76px;
+  min-width: 0;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.26);
   border-radius: 50%;
-  background: rgba(14, 9, 20, 0.5);
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  box-sizing: border-box;
+  background: linear-gradient(160deg, rgba(40, 24, 52, 0.72), rgba(12, 8, 18, 0.58));
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.5), 0 0 0 6px rgba(255, 255, 255, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
   color: #fff;
   transition: transform 0.18s ease, background-color 0.18s ease, border-color 0.18s ease,
-    opacity 0.18s ease;
+    box-shadow 0.18s ease, opacity 0.18s ease;
 }
 
-.plyr__control--overlaid:hover,
-.plyr__control--overlaid:focus-visible {
-  background: rgba(244, 114, 182, 0.92);
+.plyr.plyr--full-ui .plyr__control--overlaid:hover,
+.plyr.plyr--full-ui .plyr__control--overlaid:focus-visible {
+  background: linear-gradient(160deg, #f9a8d4, #f472b6);
   border-color: transparent;
+  box-shadow: 0 18px 50px rgba(244, 114, 182, 0.38), 0 0 0 8px rgba(244, 114, 182, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  color: #2a1324;
   transform: translate(-50%, -50%) scale(1.06);
   opacity: 1;
 }
 
-.plyr__control--overlaid svg {
-  width: 30px;
-  height: 30px;
-  left: 0;
-  transform: translateX(2px);
+.plyr.plyr--full-ui .plyr__control--overlaid:active {
+  transform: translate(-50%, -50%) scale(0.96);
 }
 
-.plyr__control--overlaid:hover svg,
-.plyr__control--overlaid:focus-visible svg {
-  transform: translateX(2px) scale(1.04);
+.plyr.plyr--full-ui .plyr__control--overlaid svg {
+  position: static;
+  left: auto;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  transform: none;
+}
+
+.plyr.plyr--full-ui .plyr__control--overlaid:hover svg,
+.plyr.plyr--full-ui .plyr__control--overlaid:focus-visible svg {
+  transform: scale(1.04);
 }
 
 /* --------------------------------------------------------------------------
@@ -541,12 +562,12 @@
   display: none;
 }
 
-.album-file .plyr__control--overlaid {
+.album-file .plyr.plyr--full-ui .plyr__control--overlaid {
   width: 54px;
   height: 54px;
 }
 
-.album-file .plyr__control--overlaid svg {
+.album-file .plyr.plyr--full-ui .plyr__control--overlaid svg {
   width: 22px;
   height: 22px;
 }

@@ -35,7 +35,7 @@ async function waitForServer() {
 test.before(async () => {
   server = spawn(process.execPath, ['server.js'], {
     cwd: PROJECT,
-    env: { ...process.env, PORT: String(PORT), DATA_DIR, DISCORD_TRANSPORT: 'mock', NODE_UPLOAD_SECRET: 'test-secret', ADMIN_TOKEN: 'test-admin-token', URLUPLOAD_ALLOW_PRIVATE: '1' },
+    env: { ...process.env, PORT: String(PORT), DATA_DIR, DISCORD_TRANSPORT: 'mock', NODE_UPLOAD_SECRET: 'test-secret', ADMIN_TOKEN: 'test-admin-token', URLUPLOAD_ALLOW_PRIVATE: '1', UPLOAD_MAX_PER_MIN: '500' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   server.stderr.on('data', chunk => process.stderr.write(chunk));
@@ -507,7 +507,50 @@ test('album lifecycle with ownership protection', async () => {
 
   const deleted = await postApi([['reqtype', 'deletealbum'], ['userhash', userhash], ['short', short]]);
   assert.equal(deleted.status, 200);
+  assert.match(deleted.text, /Album deleted\. 1 file removed from storage too\./);
+  // The album's files are removed from storage and metadata, not just unlinked.
+  assert.equal((await fetch(file.text.trim())).status, 404);
+  // A file that was taken out of the album earlier stays in the library.
+  assert.equal((await fetch(added.text.trim())).status, 200);
+  const after = await fetch(`${BASE}/api/dashboard`, { headers: { cookie: sessionCookie } }).then(response => response.json());
+  assert.equal(after.files.some(item => item.name === name), false);
+  assert.equal(after.files.some(item => item.name === second), true);
   assert.equal((await postApi([['reqtype', 'deletealbum'], ['userhash', userhash], ['short', short]])).status, 404);
+});
+
+test('deletefiles removes several files in one request', async () => {
+  const one = await uploadFile([['reqtype', 'fileupload'], ['userhash', userhash]], 'batch-one.txt', 'one');
+  const two = await uploadFile([['reqtype', 'fileupload'], ['userhash', userhash]], 'batch-two.txt', 'two');
+  const n1 = one.text.trim().split('/').pop();
+  const n2 = two.text.trim().split('/').pop();
+  const del = await postApi([['reqtype', 'deletefiles'], ['userhash', userhash], ['files', `${n1} ${n2}`]]);
+  assert.equal(del.status, 200, del.text);
+  assert.match(del.text, /Removed 2 file\(s\)\./);
+  assert.equal((await fetch(one.text.trim())).status, 404);
+  assert.equal((await fetch(two.text.trim())).status, 404);
+});
+
+test('deletealbums removes several albums and their files in one request', async () => {
+  const one = await uploadFile([['reqtype', 'fileupload'], ['userhash', userhash]], 'bulk-album-one.txt', 'one');
+  const two = await uploadFile([['reqtype', 'fileupload'], ['userhash', userhash]], 'bulk-album-two.txt', 'two');
+  const n1 = one.text.trim().split('/').pop();
+  const n2 = two.text.trim().split('/').pop();
+  const a1 = (await postApi([['reqtype', 'createalbum'], ['userhash', userhash], ['title', 'Bulk One'], ['files', n1]])).text.trim().split('/').pop();
+  const a2 = (await postApi([['reqtype', 'createalbum'], ['userhash', userhash], ['title', 'Bulk Two'], ['files', n2]])).text.trim().split('/').pop();
+
+  const del = await postApi([['reqtype', 'deletealbums'], ['userhash', userhash], ['shorts', `${a1} ${a2}`]]);
+  assert.equal(del.status, 200, del.text);
+  assert.match(del.text, /Deleted 2 albums and 2 files\./);
+  assert.equal((await fetch(`${BASE}/api/albums/${a1}`)).status, 404);
+  assert.equal((await fetch(`${BASE}/api/albums/${a2}`)).status, 404);
+  assert.equal((await fetch(one.text.trim())).status, 404);
+  assert.equal((await fetch(two.text.trim())).status, 404);
+
+  // Nothing left to delete: unknown or foreign albums are refused.
+  const again = await postApi([['reqtype', 'deletealbums'], ['userhash', userhash], ['shorts', `${a1} ${a2}`]]);
+  assert.equal(again.status, 404);
+  assert.equal((await postApi([['reqtype', 'deletealbums'], ['userhash', 'ffffffffffffffffffffffffffffffffffffffff'], ['shorts', a1]])).status, 401);
+  assert.equal((await postApi([['reqtype', 'deletealbums'], ['userhash', userhash], ['shorts', '']])).status, 400);
 });
 
 test('anonymous albums exist but cannot be managed', async () => {

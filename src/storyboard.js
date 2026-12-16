@@ -457,6 +457,40 @@ async function handleSheet(req, res) {
   return res.status(200).end(buf);
 }
 
+// Drop every cached copy of a file's storyboard (used when the file itself is
+// deleted). Best effort: a leftover sprite is harmless, but cleaning it keeps
+// the bucket and disk cache honest.
+async function forget(name) {
+  if (!NAME_RE.test(String(name || ''))) return;
+  let meta = metaMem.get(name) || null;
+  if (!meta) {
+    try { meta = await cache.get(META_CACHE_PREFIX + name); } catch { meta = null; }
+  }
+  metaMem.delete(name);
+  sheetMem.delete(name);
+  failures.delete(name);
+  try {
+    await fsp.rm(path.join(localDir(), name + '.jpg'), { force: true });
+    await fsp.rm(path.join(localDir(), name + '.json'), { force: true });
+  } catch { /* not on disk */ }
+  try { await cache.del(META_CACHE_PREFIX + name); } catch { /* cache optional */ }
+  try {
+    const { getStorage } = require('./storage');
+    const storage = getStorage();
+    const pool = typeof storage.hfPool === 'function' ? storage.hfPool() : null;
+    if (pool && pool.enabled) {
+      const accounts = [];
+      const known = meta && meta.accountId && pool.get(meta.accountId);
+      if (known) accounts.push(known);
+      else for (const account of pool.accounts || []) accounts.push(account);
+      for (const account of accounts) {
+        try { await account.remove(KEY_PREFIX + name + '.jpg'); } catch { /* best effort */ }
+        try { await account.remove(KEY_PREFIX + name + '.json'); } catch { /* best effort */ }
+      }
+    }
+  } catch { /* durable cleanup optional */ }
+}
+
 function __reset() {
   metaMem.clear();
   sheetMem.clear();
@@ -471,6 +505,7 @@ module.exports = {
   handleSheet,
   layoutFor,
   isVideoRow,
+  forget,
   TILE_W,
   TILE_H,
   __reset,

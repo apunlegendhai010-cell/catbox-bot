@@ -11,6 +11,7 @@
 //   addtoalbum      form: userhash, short, files
 //   removefromalbum form: userhash, short, files
 //   deletealbum     form: userhash, short
+//   deletealbums    form: userhash, shorts (space/comma separated)
 //
 // Successful file/album operations answer with the bare URL as plain text;
 // failures answer with a 4xx status and a short plain-text reason.
@@ -30,6 +31,15 @@ const {
 } = require('./util');
 
 const MAX_TEMP_STEPS = [4, 8, 20, 40]; // retry ladder for name collisions
+
+// A deleted file must not leave its hover storyboard behind: the sheet and its
+// metadata are cached in memory, on disk, in Redis and in the HF bucket.
+async function forgetStoryboard(name) {
+  try {
+    const storyboard = require('./storyboard');
+    if (typeof storyboard.forget === 'function') await storyboard.forget(name);
+  } catch { /* best effort */ }
+}
 
 function text(res, status, body) {
   res.status(status).type('text/plain; charset=utf-8').send(String(body));
@@ -322,7 +332,7 @@ async function handleDeleteFiles(req, res) {
 
   let removed = 0;
   for (const name of names) {
-    if (!/^[a-z0-9]{1,10}(\.[a-z0-9]{1,8})?$/i.test(name)) continue;
+    if (!/^[a-z0-9]{1,12}(\.[a-z0-9]{1,8})?$/i.test(name)) continue;
     const row = await db.getFile(name);
     if (!row || row.owner_hash !== userhash) continue;
     try {
@@ -337,6 +347,7 @@ async function handleDeleteFiles(req, res) {
       // cached row and a stale signed URL, and purge the edge copies so the
       // file stops streaming from the CDN immediately.
       await mediaCache.invalidate(name, { purge: true, row }).catch(() => {});
+      await forgetStoryboard(name);
     }
   }
   return text(res, 200, `Removed ${removed} file(s).`);
@@ -424,11 +435,76 @@ async function handleRemoveFromAlbum(req, res) {
   return text(res, 200, `Removed ${removed} file(s).`);
 }
 
+// Deleting an album removes the files it owns from core storage (Discord/HF
+// objects, metadata row, edge cache, hover storyboard) as well as the album
+// links. Files owned by another account that were merely linked into the album
+// are left untouched — only their album link disappears.
+async function deleteAlbumFiles(album, userhash) {
+  const names = await db.albumFileNames(album.short);
+  const storage = getStorage();
+  let removed = 0;
+  for (const name of names) {
+    const row = await db.getFile(name);
+    if (!row) continue;
+    if (!album.owner_hash || row.owner_hash !== album.owner_hash) continue;
+    try {
+      await storage.remove(row);
+    } catch (err) {
+      console.error('album file delete failed:', err);
+      continue;
+    }
+    try {
+      if (await db.deleteFilesOwnedBy([name], userhash)) {
+        removed += 1;
+        await mediaCache.invalidate(name, { purge: true, row }).catch(() => {});
+        await forgetStoryboard(name);
+      }
+    } catch (err) {
+      console.error('album file metadata delete failed:', err);
+    }
+  }
+  return removed;
+}
+
 async function handleDeleteAlbum(req, res) {
   const album = await ownAlbum(req, res);
   if (!album) return null;
+  const userhash = ownerFromReq(req) || '';
+  const files = await deleteAlbumFiles(album, userhash);
   await db.deleteAlbum(album.short);
-  return text(res, 200, 'Album deleted.');
+  if (!files) return text(res, 200, 'Album deleted.');
+  return text(res, 200, 'Album deleted. ' + files + ' file' + (files === 1 ? '' : 's') + ' removed from storage too.');
+}
+
+// Bulk form of deletealbum: "shorts" is a whitespace/comma separated list.
+// Every album must belong to the caller; albums owned by someone else are
+// skipped (and only reported when nothing at all was deleted).
+async function handleDeleteAlbums(req, res) {
+  const userhash = ownerFromReq(req) || '';
+  const user = await db.findUserByHash(userhash);
+  if (!user) return text(res, 401, 'A valid userhash is required to manage albums.');
+  const shorts = [...new Set(String(req.body.shorts || '').split(/[\s,]+/).filter(Boolean))];
+  if (!shorts.length) return text(res, 400, 'No albums were named.');
+  if (shorts.length > 200) return text(res, 413, 'Too many albums in one request.');
+  let deleted = 0;
+  let forbidden = 0;
+  let filesRemoved = 0;
+  for (const short of shorts) {
+    if (!validShort(short)) continue;
+    const album = await db.getAlbum(short);
+    if (!album) continue;
+    if (!album.owner_hash || album.owner_hash !== userhash) { forbidden += 1; continue; }
+    const files = await deleteAlbumFiles(album, userhash);
+    await db.deleteAlbum(album.short);
+    deleted += 1;
+    filesRemoved += files;
+  }
+  if (!deleted) {
+    if (forbidden) return text(res, 403, 'You do not own those albums.');
+    return text(res, 404, 'No such album.');
+  }
+  const tail = filesRemoved ? ' and ' + filesRemoved + ' file' + (filesRemoved === 1 ? '' : 's') : '';
+  return text(res, 200, 'Deleted ' + deleted + ' album' + (deleted === 1 ? '' : 's') + tail + '.');
 }
 
 // Shared ownership gate for every mutating album request.
@@ -477,6 +553,7 @@ async function handleApi(req, res) {
     case 'addtoalbum':      return handleAddToAlbum(req, res);
     case 'removefromalbum': return handleRemoveFromAlbum(req, res);
     case 'deletealbum':     return handleDeleteAlbum(req, res);
+    case 'deletealbums':    return handleDeleteAlbums(req, res);
     default:                return text(res, 412, 'Unknown or missing reqtype.');
   }
 }

@@ -211,7 +211,7 @@ app.use(express.static(path.join(__dirname, 'public'), {
     // take effect immediately (a stale cached app.js caused misleading errors).
     // sw.js is in this list too: a stale media service worker would keep
     // answering range requests from an old cache policy.
-    if (name === 'index.html' || name === 'app.js' || name === 'timeline.js' || name === 'timeline.css' || name === 'sw.js' || name === 'upload-queue.js' || name === 'batch-ui.js') {
+    if (name === 'index.html' || name === 'app.js' || name === 'timeline.js' || name === 'timeline.css' || name === 'player.css' || name === 'sw.js' || name === 'upload-queue.js' || name === 'batch-ui.js') {
       // no-transform asks the CDN to deliver the document as written. Cloudflare
       // otherwise appends its own analytics beacon and bot-detection script to
       // the HTML, and both show up in the console as failed resources.
@@ -885,7 +885,7 @@ figcaption nav a:first-child:hover{background:#f9a8d4}
 .processing-track i{display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,#f472b6,#f9a8d4);transition:width .4s ease}
 </style>
 <link rel="stylesheet" href="/timeline.css?v=mewpocket-5">
-<link rel="stylesheet" href="/player.css?v=mewpocket-2">
+<link rel="stylesheet" href="/player.css?v=mewpocket-3">
 </head>
 <body class="watch-page">
 <main>
@@ -989,7 +989,7 @@ if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js',{scop
 document.addEventListener('DOMContentLoaded',function(){
   if(!window.Plyr)return;
   document.querySelectorAll('video.plyr-player').forEach(function(v){
-    try{new Plyr(v,{controls:['play-large','play','rewind','fast-forward','progress','current-time','duration','mute','volume','settings','pip','fullscreen'],speed:{selected:1,options:[0.5,0.75,1,1.25,1.5,2]},seekTime:10,iconUrl:'/vendor/plyr-lucide.svg',keyboard:{global:false},tooltips:{controls:true,seek:true},invertTime:false});if(window.MewTimeline)window.MewTimeline.attach(v);}catch(e){}
+    try{new Plyr(v,{controls:['play-large','play','rewind','fast-forward','progress','current-time','duration','mute','volume','settings','pip','fullscreen'],speed:{selected:1,options:[0.5,0.75,1,1.25,1.5,2]},seekTime:10,iconUrl:'/vendor/plyr-lucide.svg?v=2',keyboard:{global:false},tooltips:{controls:true,seek:true},invertTime:false});if(window.MewTimeline)window.MewTimeline.attach(v);}catch(e){}
   });
 });
 </script>
@@ -1373,6 +1373,7 @@ async function purgeExpired() {
       await getStorage().remove(row);
       await db.deleteFileRows([row.name]);
       await mediaCache.invalidate(row.name, { purge: true, row }).catch(() => {});
+      try { await storyboard.forget(row.name); } catch { /* best effort */ }
     } catch (err) {
       console.error('purge failed for', row.name, err);
     }
