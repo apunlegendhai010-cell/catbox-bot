@@ -62,7 +62,12 @@ const PROXY_EXACT = new Set([
 ]);
 
 // Backend prefixes (JSON API, file delivery).
-const PROXY_PREFIXES = ['/api/', '/files/', '/i/'];
+// /internal/ is the control plane's service-to-service surface (spoke
+// heartbeats, node registry writes). It is secret-authenticated at the origin
+// (X-Catbox-Secret -> 401 without the shared secret), but it MUST be proxied:
+// the spokes' CONTROL_PLANE_URL points at this worker host, and dropping the
+// prefix silently strands every spoke's heartbeat (2026-12-16 regression).
+const PROXY_PREFIXES = ['/api/', '/files/', '/i/', '/internal/'];
 const MEDIA_PREFIXES = ['/files/', '/i/'];
 
 // SPA routes: the browser pages Express serves from index.html on the API
