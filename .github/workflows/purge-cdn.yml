@@ -31,4 +31,4 @@ jobs:
           curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/$ZONE/purge_cache" \
             -H "Authorization: Bearer $TOKEN" \
             -H "Content-Type: application/json" \
-            -d "{\"files\":${json%,}}" | jq '{success, errors}'
+            -d "{\"files\":[${json%,}]}" | jq '{success, errors}'
