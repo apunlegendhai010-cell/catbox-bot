@@ -679,7 +679,11 @@
     let speedButton = null;
     const controls = container.querySelector('.plyr__controls');
     if (controls) {
-      const settingsButton = controls.querySelector(':scope > [data-plyr="settings"]');
+      // The settings button lives inside the .plyr__menu wrapper, so anchor
+      // the custom buttons to that wrapper (inserting before the settings
+      // button would match nothing and append them after fullscreen).
+      const settingsButton = controls.querySelector(':scope > .plyr__menu')
+        || controls.querySelector(':scope > [data-plyr="settings"]');
       const placeControl = button => {
         if (settingsButton) controls.insertBefore(button, settingsButton);
         else controls.appendChild(button);
@@ -865,6 +869,21 @@
     let activeRequest = null;
     let activeStage = '';
     const previewCache = new Map();
+
+    // Exact hover time (not the rounded capture bucket) for storyboard lookup.
+    let hoverTime = 0;
+
+    // Server storyboard: one pre-rendered sprite sheet replaces the slow
+    // hidden-<video> frame capture as the primary hover preview. The probe is
+    // kept as fallback for clips with no sheet (audio, tiny files, first hover
+    // before the sheet finishes rendering).
+    const STORYBOARD_POLL_MS = 1200;
+    const STORYBOARD_MAX_ATTEMPTS = 14;
+    const STORYBOARD_SLOW_MS = 1400;
+    let storyboard = {
+      key: '', state: 'idle', meta: null, image: null, attempts: 0,
+      timer: 0, slowTimer: 0, slow: false,
+    };
 
     // Overlay / status / autoplay state
     let shortcutsOpen = false;
@@ -1217,11 +1236,130 @@
       });
     }
 
+    // ---- Server storyboards ----
+    function storyNameFor(source) {
+      if (!source) return '';
+      try {
+        const url = new URL(source, location.href);
+        const match = /^\/(?:files|i)\/([^/]+)$/.exec(url.pathname);
+        return match ? decodeURIComponent(match[1]) : '';
+      } catch { return ''; }
+    }
+
+    function storyboardReady() {
+      return storyboard.state === 'ready' && Boolean(pvCtx && storyboard.meta && storyboard.image);
+    }
+
+    function resetStoryboard() {
+      if (storyboard.timer) { clearTimeout(storyboard.timer); storyboard.timer = 0; }
+      if (storyboard.slowTimer) { clearTimeout(storyboard.slowTimer); storyboard.slowTimer = 0; }
+      storyboard = { key: '', state: 'idle', meta: null, image: null, attempts: 0, timer: 0, slowTimer: 0, slow: false };
+      setStoryboardState('idle');
+    }
+
+    function setStoryboardState(state) {
+      try { progress.dataset.mwpStoryboard = state; } catch { /* dataset unavailable */ }
+    }
+
+    function failStoryboard() {
+      if (storyboard.timer) { clearTimeout(storyboard.timer); storyboard.timer = 0; }
+      if (storyboard.slowTimer) { clearTimeout(storyboard.slowTimer); storyboard.slowTimer = 0; }
+      storyboard.state = 'failed';
+      setStoryboardState('failed');
+      if (hoverVisible && desired) refreshPreview();
+    }
+
+    function loadStoryboardImage(data) {
+      const image = new Image();
+      image.decoding = 'async';
+      image.onload = () => {
+        if (destroyed || storyboard.key !== data.name) return;
+        if (storyboard.timer) { clearTimeout(storyboard.timer); storyboard.timer = 0; }
+        if (storyboard.slowTimer) { clearTimeout(storyboard.slowTimer); storyboard.slowTimer = 0; }
+        storyboard.meta = data;
+        storyboard.image = image;
+        storyboard.state = 'ready';
+        setStoryboardState('ready');
+        if (hoverVisible && desired) refreshPreview();
+      };
+      image.onerror = () => { if (!destroyed && storyboard.key === data.name) failStoryboard(); };
+      image.src = data.sheet;
+    }
+
+    function fetchStoryboard() {
+      const name = storyboard.key;
+      if (!name || destroyed) return;
+      fetch('/api/storyboard/' + encodeURIComponent(name), { credentials: 'same-origin', cache: 'no-store' })
+        .then(res => {
+          if (res.status === 200) return res.json();
+          if (res.status === 202) return { ready: false, status: 'pending' };
+          return { ready: false, status: 'unavailable' };
+        })
+        .then(data => {
+          if (destroyed || storyboard.key !== name) return;
+          if (data && data.ready && data.sheet) { loadStoryboardImage(data); return; }
+          if (data && data.status === 'pending' && storyboard.attempts < STORYBOARD_MAX_ATTEMPTS) {
+            storyboard.attempts += 1;
+            storyboard.timer = window.setTimeout(fetchStoryboard, STORYBOARD_POLL_MS);
+            return;
+          }
+          failStoryboard();
+        })
+        .catch(() => {
+          if (destroyed || storyboard.key !== name) return;
+          if (storyboard.attempts < 3) {
+            storyboard.attempts += 1;
+            storyboard.timer = window.setTimeout(fetchStoryboard, 2000);
+            return;
+          }
+          failStoryboard();
+        });
+    }
+
+    function requestStoryboard() {
+      if (destroyed) return;
+      const name = storyNameFor(previewSource || activeSource(video));
+      if (!name) return;
+      if (storyboard.key === name && storyboard.state !== 'idle') return;
+      resetStoryboard();
+      storyboard.key = name;
+      storyboard.state = 'loading';
+      setStoryboardState('loading');
+      fetchStoryboard();
+    }
+
+    function drawStoryboardFrame(time) {
+      if (!storyboardReady()) return false;
+      try {
+        const meta = storyboard.meta;
+        const total = mediaDuration(video) || Number(meta.duration) || 0;
+        if (!(total > 0) || !meta.count || !meta.cols || !meta.tileW) return false;
+        let index = Math.floor(clamp(time / total, 0, 0.999999) * meta.count);
+        index = clamp(index, 0, meta.count - 1);
+        const col = index % meta.cols;
+        const row = Math.floor(index / meta.cols);
+        pvCtx.clearRect(0, 0, PREVIEW_W, PREVIEW_H);
+        pvCtx.drawImage(
+          storyboard.image,
+          col * meta.tileW,
+          row * meta.tileH,
+          meta.tileW,
+          meta.tileH,
+          0, 0, PREVIEW_W, PREVIEW_H
+        );
+        preview.classList.remove('is-loading');
+        preview.classList.remove('is-bare');
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
     // ---- Preview capture queue ----
     function previewsAllowed() {
       if (previewsDisabled || !pvCtx || destroyed) return false;
       if (!duration || duration <= 0) return false;
-      if (!video.videoWidth) return false;
+      if (!video.videoWidth && !storyboardReady()) return false;
       const connection = navigator.connection || {};
       if (connection.saveData) return false;
       const type = String(connection.effectiveType || '');
@@ -1263,12 +1401,16 @@
         try { pvCtx.clearRect(0, 0, PREVIEW_W, PREVIEW_H); } catch { /* noop */ }
       }
       preview.classList.remove('is-loading', 'is-bare');
+      resetStoryboard();
     }
 
     function syncPreviewSource() {
       const source = activeSource(video);
       if (!source || source === previewSource) return false;
       resetPreviewSource(source);
+      // Standalone players warm the sheet before the first hover; album cards
+      // wait for hover so a page of cards does not render every storyboard.
+      if (canPersist || hoverVisible) requestStoryboard();
       return true;
     }
 
@@ -1434,11 +1576,35 @@
         preview.classList.add('is-bare');
         return;
       }
+      // Instant path: the pre-rendered storyboard sheet is already in memory.
+      if (storyboardReady()) {
+        if (captureTimer) { clearTimeout(captureTimer); captureTimer = 0; }
+        if (activeRequest) {
+          activeRequest.cancelled = true;
+          if (activeStage !== 'capture') { activeRequest = null; activeStage = ''; }
+        }
+        if (drawStoryboardFrame(hoverTime || desired.time)) return;
+      }
       const cached = previewCache.get(desired.key);
       if (cached) {
         if (captureTimer) { clearTimeout(captureTimer); captureTimer = 0; }
         if (activeRequest && activeRequest.key !== desired.key) activeRequest.cancelled = true;
         drawCachedFrame(cached);
+        return;
+      }
+      if (storyboard.state === 'idle') requestStoryboard();
+      // While the sheet is being rendered, hold the shimmer for a moment; only
+      // fall back to the slow probe capture if the storyboard does not arrive.
+      if (storyboard.state === 'loading' && !storyboard.slow) {
+        preview.classList.add('is-loading');
+        preview.classList.remove('is-bare');
+        if (!storyboard.slowTimer) {
+          storyboard.slowTimer = window.setTimeout(() => {
+            storyboard.slowTimer = 0;
+            storyboard.slow = true;
+            if (hoverVisible && desired) refreshPreview();
+          }, STORYBOARD_SLOW_MS);
+        }
         return;
       }
       preview.classList.add('is-loading');
@@ -1457,6 +1623,7 @@
     // Pump the single capture slot toward whatever bucket is hovered now.
     function pumpPreview() {
       if (destroyed || !hoverVisible || !desired || !desired.allowed) return;
+      if (storyboardReady()) return;
       const key = desired.key;
       const cached = previewCache.get(key);
       if (cached) {
@@ -1577,6 +1744,7 @@
       hoverMarker.style.left = (ratio * 100).toFixed(3) + '%';
 
       const time = ratioToTime(ratio);
+      hoverTime = time;
       pvTime.textContent = formatTime(time);
       updatePreviewBuffer(time);
 
@@ -1600,6 +1768,7 @@
 
       preview.classList.add('is-visible');
       syncPreviewSource();
+      requestStoryboard();
 
       if (previewsAllowed()) {
         const bucket = bucketFor(time);
@@ -3259,6 +3428,7 @@
       removePlayGuard();
       cleanups.splice(0).forEach(off => { try { off(); } catch { /* noop */ } });
       previewCache.clear();
+      resetStoryboard();
       if (probe) {
         try {
           probe.pause();

@@ -31,6 +31,7 @@ const { mediaVersion } = require('./src/mediaVersion');
 const edgeWarm = require('./src/edgeWarm');
 const derivative = require('./src/derivative');
 const derivativeProgress = require('./src/derivativeProgress');
+const storyboard = require('./src/storyboard');
 // Registers the Discord-storage conversion queuer at boot; without it the hub's
 // recovery sweep has no queuer for files that spokes stored (see
 // derivative.resumePending).
@@ -363,6 +364,11 @@ app.get('/api/reclaim', (req, res) => res.json({
   freedBytes: reclaimState.freedBytes,
   dropped: reclaimState.dropped,
 }));
+
+// Seek-bar hover storyboards: JSON metadata (202 while the sheet is being
+// rendered) and the sprite sheet image itself. See src/storyboard.js.
+app.get('/api/storyboard/:name', asyncRoute(storyboard.handleMeta));
+app.get('/api/storyboard/:name/sheet.jpg', asyncRoute(storyboard.handleSheet));
 
 // Live conversion status for the files a page is showing. Cheap on purpose:
 // it reads an in-memory map and never touches storage or the database.
@@ -858,23 +864,30 @@ ${row.storage === 'hf' ? `<link rel="preconnect" href="https://huggingface.co" c
 <link rel="dns-prefetch" href="//us.aws.cdn.hf.co">
 <link rel="dns-prefetch" href="//cas-bridge.xethub.hf.co">` : ''}
 <style>
-body{margin:0;background:#14101d;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh}
-main{width:min(960px,94vw);padding:24px 0 40px}
-.plyr{--plyr-color-main:#d81b60;border-radius:12px;overflow:hidden;background:#000}
-.watch-image{max-width:100%;max-height:82vh;display:block;margin:0 auto;border-radius:12px}
-figcaption{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:14px 2px 0;flex-wrap:wrap}
-figcaption .name{word-break:break-all}
-figcaption nav a{color:#f8bbd0;text-decoration:none;margin-left:16px}
-figcaption nav a:hover{text-decoration:underline}
-.processing{display:flex;flex-direction:column;gap:8px;margin:0 0 14px;padding:14px 16px;border-radius:12px;background:rgba(216,27,96,.12);border:1px solid rgba(216,27,96,.35)}
-.processing strong{font-size:15px;font-weight:600}
-.processing span{font-size:13px;opacity:.78}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;min-height:100vh;padding:24px 16px;display:flex;align-items:center;justify-content:center;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:radial-gradient(1100px 640px at 50% -12%,#2b1c34 0%,#171120 52%,#0b0810 100%)}
+main{width:min(1040px,100%);margin:0 auto}
+figure{margin:0}
+.plyr{--plyr-color-main:#f472b6;background:#050308}
+.watch-image{display:block;max-width:100%;max-height:82vh;margin:0 auto;border-radius:16px;box-shadow:0 24px 80px rgba(0,0,0,.5)}
+figcaption{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:14px 4px 0}
+figcaption .name{font-size:14.5px;font-weight:650;line-height:1.35;word-break:break-all;color:rgba(255,255,255,.95)}
+figcaption nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+figcaption nav a{display:inline-flex;align-items:center;min-height:36px;padding:0 14px;border:1px solid rgba(255,255,255,.14);border-radius:999px;background:rgba(255,255,255,.06);color:#fff;font-size:12.5px;font-weight:600;text-decoration:none;transition:background-color .16s ease,border-color .16s ease}
+figcaption nav a:hover{background:rgba(255,255,255,.13);border-color:rgba(255,255,255,.24);text-decoration:none}
+figcaption nav a:focus-visible{outline:2px solid #fdd5ea;outline-offset:2px}
+figcaption nav a:first-child{background:#f472b6;border-color:transparent;color:#1a1020;font-weight:700}
+figcaption nav a:first-child:hover{background:#f9a8d4}
+.processing{display:flex;flex-direction:column;gap:8px;margin:0 0 14px;padding:14px 16px;border-radius:14px;background:rgba(244,114,182,.1);border:1px solid rgba(244,114,182,.32);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+.processing strong{font-size:15px;font-weight:650}
+.processing span{font-size:13px;color:rgba(255,255,255,.72)}
 .processing-track{height:6px;border-radius:999px;background:rgba(255,255,255,.14);overflow:hidden}
-.processing-track i{display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,#d81b60,#f06292);transition:width .4s ease}
+.processing-track i{display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,#f472b6,#f9a8d4);transition:width .4s ease}
 </style>
-<link rel="stylesheet" href="/timeline.css?v=mewpocket-4">
+<link rel="stylesheet" href="/timeline.css?v=mewpocket-5">
+<link rel="stylesheet" href="/player.css?v=mewpocket-2">
 </head>
-<body>
+<body class="watch-page">
 <main>
 <figure style="margin:0">
 ${processing ? `<div class="processing" id="processing" role="status" aria-live="polite"><strong id="processing-title">${escHtml(processing.title)}</strong><span id="processing-note">${escHtml(processing.note)}</span><div class="processing-track"><i id="processing-bar"></i></div></div>` : ''}
@@ -883,7 +896,7 @@ ${media}
 </figure>
 </main>
 <script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
-<script src="/timeline.js?v=mewpocket-4" defer></script>
+<script src="/timeline.js?v=mewpocket-6" defer></script>
 ${pending ? `<script>
 // Poll the conversion until the playable version exists, then reload onto it.
 (function(){
@@ -976,7 +989,7 @@ if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js',{scop
 document.addEventListener('DOMContentLoaded',function(){
   if(!window.Plyr)return;
   document.querySelectorAll('video.plyr-player').forEach(function(v){
-    try{new Plyr(v,{controls:['play-large','restart','play','progress','current-time','duration','mute','volume','settings','pip','airplay','fullscreen'],speed:{selected:1,options:[0.5,0.75,1,1.25,1.5,2]},keyboard:{global:false},tooltips:{controls:true,seek:true},invertTime:false});if(window.MewTimeline)window.MewTimeline.attach(v);}catch(e){}
+    try{new Plyr(v,{controls:['play-large','play','rewind','fast-forward','progress','current-time','duration','mute','volume','settings','pip','fullscreen'],speed:{selected:1,options:[0.5,0.75,1,1.25,1.5,2]},seekTime:10,iconUrl:'/vendor/plyr-lucide.svg',keyboard:{global:false},tooltips:{controls:true,seek:true},invertTime:false});if(window.MewTimeline)window.MewTimeline.attach(v);}catch(e){}
   });
 });
 </script>

@@ -1326,9 +1326,11 @@
         const compact = Boolean(video.closest('.album-file'));
         new window.Plyr(video, {
           controls: compact
-            ? ['play-large', 'play', 'progress', 'current-time', 'duration', 'mute', 'volume', 'settings', 'fullscreen']
-            : ['play-large', 'restart', 'play', 'progress', 'current-time', 'duration', 'mute', 'volume', 'settings', 'pip', 'airplay', 'fullscreen'],
+            ? ['play-large', 'play', 'progress', 'current-time', 'duration', 'mute', 'settings', 'fullscreen']
+            : ['play-large', 'play', 'rewind', 'fast-forward', 'progress', 'current-time', 'duration', 'mute', 'volume', 'settings', 'pip', 'fullscreen'],
           speed: { selected: 1, options: [0.5, 0.75, 1, 1.25, 1.5, 2] },
+          seekTime: 10,
+          iconUrl: '/vendor/plyr-lucide.svg',
           keyboard: { global: false },
           tooltips: { controls: true, seek: true },
           invertTime: false,

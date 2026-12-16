@@ -112,7 +112,7 @@ video.album-image {
 
 .media-modal-box {
 	position: relative;
-	width: min(960px, 92vw);
+	width: min(1040px, 94vw);
 	margin: 0;
 }
 
@@ -134,7 +134,23 @@ video.album-image {
 	align-items: center;
 	gap: 12px;
 	color: #fff;
-	padding-top: 10px;
+	padding: 12px 4px 0;
+	font-size: 14px;
+	font-weight: 600;
+}
+.media-modal-box figcaption > span {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.media-modal-box .icon-button {
+	border-color: rgba(255, 255, 255, .18);
+	background: rgba(255, 255, 255, .08);
+	color: #fff;
+}
+.media-modal-box .icon-button:hover {
+	background: rgba(255, 255, 255, .16);
 }
 
 
