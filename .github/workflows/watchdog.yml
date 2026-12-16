@@ -1,0 +1,108 @@
+name: Session watchdog
+
+# The session workflow is dispatch-only by design (no cron on the session
+# itself). This watchdog is the external watcher that design calls for: every
+# 30 minutes it looks at the session workflow's latest run on the default
+# branch and re-dispatches it when the previous session has ended -- either
+# gracefully (the 330-minute SESSION_COMPLETE exit) or by a hosted-runner
+# death ("lost communication with the server", 6-hour job cap).
+#
+# Crash-loop circuit breaker: if the last N completed sessions all failed
+# quickly (startup crash, bad secret, ...), re-dispatching every 30 minutes
+# would just churn runners. The watchdog stops and says so instead; fix the
+# cause and dispatch manually once -- the chain resumes from there.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: catbox-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: re-dispatch session if idle
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Decide and re-dispatch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BOT_WORKFLOW: catbox-bot.yml
+          CRASH_LOOP_LIMIT: 3
+          FAST_FAIL_MINUTES: 10
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          branch="${GITHUB_DEFAULT_BRANCH:?GITHUB_DEFAULT_BRANCH is not set}"
+
+          api="repos/$repo/actions/workflows/$BOT_WORKFLOW/runs?branch=$branch&per_page=8"
+          json="$(gh api "$api")"
+
+          # 1. Still running? Then the fleet is up; nothing to do.
+          status="$(echo "$json" | jq -r '.workflow_runs[0].status // "none"')"
+          case "$status" in
+            in_progress|queued|requested|waiting)
+              echo "Session still active (status=$status); nothing to do."
+              exit 0
+              ;;
+          esac
+
+          # 2. Crash-loop circuit breaker: the N most recent *completed* runs
+          #    all failed, and all failed fast. Do not re-dispatch.
+          loop="$(echo "$json" | jq -r --argjson n "$CRASH_LOOP_LIMIT" --argjson fast "$FAST_FAIL_MINUTES" '
+            [ .workflow_runs[]
+              | select(.status == "completed")
+              | {
+                  conclusion,
+                  minutes: (((.run_started_at | fromdateiso8601) as $s
+                             | (.updated_at | fromdateiso8601)) - $s) / 60
+                }
+            ]
+            | (.[0:$n]) as $recent
+            | if ($recent | length) >= $n
+                 and all($recent[]; .conclusion == "failure" and .minutes < $fast)
+              then "crash-loop"
+              else "ok"
+              end')"
+          if [ "$loop" = "crash-loop" ]; then
+            echo "::error::Crash-loop circuit breaker tripped: the last $CRASH_LOOP_LIMIT sessions failed within ${FAST_FAIL_MINUTES} minutes each. Not re-dispatching. Fix the cause, then dispatch $BOT_WORKFLOW manually once."
+            exit 1
+          fi
+
+          # 3. Idle (last session completed, success or a lone infra failure)
+          #    -> start the next session in the chain.
+          last_number="$(echo "$json" | jq -r '.workflow_runs[0].run_number // 0')"
+          last_conclusion="$(echo "$json" | jq -r '.workflow_runs[0].conclusion // "none"')"
+          chain=$((last_number + 1))
+
+          gh workflow run "$BOT_WORKFLOW" --ref "$branch" \
+            -f triggered_by="session-chain:$chain"
+          echo "Dispatched $BOT_WORKFLOW (session-chain:$chain); previous session concluded: $last_conclusion."
+
+          {
+            echo "### Session watchdog"
+            echo "- Previous session: #$last_number ($last_conclusion)"
+            echo "- Re-dispatched as: session-chain:$chain"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 4. Confirm the dispatch actually created a run (retry briefly;
+          #    the runs list can lag a few seconds behind the dispatch).
+          ok=0
+          for _ in 1 2 3 4 5 6; do
+            sleep 5
+            new_status="$(gh api "$api" --jq '.workflow_runs[0].status')"
+            case "$new_status" in
+              queued|in_progress|requested|waiting) ok=1; break ;;
+            esac
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::Dispatch did not produce a new run within 30s; investigate manually."
+            exit 1
+          fi
+          echo "New session run confirmed (status=$new_status)."
