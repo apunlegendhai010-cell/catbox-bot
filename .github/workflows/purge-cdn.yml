@@ -26,9 +26,14 @@ jobs:
           URLS: ${{ inputs.urls }}
         run: |
           set -euo pipefail
-          IFS=' ' read -r -a arr <<< "$URLS"
-          json=$(printf '"%s",' "${arr[@]}")
+          if [ "$URLS" = "PURGE_EVERYTHING" ]; then
+            body='{"purge_everything":true}'
+          else
+            IFS=' ' read -r -a arr <<< "$URLS"
+            json=$(printf '"%s",' "${arr[@]}")
+            body="{\"files\":[${json%,}]}"
+          fi
           curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/$ZONE/purge_cache" \
             -H "Authorization: Bearer $TOKEN" \
             -H "Content-Type: application/json" \
-            -d "{\"files\":[${json%,}]}" | jq '{success, errors}'
+            -d "$body" | jq '{success, errors}'
