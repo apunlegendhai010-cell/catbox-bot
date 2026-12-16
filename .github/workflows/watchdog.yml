@@ -39,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
-          branch="${GITHUB_DEFAULT_BRANCH:?GITHUB_DEFAULT_BRANCH is not set}"
+          branch="$(gh api "repos/$repo" --jq .default_branch)"
 
           api="repos/$repo/actions/workflows/$BOT_WORKFLOW/runs?branch=$branch&per_page=8"
           json="$(gh api "$api")"
