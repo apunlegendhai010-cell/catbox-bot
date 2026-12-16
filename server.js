@@ -454,6 +454,11 @@ app.get('/api/metrics', asyncRoute(async (req, res) => {
 // Node registry consumed by the Cloudflare Worker for least-loaded routing.
 app.get('/api/nodes', asyncRoute(async (req, res) => {
   let registered = [];
+  // 'ok' when the registry was actually read, 'unavailable' when the metadata
+  // backend failed. Callers must not read an unavailable registry as "zero
+  // healthy spokes": during a Supabase restart the watchman did exactly that
+  // and dispatched a doomed session for every spoke (2026-12-16).
+  let registry = 'ok';
   try {
     registered = (await getNodeRegistry()).map(node => ({
       id: node.node_id,
@@ -468,15 +473,16 @@ app.get('/api/nodes', asyncRoute(async (req, res) => {
     }));
   } catch (err) {
     // Transient registry failure must not break the node list; serve an
-    // empty list so clients keep working.
+    // empty list so clients keep working, but say the registry is missing.
+    registry = 'unavailable';
     console.warn('[hub] node registry unavailable:', err.message);
   }
-  if (registered.length) return res.json({ nodes: registered });
+  if (registered.length) return res.json({ nodes: registered, registry });
   // Local/SQLite fallback used before any node has sent a heartbeat.
   const fallback = String(process.env.NODE_REGISTRY || '');
   let nodes = [];
   try { nodes = fallback ? JSON.parse(fallback) : []; } catch { nodes = []; }
-  res.json({ nodes: Array.isArray(nodes) ? nodes : [] });
+  res.json({ nodes: Array.isArray(nodes) ? nodes : [], registry });
 }));
 
 app.post('/internal/nodes/heartbeat', express.json({ limit: '16kb' }), asyncRoute(async (req, res) => {
