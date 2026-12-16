@@ -1293,6 +1293,14 @@ function registerQueuer(fn) {
 // whole recovery story: no signal handling, no cleanup step - a lease that is
 // not renewed is simply free again.
 async function resumePending(limit = 5) {
+  // Storage-specific queuers register themselves when their module loads. The
+  // Discord one used to be required only by the upload handler; on the hub that
+  // handler never runs (uploads are forwarded to spokes), so the hub's recovery
+  // sweep found unfinished conversions and, with no queuer accepting discord
+  // storage, failed every one of them ("no storage accepted the job"). Require
+  // both here so recovery does not depend on what the process loaded earlier.
+  try { require('./discordDerivative'); } catch { /* optional module */ }
+  try { require('./hfUpload'); } catch { /* optional module */ }
   let rows = [];
   try {
     rows = await db.dueConversions(limit);

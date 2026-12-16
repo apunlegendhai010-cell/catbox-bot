@@ -31,6 +31,10 @@ const { mediaVersion } = require('./src/mediaVersion');
 const edgeWarm = require('./src/edgeWarm');
 const derivative = require('./src/derivative');
 const derivativeProgress = require('./src/derivativeProgress');
+// Registers the Discord-storage conversion queuer at boot; without it the hub's
+// recovery sweep has no queuer for files that spokes stored (see
+// derivative.resumePending).
+require('./src/discordDerivative');
 const cache = require('./src/cache');
 const edgePurge = require('./src/edgePurge');
 
@@ -700,7 +704,16 @@ async function handleHubUpload(req, res, localHandler) {
       const staged = req.file && req.file.path;
       if (typeof req.releaseStaged === 'function') req.releaseStaged();
       if (staged) await fs.promises.unlink(staged).catch(() => {});
-      return res.status(result.status).type('text/plain; charset=utf-8').send(result.text);
+      // A spoke builds its link from its own PUBLIC_BASE_URL, which is not the
+      // public origin (spokes answered spokeN.mew-pocket.de5.net, a host that
+      // does not resolve, and a quick-tunnel host dies with its session). The
+      // bytes live in shared storage, so re-home the link on the hub origin.
+      let link = result.text.trim();
+      try {
+        const parsed = new URL(link);
+        link = publicUrl(req, `${parsed.pathname}${parsed.search}`);
+      } catch { /* keep the spoke URL verbatim */ }
+      return res.status(result.status).type('text/plain; charset=utf-8').send(link);
     }
     // A spoke that is itself overloaded is only a hard failure when there is
     // no spare local capacity either; otherwise keep the existing local fallback.

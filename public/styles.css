@@ -3585,3 +3585,10 @@ html[data-theme="light"] {
 :root[data-theme="dark"] .album-actions [data-delete-album]:hover { background:#4a2c3a; }
 /* Owner-only delete control on the shared album page header. */
 .page-intro .album-delete { align-self:flex-start; white-space:nowrap; }
+
+/* Fullscreen: Plyr's :fullscreen video rule sets height:100%, but the inline
+   modal cap above still matched the video inside the top layer and clamped it
+   to 78% of the viewport height, so fullscreen was letterboxed instead of
+   filling the screen. Same for Plyr's iOS fallback class. */
+.media-modal-box .plyr:fullscreen video,
+.media-modal-box .plyr--fullscreen-fallback video { max-height: none; height: 100%; width: 100%; }
