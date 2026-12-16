@@ -1650,6 +1650,9 @@ button:disabled { cursor:not-allowed; opacity:.62; }
 .wrap .page-intro, .wrap .page-intro > div { min-width:0; }
 .wrap .page-intro h1 { overflow-wrap:anywhere; }
 .legacy-page-header .home-button { min-height:44px; }
+/* UX audit: the temporary-uploads link measured 164x21px — under the 24px
+   minimum target size. Give it real padding without disturbing the card. */
+.classic-notice a { display:inline-block; padding: 6px 2px; }
 .auth-card { width:min(480px,calc(100% - 32px)); align-items:stretch; text-align:left; }
 .auth-card .field { width:100%; max-width:none; }
 .row-actions .icon-button { width:44px; min-width:44px; height:44px; min-height:44px; }

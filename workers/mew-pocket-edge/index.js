@@ -89,6 +89,21 @@ const PAGE_EXACT = new Set([
 // during a backend session handoff.
 const CACHEABLE_EXACT = new Set(['/api/config']);
 const CACHE_TTL_SECONDS = 60;
+
+// Versioned static assets are immutable: the ?v= query string is the cache
+// key and a deploy ships a new one, so the browser can cache them for a
+// year instead of revalidating on every visit (max-age=0 must-revalidate
+// added a round trip to every repeat page view). sw.js is excluded: a
+// service worker must revalidate to pick up deploys.
+const IMMUTABLE_ASSET_TYPES = /\.(?:css|mjs|js|svg|png|jpg|jpeg|webp|avif|gif|ico|woff2?|ttf|otf)$/i;
+function withAssetCacheHeaders(request, url, response) {
+  if (response.status !== 200 || !['GET', 'HEAD'].includes(request.method)) return response;
+  if (url.pathname === '/sw.js' || url.pathname === '/index.html') return response;
+  if (!url.searchParams.has('v') || !IMMUTABLE_ASSET_TYPES.test(url.pathname)) return response;
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+  return new Response(response.body, { status: response.status, headers });
+}
 const PROXY_RETRIES = 1;
 const RETRY_DELAY_MS = 250;
 
@@ -511,13 +526,28 @@ export default {
       return proxyWithResilience(request, url);
     }
 
+    // Browsers request /favicon.ico even when the document declares SVG/PNG
+    // icons; serve the real mark instead of a 404.
+    if (path === '/favicon.ico') {
+      const icon = await env.ASSETS.fetch(new URL('/assets/mewpocket-512.png', url.origin));
+      if (icon.status === 200) return icon;
+    }
+
+    // The bare account entry was lost in the migration; send it to sign-in
+    // instead of rendering the SPA's not-found view with an HTTP 404.
+    if (path === '/user' || path === '/user/') {
+      return Response.redirect(new URL('/user/login.php', url.origin).toString(), 308);
+    }
+
     if (isPagePath(path) && ['GET', 'HEAD'].includes(request.method)) {
       // Serve the SPA shell for the browser pages; app.js renders the page.
       return env.ASSETS.fetch(new URL('/index.html', url.origin));
     }
 
     const asset = await env.ASSETS.fetch(request);
-    if (asset.status !== 404 || !['GET', 'HEAD'].includes(request.method)) return asset;
+    if (asset.status !== 404 || !['GET', 'HEAD'].includes(request.method)) {
+      return withAssetCacheHeaders(request, url, asset);
+    }
 
     // SPA fallback: unknown browser routes render the app shell, exactly like
     // the Pages project did. This lives here rather than in

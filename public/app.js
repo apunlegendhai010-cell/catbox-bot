@@ -2286,6 +2286,17 @@
   else if (page === 'album') { initAlbum().then(() => mountArtworks('page')).catch(() => mountArtworks('page')); }
   else { app.innerHTML = `${header()}<main id="main" class="wrap page-404"><span class="eyebrow">404 ? NOT FOUND</span><h1>Nothing here just yet.</h1><p class="muted">The page may have moved. Your files are safe.</p><a class="button button-primary" href="/">Back to the upload page ${icon('arrow', true)}</a></main>${footer()}`; mountArtworks('page'); }
 
+  // A view change is a new page: stale scroll position from the previous
+  // view made pages land mid-scroll (scroll restoration carried the old
+  // offset into every SPA navigation). Honour hash targets, else go to top.
+  if (location.hash) {
+    const target = document.getElementById(location.hash.slice(1));
+    if (target) target.scrollIntoView({ block: 'start' });
+    else window.scrollTo(0, 0);
+  } else {
+    window.scrollTo(0, 0);
+  }
+
   initTheme();
   showResumeHint();
 
