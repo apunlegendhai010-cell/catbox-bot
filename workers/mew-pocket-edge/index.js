@@ -102,7 +102,6 @@ function withAssetCacheHeaders(request, url, response) {
   if (!url.searchParams.has('v') || !IMMUTABLE_ASSET_TYPES.test(url.pathname)) return response;
   const headers = new Headers(response.headers);
   headers.set('Cache-Control', 'public, max-age=31536000, immutable');
-  headers.set('X-MewPocket-Asset', '1');
   return new Response(response.body, { status: response.status, headers });
 }
 const PROXY_RETRIES = 1;
