@@ -206,7 +206,7 @@ app.use(express.static(path.join(__dirname, 'public'), {
     // take effect immediately (a stale cached app.js caused misleading errors).
     // sw.js is in this list too: a stale media service worker would keep
     // answering range requests from an old cache policy.
-    if (name === 'index.html' || name === 'app.js' || name === 'sw.js' || name === 'upload-queue.js' || name === 'batch-ui.js') {
+    if (name === 'index.html' || name === 'app.js' || name === 'timeline.js' || name === 'timeline.css' || name === 'sw.js' || name === 'upload-queue.js' || name === 'batch-ui.js') {
       // no-transform asks the CDN to deliver the document as written. Cloudflare
       // otherwise appends its own analytics beacon and bot-detection script to
       // the HTML, and both show up in the console as failed resources.
@@ -553,8 +553,11 @@ app.get('/api/albums/:short', asyncRoute(async (req, res) => {
   const album = await db.getAlbum(req.params.short);
   if (!album) return res.status(404).json({ error: 'Album not found.' });
   const files = await db.albumFiles(album.short);
+  // 'owned' lets the album page show the owner-only delete control without
+  // exposing the owner hash; deletealbum re-checks ownership server-side.
+  const owned = Boolean(req.user && album.owner_hash && req.user.userhash === album.owner_hash);
   res.json({
-    album: { title: album.title, description: album.description },
+    album: { short: album.short, title: album.title, description: album.description, owned },
     files: files.map(file => ({
       name: file.name,
       originalName: file.original_name,
@@ -836,6 +839,7 @@ function sendWatchPage(req, res, row) {
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#221d27">
 <title>${title} · MewPocket</title>
+<link rel="icon" type="image/svg+xml" href="/assets/mewpocket.svg?v=2">
 <link rel="stylesheet" href="/vendor/plyr.css?v=3.7.8">
 ${row.storage === 'hf' ? `<link rel="preconnect" href="https://huggingface.co" crossorigin>
 <link rel="dns-prefetch" href="//us.aws.cdn.hf.co">
@@ -855,6 +859,7 @@ figcaption nav a:hover{text-decoration:underline}
 .processing-track{height:6px;border-radius:999px;background:rgba(255,255,255,.14);overflow:hidden}
 .processing-track i{display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,#d81b60,#f06292);transition:width .4s ease}
 </style>
+<link rel="stylesheet" href="/timeline.css?v=mewpocket-4">
 </head>
 <body>
 <main>
@@ -865,6 +870,7 @@ ${media}
 </figure>
 </main>
 <script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
+<script src="/timeline.js?v=mewpocket-4" defer></script>
 ${pending ? `<script>
 // Poll the conversion until the playable version exists, then reload onto it.
 (function(){
@@ -957,7 +963,7 @@ if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js',{scop
 document.addEventListener('DOMContentLoaded',function(){
   if(!window.Plyr)return;
   document.querySelectorAll('video.plyr-player').forEach(function(v){
-    try{new Plyr(v,{controls:['play-large','restart','play','progress','current-time','duration','mute','volume','settings','pip','airplay','fullscreen'],speed:{selected:1,options:[0.5,0.75,1,1.25,1.5,2]},keyboard:{global:false},tooltips:{controls:true,seek:true},invertTime:false});}catch(e){}
+    try{new Plyr(v,{controls:['play-large','restart','play','progress','current-time','duration','mute','volume','settings','pip','airplay','fullscreen'],speed:{selected:1,options:[0.5,0.75,1,1.25,1.5,2]},keyboard:{global:false},tooltips:{controls:true,seek:true},invertTime:false});if(window.MewTimeline)window.MewTimeline.attach(v);}catch(e){}
   });
 });
 </script>

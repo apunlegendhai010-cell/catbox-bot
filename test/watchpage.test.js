@@ -79,6 +79,9 @@ test('browser navigation gets the Plyr watch page', async () => {
   const html = await res.text();
   assert.match(html, /plyr-player/);
   assert.match(html, /\/vendor\/plyr\.min\.js/);
+  assert.match(html, /\/timeline\.css/);
+  assert.match(html, /\/timeline\.js/);
+  assert.match(html, /MewTimeline\.attach\(v\)/);
   assert.match(html, /\?stream=1/);
 });
 

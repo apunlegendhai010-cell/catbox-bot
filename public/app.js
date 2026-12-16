@@ -1333,6 +1333,9 @@
           tooltips: { controls: true, seek: true },
           invertTime: false,
         });
+        // Shared timeline layer: buffered spans, hover frame previews, chapter
+        // ticks, resume prompt, A-B loop and keyboard shortcuts (timeline.js).
+        if (window.MewTimeline) window.MewTimeline.attach(video);
       } catch { /* keep native controls */ }
     });
   }
@@ -1835,7 +1838,7 @@
       }
       const showAlbums = () => {
         if (data.albums.length) {
-          grid.innerHTML = data.albums.map(album => `<article class="album-card"><span class="album-icon">${icon('album')}</span><h3>${esc(album.title)}</h3><p>${esc(album.description || 'A collection of your files.')}</p><div class="album-url"><a href="/a/${esc(album.short)}">/a/${esc(album.short)}</a><button class="icon-button" data-copy="${esc(location.origin)}/a/${esc(album.short)}" aria-label="Copy album link">${icon('copy', true)}</button></div></article>`).join('');
+          grid.innerHTML = data.albums.map(album => `<article class="album-card"><span class="album-icon">${icon('album')}</span><h3>${esc(album.title)}</h3><p>${esc(album.description || 'A collection of your files.')}</p><div class="album-url"><a href="/a/${esc(album.short)}">/a/${esc(album.short)}</a><span class="album-actions"><button class="icon-button" type="button" data-copy="${esc(location.origin)}/a/${esc(album.short)}" aria-label="Copy album link">${icon('copy', true)}</button><button class="icon-button" type="button" data-delete-album="${esc(album.short)}" aria-label="Delete album ${esc(album.title)}">${icon('trash', true)}</button></span></div></article>`).join('');
           return;
         }
         grid.innerHTML = data.files.length
@@ -1844,7 +1847,25 @@
         grid.querySelector('[data-create-album]')?.addEventListener('click', openAlbumForm);
       };
       showAlbums();
-      grid.onclick = event => { const button = event.target.closest('[data-copy]'); if (button) copyText(button.dataset.copy); };
+      grid.onclick = async event => {
+        const copyButton = event.target.closest('[data-copy]');
+        if (copyButton) { copyText(copyButton.dataset.copy); return; }
+        const deleteButton = event.target.closest('[data-delete-album]');
+        if (!deleteButton) return;
+        const album = data.albums.find(item => item.short === deleteButton.dataset.deleteAlbum);
+        if (!album) return;
+        if (!window.confirm(`Delete album “${album.title}”? Its link will stop working for everyone. Files stay in your library.`)) return;
+        deleteButton.disabled = true;
+        try {
+          await requestDeleteAlbum(album.short);
+          data.albums = data.albums.filter(item => item.short !== album.short);
+          const count = $('#album-count'); if (count) count.textContent = data.albums.length;
+          showAlbums();
+          toast('Album deleted. Its link no longer works.');
+        } catch (error) {
+          toast(messageForError(error, 'The album could not be deleted. Try again.'), 'error');
+        } finally { if (deleteButton.isConnected) deleteButton.disabled = false; }
+      };
       newAlbumButton.onclick = openAlbumForm;
       $('#cancel-album').onclick = () => { $('#album-form').reset(); $('#album-error').textContent = ''; $('#album-form-wrap').hidden = true; newAlbumButton.setAttribute('aria-expanded', 'false'); newAlbumButton.focus(); };
       $('#album-form').onsubmit = async event => {
@@ -1865,6 +1886,24 @@
     } catch (error) { if (error.message !== 'Please sign in.') { const msg = messageForError(error, 'Could not load your albums. Please try again.'); $('#album-grid').innerHTML = `<div class="empty-state"><h3>We couldn't load your albums.</h3><p>${esc(msg)} Your albums have not been changed.</p><button class="button button-quiet" type="button" data-retry>Try again</button></div>`; $('#album-grid [data-retry]')?.addEventListener('click', () => location.reload()); } }
   }
   function getCookie(name) { return document.cookie.split('; ').find(cookie => cookie.startsWith(`${name}=`))?.split('=').slice(1).join('=') || ''; }
+  // Deleting an album is the plain API's deletealbum reqtype. The session
+  // cookie (or the userhash field) is checked server-side for ownership; on
+  // success the album row and its file links disappear while the files
+  // themselves stay in the library.
+  async function requestDeleteAlbum(short) {
+    const body = new FormData();
+    body.append('reqtype', 'deletealbum');
+    body.append('userhash', getCookie('userhash'));
+    body.append('short', short);
+    const response = await fetch('/user/api.php', { method: 'POST', body });
+    const message = await response.text();
+    if (!response.ok) {
+      const error = new Error(friendlyServerMessage(message, response) || 'The album could not be deleted. Try again.');
+      error.status = response.status;
+      throw error;
+    }
+    return true;
+  }
 
   // Follow a 202 job response until the background Discord upload finishes.
   // Each probe is time-bounded and transient failures are retried with backoff,
@@ -2223,10 +2262,25 @@
       if (!response.ok) { const body = (await response.text()).trim(); throw new Error(response.status === 404 ? 'This album may have moved, or the link might be mistyped.' : (friendlyServerMessage(body, response) || 'This album may have moved, or the link might be mistyped.')); }
       let data; try { data = await response.json(); } catch { throw new Error(UNEXPECTED_RESPONSE_MESSAGE); }
       document.title = `${data.album.title} · MewPocket`;
-      app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div></section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file">${mediaKind(file) === 'video' ? `${Array.isArray(file.renditions) && file.renditions.length > 1 ? `<video class="album-image plyr-player" controls playsinline preload="metadata">${preferredRenditions(file.renditions).map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="album-image plyr-player" src="${esc(file.streamUrl || file.url)}" controls playsinline preload="metadata"></video>`}<p class="album-caption"><a href="${esc(file.url)}" target="_blank" rel="noopener">${esc(file.originalName)}</a><span class="album-duration" data-duration hidden></span></p>` : `<a href="${esc(file.url)}" target="_blank" rel="noopener">${mediaKind(file) === 'image' ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a>`}</article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
+      app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div>${data.album.owned ? `<button class="button button-quiet album-delete" type="button" id="delete-album">${icon('trash', true)} Delete album</button>` : ''}</section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file">${mediaKind(file) === 'video' ? `${Array.isArray(file.renditions) && file.renditions.length > 1 ? `<video class="album-image plyr-player" controls playsinline preload="metadata">${preferredRenditions(file.renditions).map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="album-image plyr-player" src="${esc(file.streamUrl || file.url)}" controls playsinline preload="metadata"></video>`}<p class="album-caption"><a href="${esc(file.url)}" target="_blank" rel="noopener">${esc(file.originalName)}</a><span class="album-duration" data-duration hidden></span></p>` : `<a href="${esc(file.url)}" target="_blank" rel="noopener">${mediaKind(file) === 'image' ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a>`}</article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
       syncRenderedTheme();
       initVideoPlayers(app);
       fitCardMedia(app);
+      const deleteAlbumButton = $('#delete-album');
+      if (deleteAlbumButton) {
+        deleteAlbumButton.addEventListener('click', async () => {
+          if (!window.confirm(`Delete album “${data.album.title}”? Its link will stop working for everyone. Files stay in your library.`)) return;
+          deleteAlbumButton.disabled = true;
+          try {
+            await requestDeleteAlbum(short);
+            toast('Album deleted. Its link no longer works.');
+            location.assign('/user/albums.php');
+          } catch (error) {
+            toast(messageForError(error, 'The album could not be deleted. Try again.'), 'error');
+            if (deleteAlbumButton.isConnected) deleteAlbumButton.disabled = false;
+          }
+        });
+      }
       document.querySelectorAll('.album-file video').forEach(video => {
         const badge = video.closest('.album-file')?.querySelector('[data-duration]');
         if (!badge) return;

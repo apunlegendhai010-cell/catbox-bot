@@ -3574,3 +3574,14 @@ html[data-theme="light"] {
 @keyframes status-pulse { 50% { opacity:.25; transform:scale(.8); } }
 @media (prefers-reduced-motion: reduce) { .file-status-dot { animation:none; } }
 :root[data-theme="dark"] .file-status { color:#f0c6d9; background:rgba(216,27,96,.22); border-color:rgba(216,27,96,.4); }
+
+/* Album card actions: copy link + delete. The buttons reuse .icon-button so
+   they keep the shared 44px tap target and both themes; only the destructive
+   colour is new. */
+.album-actions { display:flex; flex:0 0 auto; gap:4px; }
+.album-actions [data-delete-album] { color:#8c3939; }
+.album-actions [data-delete-album]:hover { background:#fbeeee; }
+:root[data-theme="dark"] .album-actions [data-delete-album] { color:#ffb6b6; }
+:root[data-theme="dark"] .album-actions [data-delete-album]:hover { background:#4a2c3a; }
+/* Owner-only delete control on the shared album page header. */
+.page-intro .album-delete { align-self:flex-start; white-space:nowrap; }
