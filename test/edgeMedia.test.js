@@ -258,6 +258,49 @@ test('a browser navigation to a share link reaches the watch page, not the media
   }
 });
 
+test('HTML responses carry a one-time Clear-Site-Data cache reset', async () => {
+  const file = makeFile(1 * MIB);
+  const watchPage = '<!doctype html><title>Watch</title>';
+  const files = { '/files/reset.mp4': { bytes: file.bytes, type: file.type, html: watchPage } };
+
+  const first = await exercise({
+    files,
+    request: new Request('https://mew-pocket.de5.net/files/reset.mp4', { headers: { accept: 'text/html' } }),
+  });
+  assert.equal(first.response.headers.get('clear-site-data'), '"cache"');
+  assert.match(first.response.headers.get('set-cookie') || '', /mwp_cc=2/);
+  assert.equal(Buffer.from(first.body).toString(), watchPage);
+
+  // The reset cookie makes it a one-time event per browser.
+  const second = await exercise({
+    files,
+    request: new Request('https://mew-pocket.de5.net/files/reset.mp4', {
+      headers: { accept: 'text/html', cookie: 'theme=dark; mwp_cc=2' },
+    }),
+  });
+  assert.equal(second.response.headers.get('clear-site-data'), null);
+  assert.equal(second.response.headers.get('set-cookie'), null);
+  assert.equal(Buffer.from(second.body).toString(), watchPage);
+});
+
+test('the SPA shell carries the same one-time cache reset', async () => {
+  const page = await exercise({
+    files: {},
+    env: {
+      ASSETS: {
+        fetch: async () => new Response('<!doctype html><title>MewPocket</title>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+      },
+    },
+    request: new Request('https://mew-pocket.de5.net/'),
+  });
+  assert.equal(page.response.status, 200);
+  assert.equal(page.response.headers.get('clear-site-data'), '"cache"');
+  assert.match(page.response.headers.get('set-cookie') || '', /mwp_cc=2/);
+});
+
 test('an HTML response to the media path is passed through, never cached as media', async () => {
   const file = makeFile(1 * MIB);
   const watchPage = '<!doctype html><title>Watch</title>';

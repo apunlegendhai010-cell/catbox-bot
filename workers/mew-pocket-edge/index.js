@@ -107,6 +107,34 @@ function withAssetCacheHeaders(request, url, response) {
 const PROXY_RETRIES = 1;
 const RETRY_DELAY_MS = 250;
 
+// One-time client cache reset. Before the navigation fix, a browser that opened
+// a /files/* share link could keep a cached 302 media redirect (upstream sent
+// immutable, max-age=1y) or an old watch page HTML (the media proxy used to
+// rewrite its cache-control to a week) together with the versioned assets that
+// page referenced. Every HTML response therefore asks the browser to drop its
+// HTTP cache once, guarded by a cookie so a browser gets the reset exactly once
+// and keeps caching normally afterwards.
+const CACHE_RESET_COOKIE = 'mwp_cc';
+const CACHE_RESET_VERSION = '2';
+function withOneTimeCacheReset(request, response) {
+  try {
+    if (!response || !['GET', 'HEAD'].includes(request.method)) return response;
+    if (!/text\/html/i.test(response.headers.get('content-type') || '')) return response;
+    const cookie = request.headers.get('cookie') || '';
+    if (new RegExp(`(?:^|;\\s*)${CACHE_RESET_COOKIE}=${CACHE_RESET_VERSION}(?:;|$)`).test(cookie)) return response;
+    const headers = new Headers(response.headers);
+    headers.set('Clear-Site-Data', '"cache"');
+    headers.append('Set-Cookie', `${CACHE_RESET_COOKIE}=${CACHE_RESET_VERSION}; Max-Age=31536000; Path=/; Secure; SameSite=Lax`);
+    return new Response(request.method === 'HEAD' ? null : response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  } catch {
+    return response;
+  }
+}
+
 /* ------------------------- media cache settings ------------------------- */
 
 // Chunk size. Aligned chunks are what let two different viewers share cache
@@ -529,7 +557,7 @@ export default {
       // with its watch page (or a redirect for non-video files) untouched,
       // keeping its private/no-store headers. Only byte requests belong in
       // the media cache.
-      if (isDocumentNavigation(request)) return proxyWithResilience(request, url);
+      if (isDocumentNavigation(request)) return withOneTimeCacheReset(request, await proxyWithResilience(request, url));
       return proxyMedia(request, url);
     }
 
@@ -548,7 +576,7 @@ export default {
       }
       // Return the upstream response untouched: Set-Cookie, CSP, Range and
       // Cache-Control headers all belong to the backend that produced them.
-      return proxyWithResilience(request, url);
+      return withOneTimeCacheReset(request, await proxyWithResilience(request, url));
     }
 
     // Browsers request /favicon.ico even when the document declares SVG/PNG
@@ -566,7 +594,7 @@ export default {
 
     if (isPagePath(path) && ['GET', 'HEAD'].includes(request.method)) {
       // Serve the SPA shell for the browser pages; app.js renders the page.
-      return env.ASSETS.fetch(new URL('/index.html', url.origin));
+      return withOneTimeCacheReset(request, await env.ASSETS.fetch(new URL('/index.html', url.origin)));
     }
 
     const asset = await env.ASSETS.fetch(request);
@@ -580,9 +608,9 @@ export default {
     // asset layer and never spend Workers request quota.
     const shell = await env.ASSETS.fetch(new URL('/index.html', url.origin));
     if (shell.status !== 200) return asset;
-    return new Response(request.method === 'HEAD' ? null : shell.body, {
+    return withOneTimeCacheReset(request, new Response(request.method === 'HEAD' ? null : shell.body, {
       status: asset.status,
       headers: shell.headers,
-    });
+    }));
   },
 };
