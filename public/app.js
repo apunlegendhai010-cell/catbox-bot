@@ -1349,7 +1349,6 @@
     (root || document).querySelectorAll('video.plyr-player:not([data-plyr])').forEach(video => {
       video.dataset.plyr = '1';
       try {
-        attachHlsPlayer(video);
         const compact = Boolean(video.closest('.album-file'));
         new window.Plyr(video, {
           controls: compact
@@ -1362,8 +1361,10 @@
           tooltips: { controls: true, seek: true },
           invertTime: false,
         });
-        // Shared timeline layer: buffered spans, hover frame previews, chapter
+        // Adaptive stream after Plyr is ready (see attachHlsPlayer), then the
+        // shared timeline layer: buffered spans, hover frame previews, chapter
         // ticks, resume prompt, A-B loop and keyboard shortcuts (timeline.js).
+        attachHlsPlayer(video);
         if (window.MewTimeline) window.MewTimeline.attach(video);
       } catch { /* keep native controls */ }
     });

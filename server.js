@@ -1053,6 +1053,12 @@ ${pending ? `<script>
 })();
 if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js',{scope:'/'}).catch(function(){});}
 document.addEventListener('DOMContentLoaded',function(){
+  if(window.Plyr)document.querySelectorAll('video.plyr-player').forEach(function(v){
+    try{new Plyr(v,{controls:['play-large','play','rewind','fast-forward','progress','current-time','duration','mute','volume','settings','pip','fullscreen'],speed:{selected:1,options:[0.5,0.75,1,1.25,1.5,2]},seekTime:10,iconUrl:'/vendor/plyr-lucide.svg?v=2',keyboard:{global:false},tooltips:{controls:true,seek:true},invertTime:false});}catch(e){}
+  });
+  // Attach the adaptive stream after Plyr has initialised: initialising Plyr
+  // on an already MSE-attached element re-requests the blob URL (harmless but
+  // noisy in the console).
   var first=document.querySelector('video.plyr-player');
   if(first){
     var master=first.getAttribute('data-hls');
@@ -1078,10 +1084,7 @@ document.addEventListener('DOMContentLoaded',function(){
       }
     }
   }
-  if(!window.Plyr)return;
-  document.querySelectorAll('video.plyr-player').forEach(function(v){
-    try{new Plyr(v,{controls:['play-large','play','rewind','fast-forward','progress','current-time','duration','mute','volume','settings','pip','fullscreen'],speed:{selected:1,options:[0.5,0.75,1,1.25,1.5,2]},seekTime:10,iconUrl:'/vendor/plyr-lucide.svg?v=2',keyboard:{global:false},tooltips:{controls:true,seek:true},invertTime:false});if(window.MewTimeline)window.MewTimeline.attach(v);}catch(e){}
-  });
+  if(window.MewTimeline)document.querySelectorAll('video.plyr-player').forEach(function(v){try{window.MewTimeline.attach(v);}catch(e){}});
 });
 </script>
 </body>
