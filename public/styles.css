@@ -3676,3 +3676,32 @@ html[data-theme="light"] {
   .bulk-clear { padding: 0 9px; }
   .bulk-delete { flex: 1 0 100%; }
 }
+
+
+/* API tokens on the Tools page */
+.token-tools { display: grid; gap: 16px; margin: 16px 0 0; }
+.token-card { display: grid; gap: 16px; padding: 18px; border: 1px solid rgba(36,70,78,.22); border-radius: 14px; background: rgba(255,255,255,.72); }
+.token-create { display: grid; gap: 8px; }
+.token-create-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.token-create-row .field { flex: 1 1 240px; max-width: 380px; }
+.token-subhead { margin: 4px 0 0; font-size: 16px; }
+.token-list { list-style: none; display: grid; gap: 8px; margin: 0; padding: 0; }
+.token-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 0; padding: 10px 12px; border: 1px solid rgba(36,70,78,.16); border-radius: 10px; }
+.token-meta { display: grid; gap: 2px; min-width: 0; }
+.token-meta strong { overflow-wrap: anywhere; }
+.token-meta .muted { font-size: 13px; }
+.token-empty { margin: 0; font-size: 14px; }
+.token-reveal-card { display: grid; gap: 10px; padding: 14px; border-left: 4px solid #3f8694; border-radius: 4px 12px 12px 4px; background: rgba(204,232,237,.62); }
+.token-reveal-card p { margin: 0; }
+.token-value-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.token-value-row code { flex: 1 1 220px; overflow-wrap: anywhere; padding: 9px 11px; border-radius: 8px; background: #fff; color: #1f3438; font-size: 14px; }
+.token-snippets { display: grid; gap: 12px; }
+.token-snippet { border: 1px solid rgba(36,70,78,.18); border-radius: 10px; overflow: hidden; background: #22343a; color: #eef6f7; }
+.token-snippet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: rgba(255,255,255,.06); font-size: 13px; font-weight: 600; }
+.token-snippet-head .button { min-height: 32px; padding: 4px 10px; font-size: 13px; }
+.token-snippet pre { margin: 0; padding: 12px; overflow-x: auto; }
+.token-snippet code { background: transparent; color: inherit; padding: 0; font-size: 13px; line-height: 1.55; white-space: pre; }
+:root[data-theme="dark"] .token-card { border-color: rgba(255,255,255,.16); background: rgba(255,255,255,.04); }
+:root[data-theme="dark"] .token-row { border-color: rgba(255,255,255,.14); }
+:root[data-theme="dark"] .token-reveal-card { background: rgba(63,134,148,.22); }
+:root[data-theme="dark"] .token-value-row code { background: #1b2225; color: #eaf3f4; }

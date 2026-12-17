@@ -33,6 +33,8 @@ const derivative = require('./src/derivative');
 const derivativeProgress = require('./src/derivativeProgress');
 const storyboard = require('./src/storyboard');
 const heatmap = require('./src/heatmap');
+const apiTokens = require('./src/apiTokens');
+const hls = require('./src/hls');
 // Registers the Discord-storage conversion queuer at boot; without it the hub's
 // recovery sweep has no queuer for files that spokes stored (see
 // derivative.resumePending).
@@ -181,6 +183,9 @@ function spokeAuth(req, res, next) {
 
 app.use(auth.sessionMiddleware);
 app.use(adminAuth.middleware);
+// Personal API tokens (ShareX / CLI) authenticate the upload API only, with
+// `Authorization: Bearer mwp_...` or `X-API-Key`. Cookie sessions still work.
+app.use('/user/api.php', apiTokens.authenticateMiddleware);
 
 // Operator-controlled maintenance switch. Only upload writes are paused;
 // downloads, account pages and the admin console itself keep working.
@@ -376,6 +381,26 @@ app.get('/api/storyboard/:name/sheet.jpg', asyncRoute(storyboard.handleSheet));
 app.get('/api/heatmap/:name', asyncRoute(heatmap.handleGet));
 app.post('/api/heatmap/:name', express.json({ limit: '8kb' }), asyncRoute(heatmap.handlePost));
 
+// Personal API tokens for ShareX and scripts: list, create, revoke.
+apiTokens.register(app);
+
+// Adaptive-bitrate HLS: master playlist and per-rendition media playlists.
+// Media segments are byte-range requests to /files/:name?stream=1&hls=1&q=N.
+app.get('/api/hls/:name/master.m3u8', asyncRoute(async (req, res) => {
+  const name = String(req.params.name || '');
+  if (!NAME_RE.test(name)) return res.status(404).type('text/plain').send('Not found.');
+  const row = await mediaCache.getRow(name, () => db.getFile(name));
+  if (!row || (row.expires_at && row.expires_at <= Date.now())) return res.status(404).type('text/plain').send('This file does not exist or has been deleted.');
+  return hls.sendMaster(res, row);
+}));
+app.get('/api/hls/:name/:variant', asyncRoute(async (req, res) => {
+  const name = String(req.params.name || '');
+  if (!NAME_RE.test(name)) return res.status(404).type('text/plain').send('Not found.');
+  const row = await mediaCache.getRow(name, () => db.getFile(name));
+  if (!row || (row.expires_at && row.expires_at <= Date.now())) return res.status(404).type('text/plain').send('This file does not exist or has been deleted.');
+  return hls.sendVariant(res, row, req.params.variant);
+}));
+
 // Live conversion status for the files a page is showing. Cheap on purpose:
 // it reads an in-memory map and never touches storage or the database.
 app.get('/api/progress', (req, res) => {
@@ -558,6 +583,7 @@ app.get('/api/dashboard', asyncRoute(async (req, res) => {
       url: publicUrl(req, `/files/${file.name}`),
       streamUrl: publicUrl(req, `/files/${file.name}?stream=1&v=${mediaVersion(file)}`),
       renditions: renditionUrls(req, file),
+      hlsUrl: hlsUrlFor(req, file),
       // A conversion running right now (or one that finished a minute ago) so
       // the card can say what is happening without a second request per file.
       processing: derivativeProgress.describe(file.name),
@@ -588,6 +614,7 @@ app.get('/api/albums/:short', asyncRoute(async (req, res) => {
       url: publicUrl(req, `/files/${file.name}`),
       streamUrl: publicUrl(req, `/files/${file.name}?stream=1&v=${mediaVersion(file)}`),
       renditions: renditionUrls(req, file),
+      hlsUrl: hlsUrlFor(req, file),
       // A conversion running right now (or one that finished a minute ago) so
       // the card can say what is happening without a second request per file.
       processing: derivativeProgress.describe(file.name),
@@ -812,6 +839,13 @@ function renditionUrls(req, row) {
   } catch { return []; }
 }
 
+// Master playlist URL for adaptive streaming, or null when the file has no
+// HLS variants yet.
+function hlsUrlFor(req, row) {
+  const path = hls.masterPathFor(row);
+  return path ? publicUrl(req, path) : null;
+}
+
 // The name a browser should save the bytes under: the upload's own name, but
 // with the extension of whatever is actually being served (a converted .mkv is
 // an MP4, a .heic preview is a JPEG).
@@ -842,6 +876,13 @@ function sendWatchPage(req, res, row) {
     ? `<a href="${downloadHref}">Download</a><a href="${originalHref}">Original${originalExt ? ` (${escHtml(originalExt.slice(1))})` : ''}</a>`
     : `<a href="${downloadHref}">Download</a>`;
   const renditions = kind === 'video' ? renditionUrls(req, row) : [];
+  const hlsMaster = kind === 'video' ? hls.masterPathFor(row) : null;
+  // Files converted before HLS existed get a one-time background remux the
+  // first time their watch page opens; the next load plays adaptively.
+  if (kind === 'video' && !hlsMaster) { try { hls.maybePackageRow(row); } catch { /* background */ } }
+  const hlsAttrs = hlsMaster
+    ? ` data-hls="${escHtml(hlsMaster)}" data-mwp-file="${escHtml(row.name)}"`
+    : '';
   // A video that is being converted cannot play yet: say so on the page rather
   // than showing a player that fails silently.
   const liveState = derivativeProgress.describe(row.name);
@@ -852,19 +893,26 @@ function sendWatchPage(req, res, row) {
       note: 'The original still downloads below. This page updates by itself when the playable version is ready.',
     }
     : null;
+  const sourceTags = renditions.length > 1
+    ? renditions
+      .slice()
+      .sort((a, b) => (b.codec === 'av1' ? 1 : 0) - (a.codec === 'av1' ? 1 : 0) || (b.height || 0) - (a.height || 0))
+      .map(r => r.codec === 'av1'
+        ? `<source src="${escHtml(r.url)}" type='video/mp4; codecs="av01.0.05M.08"' size="${r.height}" data-codec="av1">`
+        : `<source src="${escHtml(r.url)}" type="video/mp4" size="${r.height}">`)
+      .join('')
+    : `<source src="${escHtml(streamUrl)}" type="video/mp4">`;
   const media = kind === 'video'
-    ? (renditions.length > 1
-      // This page exists to play one file, so ask for the bytes immediately
-      // instead of waiting for a play click: the edge chunk cache answers the
-      // first range before the user reaches the button.
-      ? `<video class="plyr-player" controls playsinline preload="auto">${renditions
-        .slice()
-        .sort((a, b) => (b.codec === 'av1' ? 1 : 0) - (a.codec === 'av1' ? 1 : 0) || (b.height || 0) - (a.height || 0))
-        .map(r => r.codec === 'av1'
-          ? `<source src="${escHtml(r.url)}" type='video/mp4; codecs="av01.0.05M.08"' size="${r.height}" data-codec="av1">`
-          : `<source src="${escHtml(r.url)}" type="video/mp4" size="${r.height}">`)
-        .join('')}</video>`
-      : `<video class="plyr-player" controls playsinline preload="auto" src="${streamUrl}"></video>`)
+    ? (hlsMaster
+      // Adaptive stream first; the progressive sources stay as the fallback
+      // when hls.js is unavailable or every level fails.
+      ? `<video class="plyr-player" controls playsinline preload="auto"${hlsAttrs}>${sourceTags}</video>`
+      : (renditions.length > 1
+        // This page exists to play one file, so ask for the bytes immediately
+        // instead of waiting for a play click: the edge chunk cache answers the
+        // first range before the user reaches the button.
+        ? `<video class="plyr-player" controls playsinline preload="auto">${sourceTags}</video>`
+        : `<video class="plyr-player" controls playsinline preload="auto" src="${streamUrl}"></video>`))
     : `<img class="watch-image" src="${streamUrl}" alt="${title}">`;
   const html = `<!doctype html>
 <html lang="en">
@@ -911,7 +959,8 @@ ${media}
 </figure>
 </main>
 <script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
-<script src="/timeline.js?v=mewpocket-8" defer></script>
+${hlsMaster ? '<script src="/vendor/hls.min.js?v=1.6.15" defer></script>' : ''}
+<script src="/timeline.js?v=mewpocket-9" defer></script>
 ${pending ? `<script>
 // Poll the conversion until the playable version exists, then reload onto it.
 (function(){
@@ -945,6 +994,8 @@ ${pending ? `<script>
 (function(){
   var video=document.querySelector('video.plyr-player');
   if(!video)return;
+  // hls.js manages the ladder itself when the file has an adaptive stream.
+  if(video.hasAttribute('data-hls'))return;
   var sources=[].slice.call(video.querySelectorAll('source'));
   if(sources.length<2)return;
   var conn=navigator.connection||{};
@@ -1002,6 +1053,31 @@ ${pending ? `<script>
 })();
 if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js',{scope:'/'}).catch(function(){});}
 document.addEventListener('DOMContentLoaded',function(){
+  var first=document.querySelector('video.plyr-player');
+  if(first){
+    var master=first.getAttribute('data-hls');
+    if(master){
+      var Hls=window.Hls;
+      if(Hls&&Hls.isSupported()){
+        try{
+          var hls=new Hls({maxBufferLength:30,backBufferLength:30});
+          hls.loadSource(master);
+          hls.attachMedia(first);
+          window.__mwpHls=hls;
+          hls.on(Hls.Events.ERROR,function(_,data){
+            if(!data||!data.fatal)return;
+            try{hls.destroy();}catch(e){}
+            window.__mwpHls=null;
+            var src=first.querySelector('source');
+            if(src)first.src=src.getAttribute('src');
+            first.load();
+          });
+        }catch(e){}
+      }else if(first.canPlayType('application/vnd.apple.mpegurl')){
+        first.src=master;
+      }
+    }
+  }
   if(!window.Plyr)return;
   document.querySelectorAll('video.plyr-player').forEach(function(v){
     try{new Plyr(v,{controls:['play-large','play','rewind','fast-forward','progress','current-time','duration','mute','volume','settings','pip','fullscreen'],speed:{selected:1,options:[0.5,0.75,1,1.25,1.5,2]},seekTime:10,iconUrl:'/vendor/plyr-lucide.svg?v=2',keyboard:{global:false},tooltips:{controls:true,seek:true},invertTime:false});if(window.MewTimeline)window.MewTimeline.attach(v);}catch(e){}
@@ -1038,6 +1114,7 @@ async function serveFile(req, res) {
   // cache instead of re-asking the origin for a body it already has.
   // The version is part of the validator: when the transcoder swaps the bytes
   // under this name, a conditional GET must not answer 304 for the old ones.
+  const wantHls = req.query.hls === '1';
   const etag = `"${row.name}.${Number(row.size) || 0}.${mediaVersion(row)}"`;
   res.setHeader('ETag', etag);
   res.setHeader('Accept-Ranges', 'bytes');
@@ -1056,7 +1133,9 @@ async function serveFile(req, res) {
     const codec = req.query.codec ? String(req.query.codec).toLowerCase().replace(/[^a-z0-9]/g, '') : null;
     const variant = req.query.original === '1'
       ? 'original'
-      : (req.query.q ? `q:${Number(req.query.q)}${codec ? `:${codec}` : ''}` : 'default');
+      : (req.query.q
+        ? `${wantHls ? 'hls' : 'q'}:${Number(req.query.q)}${!wantHls && codec ? `:${codec}` : ''}`
+        : 'default');
     resolved = await mediaCache.resolve(name, variant, async () => {
       const result = await getStorage().resolveRequest(row, {
         range: req.headers.range,
@@ -1064,6 +1143,7 @@ async function serveFile(req, res) {
         original: req.query.original === '1',
         quality: req.query.q ? Number(req.query.q) : undefined,
         codec: codec || undefined,
+        hls: wantHls,
       });
       // Private/presigned results are request-bound: their ttlSeconds is 0 and
       // mediaCache returns them without storing anything. A shareable URL gets
@@ -1086,9 +1166,11 @@ async function serveFile(req, res) {
   // Rows recorded before the type fix carry application/octet-stream for files
   // whose name (or preview) says exactly what they are. Recover the type at
   // serve time so an older video plays instead of downloading as a blob.
-  const servedMime = (servingPreview && row.preview_mime)
-    ? row.preview_mime
-    : util.resolveMime(row.mime, row.original_name, row.name);
+  const servedMime = wantHls
+    ? (row.preview_mime || 'video/mp4')
+    : ((servingPreview && row.preview_mime)
+      ? row.preview_mime
+      : util.resolveMime(row.mime, row.original_name, row.name));
   // A saved file must carry the extension of the bytes it holds. The URL slug
   // keeps the name of the *original* upload, so a converted .mkv was saved as
   // "film.mkv" while the content was an MP4 - most players and phones then show

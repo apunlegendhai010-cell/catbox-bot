@@ -81,12 +81,24 @@ async function purgeUrls(urls) {
 // the rendition ladder are used.
 async function purgeFile(name, row = {}) {
   if (!configured()) return false;
-  let heights = [];
+  let entries = [];
   try {
     const list = JSON.parse(row.preview_renditions || '[]');
-    if (Array.isArray(list)) heights = list.map(item => item && item.height);
+    if (Array.isArray(list)) entries = list.filter(item => item && typeof item === 'object');
   } catch { /* a malformed ladder must not stop the purge */ }
-  return purgeUrls(mediaUrls(name, heights));
+  const heights = entries.map(item => item.height);
+  const urls = mediaUrls(name, heights);
+  const base = baseUrl();
+  if (base) {
+    const path = `${base}/files/${encodeURIComponent(name)}`;
+    for (const entry of entries) {
+      if (!entry || !entry.hls || !entry.height) continue;
+      urls.push(`${path}?stream=1&hls=1&q=${entry.height}`);
+      urls.push(`${base}/api/hls/${encodeURIComponent(name)}/${entry.height}.m3u8`);
+    }
+    if (entries.some(entry => entry.hls)) urls.push(`${base}/api/hls/${encodeURIComponent(name)}/master.m3u8`);
+  }
+  return purgeUrls(urls);
 }
 
 module.exports = { configured, purgeFile, purgeUrls, mediaUrls };

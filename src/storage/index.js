@@ -46,6 +46,27 @@ function renditionFor(row, quality, codec = null) {
   } catch { return null; }
 }
 
+// The HLS media object for one rendition height (the ?hls=1&q=720 byte-range
+// requests the playlist points at), shaped like a rendition for resolve().
+function hlsRenditionFor(row, quality) {
+  const wanted = Number(quality);
+  if (!wanted || !row || !row.preview_renditions) return null;
+  try {
+    const list = JSON.parse(row.preview_renditions);
+    if (!Array.isArray(list)) return null;
+    const entry = list.find(r => r && Number(r.height) === wanted && !r.codec && r.hls && (r.hls.key || r.hls.url));
+    if (!entry) return null;
+    const hls = entry.hls;
+    return {
+      height: wanted,
+      key: hls.key || null,
+      url: hls.url || null,
+      mime: 'video/mp4',
+      size: Number(hls.size) || 0,
+    };
+  } catch { return null; }
+}
+
 // Best-effort Cloudflare edge purge for a deleted file's URL variants, so a
 // copy cached at the edge cannot keep serving a deleted (or expired) file.
 // No-ops without credentials; failures never block deletion.
@@ -84,8 +105,12 @@ async function purgeEdgeForRow(row) {
     const files = [base, `${base}?stream=1`, `${base}?original=1`, `${base}?stream=1&original=1`];
     try {
       for (const r of JSON.parse(row.preview_renditions || '[]')) {
-        if (r && r.height) files.push(`${base}?stream=1&q=${r.height}`);
+        if (r && r.height) {
+          files.push(`${base}?stream=1&q=${r.height}`);
+          if (r.hls) files.push(`${base}?stream=1&hls=1&q=${r.height}`);
+        }
       }
+      files.push(`https://${host}/api/hls/${row.name}/master.m3u8`);
     } catch { /* bad JSON: purge the base variants only */ }
     const res = await fetch(`https://api.cloudflare.com/client/v4/zones/${zoneId}/purge_cache`, {
       method: 'POST',
@@ -116,7 +141,7 @@ function getStorage() {
     // Everything a caller needs to fetch the bytes. Public objects are a plain
     // URL. A private object is either a presigned URL (redirect mode) or a
     // header-signed request the caller must fetch itself (proxy mode).
-    async resolveRequest(row, { range, method, original, quality, codec } = {}) {
+    async resolveRequest(row, { range, method, original, quality, codec, hls } = {}) {
       const verb = method === 'HEAD' ? 'HEAD' : 'GET';
       // When the original was removed after a pure container rewrite there is
       // nothing left to fetch: the preview IS the file.
@@ -129,9 +154,9 @@ function getStorage() {
           // streams them through this origin; redirect mode hands the browser a
           // signature bound to this exact HTTP method (S3 presigned URLs are not
           // method-agnostic, so a HEAD must be signed as HEAD).
-          const rendition = !original ? renditionFor(row, quality) : null;
+          const rendition = !original ? (hls ? hlsRenditionFor(row, quality) : renditionFor(row, quality)) : null;
           const key = rendition
-            ? rendition.key
+            ? (rendition.key || rendition.url)
             : (!original && row.preview_status === 'ready' && row.preview_key ? row.preview_key : row.object_key);
           if (config.large.privateDelivery === 'proxy'
             && typeof account.signedGetRequest === 'function') {
@@ -149,7 +174,7 @@ function getStorage() {
           };
         }
       }
-      return { url: await this.resolve(row, { original, quality, codec }), headers: null };
+      return { url: await this.resolve(row, { original, quality, codec, hls }), headers: null };
     },
 
     // A large-path row carries its bucket account and object key. Public
@@ -157,10 +182,10 @@ function getStorage() {
     // Once a transcoded derivative is ready it is served instead of the
     // original (MP4/JPG plays inline where QuickTime/HEIC does not), unless
     // the caller asks for the original bytes.
-    resolve(row, { original, quality, codec } = {}) {
+    resolve(row, { original, quality, codec, hls } = {}) {
       original = Boolean(original) && !(row && row.original_dropped);
       if (row && row.storage === 'hf') {
-        const rendition = !original ? renditionFor(row, quality, codec) : null;
+        const rendition = !original ? (hls ? hlsRenditionFor(row, quality) : renditionFor(row, quality, codec)) : null;
         const usePreview = !original && row.preview_status === 'ready' && row.preview_key;
         const account = hf && hf.get(row.account_id);
         if (!account) {
@@ -176,7 +201,7 @@ function getStorage() {
           // Private buckets are not anonymously readable, so every request
           // gets a fresh short-lived signature. Flipping a bucket from public
           // to private therefore takes effect immediately, with no backfill.
-          const key = rendition ? rendition.key : (usePreview ? row.preview_key : row.object_key);
+          const key = rendition ? (rendition.key || rendition.url) : (usePreview ? row.preview_key : row.object_key);
           return account.signedGetUrl(key, {
             expires: config.large.presignTtlSeconds,
           });
@@ -207,7 +232,11 @@ function getStorage() {
           try { await hf.removeObject(row.account_id, row.preview_key, primarySize); } catch { /* best-effort */ }
         }
         for (const r of renditions) {
-          if (!r || !r.key || r.key === row.object_key || r.key === row.preview_key) continue;
+          if (!r) continue;
+          if (r.hls && r.hls.key && r.hls.key !== row.object_key) {
+            try { await hf.removeObject(row.account_id, r.hls.key, Number(r.hls.size) || 0); } catch { /* best-effort */ }
+          }
+          if (!r.key || r.key === row.object_key || r.key === row.preview_key) continue;
           try { await hf.removeObject(row.account_id, r.key, Number(r.size) || 0); } catch { /* best-effort */ }
         }
         await purgeEdgeForRow(row);
@@ -257,4 +286,4 @@ function getStorage() {
   return instance;
 }
 
-module.exports = { getStorage, renditionFor };
+module.exports = { getStorage, renditionFor, hlsRenditionFor };

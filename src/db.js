@@ -70,6 +70,19 @@ function getDb() {
       expires_at INTEGER NOT NULL
     );
 
+    -- Personal API tokens (ShareX, scripts, CLI). Only the SHA-256 of the
+    -- token is stored; the plaintext is shown once when it is created.
+    CREATE TABLE IF NOT EXISTS api_tokens (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id      INTEGER NOT NULL,
+      label        TEXT NOT NULL DEFAULT '',
+      token_hash   TEXT NOT NULL UNIQUE,
+      token_prefix TEXT NOT NULL,
+      created_at   INTEGER NOT NULL,
+      last_used_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id);
+
     CREATE TABLE IF NOT EXISTS messages (
       id         INTEGER PRIMARY KEY AUTOINCREMENT,
       name       TEXT NOT NULL,
@@ -287,6 +300,40 @@ function getSession(token) {
 
 function destroySession(token) {
   getDb().prepare('DELETE FROM sessions WHERE token = ?').run(token);
+}
+
+/* ---------------- API tokens ---------------- */
+
+function createApiToken({ userId, label, tokenHash, tokenPrefix, createdAt }) {
+  const r = getDb().prepare(
+    'INSERT INTO api_tokens (user_id, label, token_hash, token_prefix, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(userId, String(label || '').slice(0, 60), tokenHash, tokenPrefix, createdAt || Date.now());
+  return Number(r.lastInsertRowid);
+}
+
+function apiTokensByUser(userId) {
+  return getDb().prepare(
+    'SELECT id, label, token_prefix, created_at, last_used_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC'
+  ).all(userId);
+}
+
+function findApiTokenByHash(tokenHash) {
+  if (!tokenHash) return null;
+  return getDb().prepare('SELECT * FROM api_tokens WHERE token_hash = ?').get(tokenHash);
+}
+
+function touchApiToken(id, at) {
+  getDb().prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(at || Date.now(), id);
+}
+
+function deleteApiToken(id, userId) {
+  const r = getDb().prepare('DELETE FROM api_tokens WHERE id = ? AND user_id = ?').run(id, userId);
+  return r.changes > 0;
+}
+
+function deleteApiTokensForUser(userId) {
+  const r = getDb().prepare('DELETE FROM api_tokens WHERE user_id = ?').run(userId);
+  return r.changes;
 }
 
 /* ---------------- files ---------------- */
@@ -772,7 +819,7 @@ function journalStats() {
 // always bound as parameters.
 const ADMIN_TABLES = new Set([
   'users', 'sessions', 'files', 'albums', 'album_files', 'messages',
-  'upload_jobs', 'discord_bots', 'nodes', 'upload_journal',
+  'upload_jobs', 'discord_bots', 'nodes', 'upload_journal', 'api_tokens',
 ]);
 const ADMIN_SEARCH = {
   users: ['username', 'email', 'userhash'],
@@ -785,11 +832,12 @@ const ADMIN_SEARCH = {
   discord_bots: ['bot_id', 'channel_id', 'health'],
   nodes: ['node_id', 'hostname', 'web_url', 'status'],
   upload_journal: ['job_id', 'file_name', 'stage', 'error'],
+  api_tokens: ['label', 'token_prefix'],
 };
 const ADMIN_ORDER = {
   users: 'id', sessions: 'expires_at', files: 'uploaded_at', albums: 'created_at',
   album_files: 'album_short', messages: 'created_at', upload_jobs: 'created_at',
-  discord_bots: 'bot_id', nodes: 'node_id', upload_journal: 'id',
+  discord_bots: 'bot_id', nodes: 'node_id', upload_journal: 'id', api_tokens: 'created_at',
 };
 
 function adminTableExists(table) {
@@ -970,6 +1018,7 @@ module.exports = {
   getDb, closeDb,
   createUser, findUserByName, findUserByEmail, findUserByHash, findUserById, setUserRole, setPassword,
   createSession, getSession, destroySession,
+  createApiToken, apiTokensByUser, findApiTokenByHash, touchApiToken, deleteApiToken, deleteApiTokensForUser,
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
   expiredFiles, deleteFileRows, purgeExpiredFiles, recentFiles,
   findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,

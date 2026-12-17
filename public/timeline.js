@@ -430,6 +430,12 @@
   }
 
   function activeSource(video) {
+    // hls.js plays from a MediaSource blob: URL, so src cannot name the file.
+    // The player tags the element with data-mwp-file when it knows it.
+    const known = video && video.getAttribute && video.getAttribute('data-mwp-file');
+    if (known) {
+      try { return new URL(`/files/${encodeURIComponent(known)}`, location.href).href; } catch { return `/files/${encodeURIComponent(known)}`; }
+    }
     let src = video.currentSrc || video.getAttribute('src') || '';
     if (!src) {
       const sources = video.querySelectorAll('source[src]');

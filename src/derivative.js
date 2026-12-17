@@ -788,6 +788,69 @@ async function encodeAv1Rendition({ job, input, probe, previewKey, dir, decision
   };
 }
 
+// Lower ladder rungs below the primary rendition. One ffmpeg invocation, one
+// decode, N scaled H.264 encodes (see buildLadderArgs); each rung is uploaded
+// beside the primary and returned as a rendition record. `locals` maps the
+// stored object key back to its local file so the HLS packager can remux the
+// ladder without downloading it again.
+async function buildAdditionalRenditions({ account, job, input, inputBytes, probe, previewKey, dir, heights, decision }) {
+  const result = { renditions: [], locals: new Map() };
+  if (!previewKey || !Array.isArray(heights) || !heights.length) return result;
+  const wanted = heights
+    .map(height => Number(height))
+    .filter(height => Number.isFinite(height) && height > 0)
+    .sort((a, b) => b - a);
+  if (!wanted.length) return result;
+  const fps = Number(probe && probe.fps) || 25;
+  const durationSeconds = Number(probe && probe.duration) || 0;
+  const threads = threadsPerJob();
+  const budget = sessionRemainingMs();
+  // Leave the session room to upload: skip rungs the remaining budget cannot
+  // finish instead of starting an encode that gets killed mid-way.
+  const chosen = [];
+  let estimateMs = 0;
+  for (const height of wanted) {
+    const need = estimatedEncodeMs({ durationSeconds, height, fps, preset: 'medium', threads });
+    if (durationSeconds > 0 && budget > 0 && estimateMs + need > budget * 0.5) continue;
+    chosen.push(height);
+    estimateMs += need;
+  }
+  if (!chosen.length) return result;
+  const outputs = chosen.map(height => ({ height, path: path.join(dir, `rung-${height}.mp4`) }));
+  const audioCopied = !probe || !probe.audioCodecs || probe.audioCodecs.length === 0
+    || probe.audioCodecs.every(codec => codec === 'aac' || codec === 'mp3');
+  const args = buildLadderArgs(input, outputs, {
+    copyAudio: audioCopied,
+    tonemap: Boolean(decision && decision.tonemap),
+    fps,
+    audio: decision && decision.audio,
+  });
+  await runFfmpegArgs(args, attemptBudgetMs(inputBytes, 9000, 5 * MINUTE, 60 * MINUTE));
+  const owner = job && (job.account || typeof job.fetchSource === 'function') ? job : { ...job, account };
+  const access = jobAccess(owner);
+  for (const out of outputs) {
+    let size = 0;
+    try { size = (await fsp.stat(out.path)).size; } catch { size = 0; }
+    if (!(size > 0)) continue;
+    const key = renditionKeyFor(previewKey, out.height);
+    try {
+      const stored = await access.putObject(key, 'video/mp4', out.path);
+      const storedKey = (stored && stored.key) || key;
+      result.renditions.push({
+        height: out.height,
+        key: storedKey,
+        mime: 'video/mp4',
+        size: (stored && Number(stored.size)) || size,
+        url: stored && stored.url,
+      });
+      result.locals.set(storedKey, out.path);
+    } catch (err) {
+      console.warn(`[derivative] rung ${out.height}p upload for ${job && (job.name || job.key)} failed: ${err.message}`);
+    }
+  }
+  return result;
+}
+
 // Where the bytes come from and where the derivative goes. The bucket path
 // passes an `account` and gets the S3-style helpers below; a file on the
 // Discord path passes its own three functions, so a 12 MB .mkv converts exactly
@@ -922,17 +985,50 @@ async function deriveOnce(job) {
       if (!decision.ladder.length) {
         return { skip: true, reason: decision.reason };
       }
-      let renditions = [];
+      let built = { renditions: [], locals: new Map() };
       try {
-        renditions = await buildAdditionalRenditions({
+        built = await buildAdditionalRenditions({
           account, job, input, inputBytes, probe, previewKey, dir, heights: decision.ladder, decision,
         });
       } catch (err) {
         console.warn(`[derivative] ladder for ${job.name || key} failed: ${err.message}`);
       }
+      const renditions = built.renditions.slice();
       if (!renditions.length) return { skip: true, reason: decision.reason };
+      // The playable original MP4 is the top rung of this ladder: listing it
+      // as a rendition lets the player and the HLS master offer it next to the
+      // lower rungs. The row keeps preview_key = null, so the default stream
+      // still resolves to the original object.
+      if (plan.container === 'mp4' && account && typeof job.fetchSource !== 'function' && Number(probe && probe.height) > 0) {
+        renditions.push({
+          height: Number(probe.height),
+          key,
+          mime: 'video/mp4',
+          size: inputBytes,
+          url: account.publicUrl(key),
+        });
+        built.locals.set(key, input);
+      }
       renditions.sort((a, b) => (b.height || 0) - (a.height || 0));
-      const total = renditions.reduce((sum, r) => sum + (Number(r.size) || 0), 0);
+      let total = renditions.reduce((sum, r) => sum + (Number(r.size) || 0), 0);
+      const hlsCandidates = renditions.filter(r => !r.codec && Number(r.height) > 0);
+      if (hlsCandidates.length > 1 && typeof job.fetchSource !== 'function' && job.name) {
+        try {
+          const access = jobAccess(job.account ? job : { ...job, account });
+          let addedSize = 0;
+          const putObject = async (objectKey, mime, localPath, options) => {
+            const stored = await access.putObject(objectKey, mime, localPath, options);
+            addedSize += Number(stored && stored.size) || 0;
+            return stored;
+          };
+          const added = await require('./hls').attachToRenditions({
+            name: job.name, renditions: hlsCandidates, locals: built.locals, probe, putObject,
+          });
+          if (added) total += addedSize;
+        } catch (err) {
+          console.warn(`[derivative] hls for ${job.name || key} failed: ${err.message}`);
+        }
+      }
       return { previewKey: null, previewMime: null, previewUrl: null, previewSize: total, renditions, mode: 'ladder-only' };
     }
 
@@ -986,14 +1082,18 @@ async function deriveOnce(job) {
       || probe.audioCodecs.every(c => c === 'aac' || c === 'mp3');
     const dropOriginal = mode === 'remux' && audioCopied;
     let totalSize = primarySize;
+    const locals = new Map();
+    locals.set(renditions[0].key, output);
     if (decision.ladder.length && typeof job.fetchSource !== 'function') {
       try {
-        for (const rendition of await buildAdditionalRenditions({
+        const built = await buildAdditionalRenditions({
           account, job, input, inputBytes, probe, previewKey, dir, heights: decision.ladder, decision,
-        })) {
+        });
+        for (const rendition of built.renditions) {
           renditions.push(rendition);
           totalSize += rendition.size;
         }
+        for (const [objectKey, localPath] of built.locals) locals.set(objectKey, localPath);
       } catch (err) {
         console.warn(`[derivative] ladder for ${job.name || key} failed: ${err.message}`);
       }
@@ -1004,6 +1104,25 @@ async function deriveOnce(job) {
         if (av1) { renditions.push(av1); totalSize += av1.size; }
       } catch (err) {
         console.warn(`[derivative] av1 for ${job.name || key} failed: ${err.message}`);
+      }
+    }
+    // Adaptive streaming: package the H.264 ladder into HLS variants once
+    // there is more than one rung to switch between.
+    const hlsCandidates = renditions.filter(r => !r.codec && Number(r.height) > 0);
+    if (hlsCandidates.length > 1 && typeof job.fetchSource !== 'function' && job.name) {
+      try {
+        let addedSize = 0;
+        const putObject = async (objectKey, mime, localPath, options) => {
+          const stored = await access.putObject(objectKey, mime, localPath, options);
+          addedSize += Number(stored && stored.size) || 0;
+          return stored;
+        };
+        const added = await require('./hls').attachToRenditions({
+          name: job.name, renditions: hlsCandidates, locals, probe, putObject,
+        });
+        if (added) totalSize += addedSize;
+      } catch (err) {
+        console.warn(`[derivative] hls for ${job.name || key} failed: ${err.message}`);
       }
     }
     renditions.sort((a, b) => (b.height || 0) - (a.height || 0));
@@ -1340,6 +1459,9 @@ module.exports = {
   detectAv1Encoder, buildAv1Args,
   // Multipart upload with parallel lanes; reused by repair scripts.
   uploadFile,
+  // Object download; reused by the lazy HLS packager.
+  download,
+  buildAdditionalRenditions,
   // Exported for the integration test that pins the "no work needed" decision.
   deriveOnce,
   // Queue visibility for /api/metrics and for the capacity rules' tests.

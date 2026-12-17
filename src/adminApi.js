@@ -254,8 +254,12 @@ async function deleteUserCompletely(req, user) {
   for (const album of albums) await db.deleteAlbum(album.short);
   const sessions = await db.adminQuery('sessions', { where: { user_id: user.id }, limit: 200 });
   for (const session of sessions) await db.adminDelete('sessions', 'token', session.token);
+  let tokens = 0;
+  if (typeof db.deleteApiTokensForUser === 'function') {
+    try { tokens = (await db.deleteApiTokensForUser(user.id)) || 0; } catch { tokens = 0; }
+  }
   await db.adminDelete('users', 'id', user.id);
-  return { purged, albums: albums.length, sessions: sessions.length };
+  return { purged, albums: albums.length, sessions: sessions.length, tokens };
 }
 
 function register(app) {

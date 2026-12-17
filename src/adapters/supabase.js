@@ -162,6 +162,46 @@ async function getSession(token) {
 
 const destroySession = token => remove('sessions', { token: `eq.${token}` });
 
+/* ---------------- API tokens ---------------- */
+
+async function createApiToken({ userId, label, tokenHash, tokenPrefix, createdAt }) {
+  const rows = await insert('api_tokens', {
+    user_id: userId,
+    label: String(label || '').slice(0, 60),
+    token_hash: tokenHash,
+    token_prefix: tokenPrefix,
+    created_at: createdAt || Date.now(),
+  });
+  return Number(rows[0].id);
+}
+
+async function apiTokensByUser(userId) {
+  const rows = await select('api_tokens', {
+    user_id: `eq.${userId}`,
+    select: 'id,label,token_prefix,created_at,last_used_at',
+    order: 'created_at.desc',
+  });
+  return Array.isArray(rows) ? rows : [];
+}
+
+const findApiTokenByHash = tokenHash => tokenHash
+  ? first('api_tokens', { token_hash: `eq.${tokenHash}`, limit: 1 })
+  : null;
+
+async function touchApiToken(id, at) {
+  await patch('api_tokens', { id: `eq.${id}` }, { last_used_at: at || Date.now() });
+}
+
+async function deleteApiToken(id, userId) {
+  const rows = await remove('api_tokens', { id: `eq.${id}`, user_id: `eq.${userId}` });
+  return Array.isArray(rows) && rows.length > 0;
+}
+
+async function deleteApiTokensForUser(userId) {
+  const rows = await remove('api_tokens', { user_id: `eq.${userId}` });
+  return Array.isArray(rows) ? rows.length : 0;
+}
+
 /* ---------------- files ---------------- */
 
 async function recordFile({
@@ -723,7 +763,7 @@ async function journalStats() {
 
 const ADMIN_TABLES = new Set([
   'users', 'sessions', 'files', 'albums', 'album_files', 'messages',
-  'upload_jobs', 'discord_bots', 'nodes', 'upload_journal',
+  'upload_jobs', 'discord_bots', 'nodes', 'upload_journal', 'api_tokens',
 ]);
 const ADMIN_SEARCH = {
   users: ['username', 'email', 'userhash'],
@@ -736,11 +776,12 @@ const ADMIN_SEARCH = {
   discord_bots: ['bot_id', 'channel_id', 'health'],
   nodes: ['node_id', 'hostname', 'web_url', 'status'],
   upload_journal: ['job_id', 'file_name', 'stage', 'error'],
+  api_tokens: ['label', 'token_prefix'],
 };
 const ADMIN_ORDER = {
   users: 'id', sessions: 'expires_at', files: 'uploaded_at', albums: 'created_at',
   album_files: 'album_short', messages: 'created_at', upload_jobs: 'created_at',
-  discord_bots: 'bot_id', nodes: 'node_id', upload_journal: 'id',
+  discord_bots: 'bot_id', nodes: 'node_id', upload_journal: 'id', api_tokens: 'created_at',
 };
 
 function adminCheck(table) {
@@ -812,6 +853,7 @@ module.exports = {
   closeDb: async () => {},
   createUser, findUserByName, findUserByEmail, findUserByHash, findUserById, setUserRole, setPassword,
   createSession, getSession, destroySession,
+  createApiToken, apiTokensByUser, findApiTokenByHash, touchApiToken, deleteApiToken, deleteApiTokensForUser,
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy, recentFiles,
   findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
   getHeatmap, saveHeatmap,

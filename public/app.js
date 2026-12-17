@@ -1143,6 +1143,7 @@
         <section class="tool-section"><h2>Upload from a URL</h2><ol><li>Choose <strong>Upload via URL</strong>.</li><li>Paste a direct HTTP or HTTPS link to a file.</li><li>Choose <strong>Upload</strong> and wait while the server fetches it.</li></ol><p>The source must allow the server to fetch the file without a login. URL uploads are limited to ${formatBytes(MAX_FILE_BYTES)} and share the blocked-file rules with device uploads.</p></section>
         <section class="tool-section"><h2>Create a temporary link</h2><p>Use <a href="/litterbox.php">Temporary uploads</a> to choose automatic removal after 1, 12, 24, or 72 hours. The link works until the expiry; anyone who has it can access the file during that time.</p></section>
         <section class="tool-section"><h2>Keep files in a library</h2><p>Create an account and sign in before uploading. Your files appear in <a href="/user/index.php">My files</a>, where you can search, open, copy, and delete files you own. Use <a href="/user/albums.php">Albums</a> to gather selected files on one public page.</p><p>Signed-out uploads are not attached to your library and cannot currently be deleted through the website.</p></section>
+        <section class="tool-section" id="api-tools"><h2>Upload from ShareX, scripts, or the command line</h2><p>Create a personal API token and send it as <code>Authorization: Bearer …</code> (or <code>X-API-Key</code>) to the Catbox-compatible <code>/user/api.php</code> endpoint. Tokens can upload, delete, and manage albums for your account, and you can revoke one at any time without changing your password.</p><div id="api-token-tools" class="token-tools" data-state="loading"><p class="muted">Loading API token options…</p></div></section>
         <section class="tool-section"><h2>Understand the limits</h2><p>This is a simple link-based file host. It does not add passwords to links, scan files for malware, edit media, or guarantee long-term availability. Do not use it for confidential material or as your only backup.</p><p>For details, read the <a href="/faq.php">FAQ</a> and <a href="/legal.php">Terms and privacy notes</a>.</p></section>`
     },
     legal: {
@@ -1318,11 +1319,37 @@
   }
   // Enhance album videos with Plyr (vendored in /vendor). The native
   // controls stay in the markup, so a blocked/failed script still plays.
+  // Attach hls.js to a video that carries data-hls (adaptive stream). The
+  // progressive <source> elements stay in the markup as the fallback.
+  function attachHlsPlayer(video) {
+    const master = video.getAttribute('data-hls');
+    if (!master) return;
+    const Hls = window.Hls;
+    if (Hls && Hls.isSupported()) {
+      try {
+        const hls = new Hls({ maxBufferLength: 30, backBufferLength: 30 });
+        hls.loadSource(master);
+        hls.attachMedia(video);
+        video._mwpHls = hls;
+        hls.on(Hls.Events.ERROR, (_, data) => {
+          if (!data || !data.fatal) return;
+          try { hls.destroy(); } catch { /* already gone */ }
+          video._mwpHls = null;
+          const first = video.querySelector('source');
+          if (first) video.src = first.getAttribute('src');
+          video.load();
+        });
+      } catch { /* keep progressive sources */ }
+    } else if (video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = master;
+    }
+  }
   function initVideoPlayers(root) {
     if (!window.Plyr) return;
     (root || document).querySelectorAll('video.plyr-player:not([data-plyr])').forEach(video => {
       video.dataset.plyr = '1';
       try {
+        attachHlsPlayer(video);
         const compact = Boolean(video.closest('.album-file'));
         new window.Plyr(video, {
           controls: compact
@@ -1377,7 +1404,15 @@
     closeMediaPlayer();
     const wrap = document.createElement('div');
     wrap.className = 'media-modal';
-    wrap.innerHTML = `<div class="media-modal-backdrop" data-close></div><figure class="media-modal-box" role="dialog" aria-modal="true" aria-label="${esc(title || 'Video player')}">${Array.isArray(file?.renditions) && file.renditions.length > 1 ? `<video class="plyr-player" controls playsinline preload="auto">${preferredRenditions(file.renditions).map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="plyr-player" controls playsinline preload="auto" src="${esc(url)}"></video>`}<figcaption><span>${esc(title || '')}</span><button type="button" class="icon-button" data-close aria-label="Close player">${icon('x', true)}</button></figcaption></figure>`;
+    const modalSources = Array.isArray(file?.renditions) && file.renditions.length > 1
+      ? preferredRenditions(file.renditions).map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')
+      : `<source src="${esc(url)}" type="video/mp4">`;
+    const modalVideo = file?.hlsUrl
+      ? `<video class="plyr-player" controls playsinline preload="auto" data-hls="${esc(file.hlsUrl)}" data-mwp-file="${esc(file.name || '')}">${modalSources}</video>`
+      : (Array.isArray(file?.renditions) && file.renditions.length > 1
+        ? `<video class="plyr-player" controls playsinline preload="auto">${modalSources}</video>`
+        : `<video class="plyr-player" controls playsinline preload="auto" src="${esc(url)}"></video>`);
+    wrap.innerHTML = `<div class="media-modal-backdrop" data-close></div><figure class="media-modal-box" role="dialog" aria-modal="true" aria-label="${esc(title || 'Video player')}">${modalVideo}<figcaption><span>${esc(title || '')}</span><button type="button" class="icon-button" data-close aria-label="Close player">${icon('x', true)}</button></figcaption></figure>`;
     document.body.appendChild(wrap);
     document.body.style.overflow = 'hidden';
     const video = wrap.querySelector('video');
@@ -1394,7 +1429,8 @@
     const { wrap, video, opener } = mediaModalState;
     mediaModalState = null;
     try { if (video && video.plyr) video.plyr.destroy(); } catch { /* already gone */ }
-    if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
+    try { if (video && video._mwpHls) video._mwpHls.destroy(); } catch { /* already gone */ }
+    if (video) { video._mwpHls = null; video.pause(); video.removeAttribute('src'); video.load(); }
     wrap.remove();
     document.body.style.overflow = '';
     if (opener) opener.focus();
@@ -2435,6 +2471,167 @@
       finally { form.dataset.submitting = 'false'; if (button.disabled) { button.disabled = false; button.innerHTML = previous; } }
     });
   }
+  /* ----------------------------- API tokens ----------------------------- */
+  // Personal tokens for ShareX / scripts, managed on the Tools page. The
+  // plaintext is returned once by POST /api/tokens and never stored.
+  function sharexConfig(endpoint, token) {
+    return {
+      Version: '15.0.0',
+      Name: 'MewPocket',
+      DestinationType: 'ImageUploader, TextUploader, FileUploader',
+      RequestMethod: 'POST',
+      RequestURL: endpoint,
+      Headers: { Authorization: `Bearer ${token}` },
+      Body: 'MultipartFormData',
+      Arguments: { reqtype: 'fileupload' },
+      FileFormName: 'fileToUpload',
+      URL: '$response$',
+      ErrorMessage: '$response$',
+    };
+  }
+
+  function tokenSnippets(endpoint, token) {
+    const key = token || 'mwp_YOUR_TOKEN';
+    const curl = `curl -F "reqtype=fileupload" \\\n  -F "fileToUpload=@screenshot.png" \\\n  -H "Authorization: Bearer ${key}" \\\n  ${endpoint}`;
+    const powershell = `curl.exe -F "reqtype=fileupload" -F "fileToUpload=@screenshot.png" \`\n  -H "Authorization: Bearer ${key}" ${endpoint}`;
+    const block = (title, code) => `<div class="token-snippet"><div class="token-snippet-head"><span>${title}</span><button class="token-copy button button-quiet" type="button">Copy</button></div><pre><code>${esc(code)}</code></pre></div>`;
+    return `<div class="token-snippets">${block('curl', curl)}${block('PowerShell', powershell)}<p class="field-hint">ShareX: create a token, download the <code>.sxcu</code> file, then open <strong>Destinations → Custom uploader settings → Import</strong> in ShareX. Any Catbox-compatible client also works — point it at <code>${esc(endpoint)}</code> and send the token as <code>Authorization: Bearer …</code>.</p></div>`;
+  }
+
+  function initToolsPage() {
+    const mount = $('#api-token-tools');
+    if (!mount) return;
+    const endpoint = `${location.origin}/user/api.php`;
+    const copyText = async (text, button) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast('Copied.');
+        if (button) {
+          const old = button.textContent;
+          button.textContent = 'Copied';
+          setTimeout(() => { if (button.isConnected) button.textContent = old; }, 1400);
+        }
+      } catch {
+        toast('Could not copy automatically — select the text and copy it manually.', 'error');
+      }
+    };
+    const wireSnippets = root => {
+      $$('.token-copy', root).forEach(button => button.addEventListener('click', () => {
+        const code = button.closest('.token-snippet')?.querySelector('code');
+        if (code) copyText(code.textContent, button);
+      }));
+    };
+    const renderSignedOut = () => {
+      mount.dataset.state = 'signed-out';
+      mount.innerHTML = `<div class="token-card"><p><strong>Sign in to create a personal API token.</strong> Anonymous uploads still work for small files with <code>reqtype=fileupload</code>; a token attaches uploads to your account and unlocks larger files.</p><p><a class="button button-dark" href="/user/login.php">Sign in</a></p></div>${tokenSnippets(endpoint, null)}`;
+      wireSnippets(mount);
+    };
+    const renderSignedIn = (initialTokens, limit) => {
+      mount.dataset.state = 'signed-in';
+      mount.innerHTML = `<div class="token-card">
+        <form class="token-create" id="token-create-form" novalidate>
+          <label class="field-label" for="token-label">Token label</label>
+          <div class="token-create-row"><input class="field" id="token-label" name="label" maxlength="60" placeholder="ShareX on desktop" autocomplete="off"><button class="button button-dark" type="submit">Create token</button></div>
+          <small class="field-hint">Up to ${esc(String(limit || 20))} tokens. Give each one a name you will recognize later.</small>
+        </form>
+        <div id="token-reveal" class="token-reveal" hidden></div>
+        <h3 class="token-subhead">Your tokens</h3>
+        <ul class="token-list" id="token-list"></ul>
+      </div>
+      <div id="token-snippets-slot">${tokenSnippets(endpoint, null)}</div>`;
+      wireSnippets(mount);
+      const list = $('#token-list');
+      const renderTokens = tokens => {
+        if (!list) return;
+        if (!tokens.length) { list.innerHTML = '<li class="token-empty muted">No tokens yet.</li>'; return; }
+        list.innerHTML = tokens.map(token => `<li class="token-row" data-token-row="${esc(String(token.id))}"><div class="token-meta"><strong>${esc(token.label || 'API token')}</strong><span class="muted"><code>${esc(token.prefix)}…</code> · created ${esc(dateShort(token.createdAt))} · ${token.lastUsedAt ? `last used ${esc(dateShort(token.lastUsedAt))}` : 'never used'}</span></div><button class="button button-quiet" type="button" data-revoke-token="${esc(String(token.id))}">Revoke</button></li>`).join('');
+        $$('[data-revoke-token]', list).forEach(button => button.addEventListener('click', async () => {
+          if (!window.confirm('Revoke this token? Anything using it will stop working immediately.')) return;
+          button.disabled = true;
+          try {
+            const response = await fetch(`/api/tokens/${encodeURIComponent(button.dataset.revokeToken)}`, { method: 'DELETE' });
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(body.error || 'Could not revoke the token.');
+            toast('Token revoked.');
+            const reveal = $('#token-reveal');
+            if (reveal && reveal.dataset.tokenId === button.dataset.revokeToken) {
+              reveal.hidden = true; reveal.innerHTML = ''; delete reveal.dataset.tokenId;
+              const slot = $('#token-snippets-slot'); if (slot) { slot.innerHTML = tokenSnippets(endpoint, null); wireSnippets(slot); }
+            }
+            await reload();
+          } catch (error) {
+            toast(messageForError(error, 'Could not revoke the token.'), 'error');
+            if (button.isConnected) button.disabled = false;
+          }
+        }));
+      };
+      const reload = async () => {
+        try {
+          const response = await fetch('/api/tokens', { headers: { accept: 'application/json' }, cache: 'no-store' });
+          if (response.status === 401) { renderSignedOut(); return; }
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(data.error || 'Could not load API tokens.');
+          renderTokens(data.tokens || []);
+        } catch (error) {
+          toast(messageForError(error, 'Could not load API tokens.'), 'error');
+        }
+      };
+      const showReveal = (created, activeEndpoint) => {
+        const reveal = $('#token-reveal');
+        if (!reveal) return;
+        reveal.dataset.tokenId = String(created.id);
+        reveal.hidden = false;
+        reveal.innerHTML = `<div class="token-reveal-card"><p><strong>Copy this token now.</strong> It is shown only once; if you lose it, revoke it and create another.</p><div class="token-value-row"><code id="token-value">${esc(created.token)}</code><button class="button button-quiet" type="button" id="token-copy-value">Copy</button><a class="button button-dark" id="token-sharex" download="MewPocket.sxcu" href="#">Download ShareX config (.sxcu)</a></div><small class="field-hint">Then import the file in ShareX: Destinations → Custom uploader settings → Import.</small></div>`;
+        $('#token-copy-value')?.addEventListener('click', () => copyText(created.token, $('#token-copy-value')));
+        const link = $('#token-sharex');
+        if (link) {
+          const blob = new Blob([JSON.stringify(sharexConfig(activeEndpoint, created.token), null, 2)], { type: 'application/json' });
+          link.href = URL.createObjectURL(blob);
+        }
+        const slot = $('#token-snippets-slot');
+        if (slot) { slot.innerHTML = tokenSnippets(activeEndpoint, created.token); wireSnippets(slot); }
+        reveal.scrollIntoView({ block: 'nearest' });
+      };
+      renderTokens(initialTokens);
+      const form = $('#token-create-form');
+      form?.addEventListener('submit', async event => {
+        event.preventDefault();
+        const button = form.querySelector('button[type="submit"]');
+        if (!button || button.disabled) return;
+        button.disabled = true;
+        try {
+          const response = await fetch('/api/tokens', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ label: $('#token-label')?.value || '' }),
+          });
+          const body = await response.json().catch(() => ({}));
+          if (response.status === 401) { renderSignedOut(); return; }
+          if (!response.ok) throw new Error(body.error || 'Could not create the token.');
+          showReveal(body, body.endpoint || endpoint);
+          if ($('#token-label')) $('#token-label').value = '';
+          await reload();
+        } catch (error) {
+          toast(messageForError(error, 'Could not create the token.'), 'error');
+        } finally {
+          if (button.isConnected) button.disabled = false;
+        }
+      });
+    };
+    (async () => {
+      try {
+        const response = await fetch('/api/tokens', { headers: { accept: 'application/json' }, cache: 'no-store' });
+        if (response.status === 401) { renderSignedOut(); return; }
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'Could not load API tokens.');
+        renderSignedIn(data.tokens || [], data.limit);
+      } catch (error) {
+        mount.dataset.state = 'error';
+        mount.innerHTML = `<div class="token-card"><p class="muted">${esc(messageForError(error, 'Could not load API token options.'))}</p></div>`;
+      }
+    })();
+  }
+
   function initContact() {
     const form = $('#contact-form'); if (!form) return;
     // Cloudflare Turnstile (free plan): human check on the public contact
@@ -2468,7 +2665,7 @@
       if (!response.ok) { const body = (await response.text()).trim(); throw new Error(response.status === 404 ? 'This album may have moved, or the link might be mistyped.' : (friendlyServerMessage(body, response) || 'This album may have moved, or the link might be mistyped.')); }
       let data; try { data = await response.json(); } catch { throw new Error(UNEXPECTED_RESPONSE_MESSAGE); }
       document.title = `${data.album.title} · MewPocket`;
-      app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div>${data.album.owned ? `<button class="button button-quiet album-delete" type="button" id="delete-album">${icon('trash', true)} Delete album</button>` : ''}</section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file">${mediaKind(file) === 'video' ? `${Array.isArray(file.renditions) && file.renditions.length > 1 ? `<video class="album-image plyr-player" controls playsinline preload="metadata">${preferredRenditions(file.renditions).map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="album-image plyr-player" src="${esc(file.streamUrl || file.url)}" controls playsinline preload="metadata"></video>`}<p class="album-caption"><a href="${esc(file.url)}" target="_blank" rel="noopener">${esc(file.originalName)}</a><span class="album-duration" data-duration hidden></span></p>` : `<a href="${esc(file.url)}" target="_blank" rel="noopener">${mediaKind(file) === 'image' ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a>`}</article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
+      app.innerHTML = `${header()}<main id="main" class="wrap"><section class="page-intro"><div><span class="eyebrow">A SMALL COLLECTION</span><h1>${esc(data.album.title)}</h1><p>${esc(data.album.description || `${data.files.length} file${data.files.length === 1 ? '' : 's'}, together in one place.`)}</p></div>${data.album.owned ? `<button class="button button-quiet album-delete" type="button" id="delete-album">${icon('trash', true)} Delete album</button>` : ''}</section><section class="album-view">${data.files.length ? data.files.map(file => `<article class="album-file">${mediaKind(file) === 'video' ? `${file.hlsUrl ? `<video class="album-image plyr-player" controls playsinline preload="metadata" data-hls="${esc(file.hlsUrl)}" data-mwp-file="${esc(file.name || '')}">${Array.isArray(file.renditions) && file.renditions.length > 1 ? preferredRenditions(file.renditions).map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('') : `<source src="${esc(file.streamUrl || file.url)}" type="video/mp4">`}</video>` : (Array.isArray(file.renditions) && file.renditions.length > 1 ? `<video class="album-image plyr-player" controls playsinline preload="metadata">${preferredRenditions(file.renditions).map(r => `<source src="${esc(r.url)}" type="video/mp4" size="${r.height}">`).join('')}</video>` : `<video class="album-image plyr-player" src="${esc(file.streamUrl || file.url)}" controls playsinline preload="metadata"></video>`)}<p class="album-caption"><a href="${esc(file.url)}" target="_blank" rel="noopener">${esc(file.originalName)}</a><span class="album-duration" data-duration hidden></span></p>` : `<a href="${esc(file.url)}" target="_blank" rel="noopener">${mediaKind(file) === 'image' ? `<img class="album-image" src="${esc(file.url)}" alt="${esc(file.originalName)}" loading="lazy">` : `<span class="album-image" style="display:grid;place-items:center">${icon('file')}</span>`}<p>${esc(file.originalName)}</p></a>`}</article>`).join('') : '<div class="empty-state" style="grid-column:1/-1"><h3>This album is empty for now.</h3></div>'}</section></main>${footer()}`;
       syncRenderedTheme();
       initVideoPlayers(app);
       fitCardMedia(app);
@@ -2539,7 +2736,7 @@
   if (description && descriptions[page]) description.content = descriptions[page];
 
   if (page === 'home' || page === 'litterbox') { app.innerHTML = homeMarkup(isLitterbox); initHomeLayout(); initUpload(); }
-  else if (page in pages) { app.innerHTML = renderStaticPage(pages[page]); mountArtworks('page'); if (page === 'contact') initContact(); }
+  else if (page in pages) { app.innerHTML = renderStaticPage(pages[page]); mountArtworks('page'); if (page === 'contact') initContact(); if (page === 'tools') initToolsPage(); }
   else if (page === 'login' || page === 'register' || page === 'forgot') { app.innerHTML = authMarkup(page); mountArtworks('page'); initAuth(); }
   else if (page === 'library') { app.innerHTML = renderLibrary(); mountArtworks('page'); initLibrary(); }
   else if (page === 'albums') { app.innerHTML = renderAlbums(); mountArtworks('page'); initAlbums(); }
