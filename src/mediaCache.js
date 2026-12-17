@@ -77,7 +77,18 @@ async function resolve(name, variant, resolver) {
     const cached = await cache.get(key);
     if (cached && cached.url) {
       // Guard against a signed URL that the storage CDN has already expired.
-      if (!cached.expiresAt || Number(cached.expiresAt) > Date.now() + 30_000) return cached;
+      const remaining = cached.expiresAt
+        ? Math.floor((Number(cached.expiresAt) - Date.now()) / 1000)
+        : RESOLVE_TTL_SECONDS;
+      if (!cached.expiresAt || remaining > 30) {
+        // Keep the remaining lifetime on cache hits so the caller can still
+        // set a safe Cache-Control TTL on the redirect (it used to hit 0 and
+        // fall back to no-store, which kept stable CDN redirects uncached).
+        return {
+          ...cached,
+          ttlSeconds: Math.max(1, Math.min(Number(cached.ttlSeconds) || RESOLVE_TTL_SECONDS, remaining)),
+        };
+      }
     }
 
     // One resolver per variant across processes; losers wait, then read the
@@ -109,6 +120,7 @@ async function resolve(name, variant, resolver) {
     const entry = {
       url: resolved.url,
       expiresAt: resolved.expiresAt || (Date.now() + ttl * 1000),
+      ttlSeconds: ttl,
     };
     await cache.set(key, entry, ttl);
     return entry;
