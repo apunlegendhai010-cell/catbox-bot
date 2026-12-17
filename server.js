@@ -32,6 +32,7 @@ const edgeWarm = require('./src/edgeWarm');
 const derivative = require('./src/derivative');
 const derivativeProgress = require('./src/derivativeProgress');
 const storyboard = require('./src/storyboard');
+const heatmap = require('./src/heatmap');
 // Registers the Discord-storage conversion queuer at boot; without it the hub's
 // recovery sweep has no queuer for files that spokes stored (see
 // derivative.resumePending).
@@ -370,6 +371,11 @@ app.get('/api/reclaim', (req, res) => res.json({
 app.get('/api/storyboard/:name', asyncRoute(storyboard.handleMeta));
 app.get('/api/storyboard/:name/sheet.jpg', asyncRoute(storyboard.handleSheet));
 
+// "Most replayed" heat map: aggregate watch/rewind density per video.
+// See src/heatmap.js.
+app.get('/api/heatmap/:name', asyncRoute(heatmap.handleGet));
+app.post('/api/heatmap/:name', express.json({ limit: '8kb' }), asyncRoute(heatmap.handlePost));
+
 // Live conversion status for the files a page is showing. Cheap on purpose:
 // it reads an in-memory map and never touches storage or the database.
 app.get('/api/progress', (req, res) => {
@@ -445,6 +451,7 @@ app.get('/api/metrics', asyncRoute(async (req, res) => {
       // lossless remux, and how many files that was.
       storageEconomy: hfUpload.storageEconomy ? hfUpload.storageEconomy() : null,
     },
+    storyboard: storyboard.metrics(),
     jobs,
     journal,
     discord: storageStats,
@@ -563,6 +570,11 @@ app.get('/api/albums/:short', asyncRoute(async (req, res) => {
   const album = await db.getAlbum(req.params.short);
   if (!album) return res.status(404).json({ error: 'Album not found.' });
   const files = await db.albumFiles(album.short);
+  // An album can be a wall of videos: warm the first few storyboards in the
+  // background so hovering their seek bars is instant instead of waiting on a
+  // cold render. The queue caps concurrent jobs, so this never hogs the CPU.
+  files.filter(file => mediaKindOf(file) === 'video').slice(0, 8)
+    .forEach(file => { storyboard.warm(file.name).catch(() => {}); });
   // 'owned' lets the album page show the owner-only delete control without
   // exposing the owner hash; deletealbum re-checks ownership server-side.
   const owned = Boolean(req.user && album.owner_hash && req.user.userhash === album.owner_hash);
@@ -814,6 +826,9 @@ function downloadNameFor(row, servedMime) {
 
 function sendWatchPage(req, res, row) {
   const kind = mediaKindOf(row);
+  // Start the seek-bar storyboard before the browser even asks for it:
+  // rendering is a background job, so the first hover finds it ready.
+  if (kind === 'video') storyboard.warm(row.name).catch(() => {});
   const title = escHtml(row.original_name || row.name);
   const streamUrl = `/files/${encodeURIComponent(row.name)}?stream=1&v=${mediaVersion(row)}`;
   const version = mediaVersion(row);
@@ -884,7 +899,7 @@ figcaption nav a:first-child:hover{background:#f9a8d4}
 .processing-track{height:6px;border-radius:999px;background:rgba(255,255,255,.14);overflow:hidden}
 .processing-track i{display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,#f472b6,#f9a8d4);transition:width .4s ease}
 </style>
-<link rel="stylesheet" href="/timeline.css?v=mewpocket-5">
+<link rel="stylesheet" href="/timeline.css?v=mewpocket-6">
 <link rel="stylesheet" href="/player.css?v=mewpocket-3">
 </head>
 <body class="watch-page">
@@ -896,7 +911,7 @@ ${media}
 </figure>
 </main>
 <script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
-<script src="/timeline.js?v=mewpocket-6" defer></script>
+<script src="/timeline.js?v=mewpocket-7" defer></script>
 ${pending ? `<script>
 // Poll the conversion until the playable version exists, then reload onto it.
 (function(){
@@ -1415,6 +1430,56 @@ if (!config.nodeMode) {
   };
   setTimeout(() => { reclaimTick(); }, 45 * 1000).unref();
   setInterval(reclaimTick, 60 * 60 * 1000).unref();
+}
+
+// Warm seek-bar storyboards for recent videos that do not have one yet: files
+// uploaded before eager warming existed, or ones whose local cache did not
+// survive a runner restart. A trickle of background jobs (the storyboard queue
+// caps concurrency itself), newest first, so a big library warms up without a
+// burst of ffmpeg work or blocking a live request.
+if (!config.nodeMode) {
+  const STORYBOARD_SWEEP_EVERY_MS = 10 * 60 * 1000;
+  const STORYBOARD_SWEEP_BATCH = 6;
+  let storyboardSweeping = false;
+  const storyboardSweep = async () => {
+    if (storyboardSweeping) return;
+    storyboardSweeping = true;
+    try {
+      if (!(await require('./src/derivative').hasFfmpeg())) return;
+      await storyboard.runWarmSweep({ batch: STORYBOARD_SWEEP_BATCH, scan: 30 });
+    } catch (err) {
+      console.warn('storyboard warm sweep failed:', err.message);
+    } finally {
+      storyboardSweeping = false;
+    }
+  };
+  const firstSweepMs = Number(process.env.STORYBOARD_SWEEP_DELAY_MS) > 0
+    ? Number(process.env.STORYBOARD_SWEEP_DELAY_MS)
+    : 40 * 1000;
+  setTimeout(storyboardSweep, firstSweepMs).unref();
+  setInterval(storyboardSweep, STORYBOARD_SWEEP_EVERY_MS).unref();
+
+  // Clean up storyboard sheets whose video row is gone (deleted, expired, or
+  // removed while this process was down). Local files are cheap to scan; the
+  // durable bucket prefix listing is the slow part, so this runs rarely.
+  const STORYBOARD_PRUNE_EVERY_MS = 6 * 60 * 60 * 1000;
+  let storyboardPruning = false;
+  const storyboardPrune = async () => {
+    if (storyboardPruning) return;
+    storyboardPruning = true;
+    try {
+      await storyboard.pruneOrphans({ limit: 25 });
+    } catch (err) {
+      console.warn('storyboard prune sweep failed:', err.message);
+    } finally {
+      storyboardPruning = false;
+    }
+  };
+  const firstPruneMs = Number(process.env.STORYBOARD_PRUNE_DELAY_MS) > 0
+    ? Number(process.env.STORYBOARD_PRUNE_DELAY_MS)
+    : 90 * 1000;
+  setTimeout(storyboardPrune, firstPruneMs).unref();
+  setInterval(storyboardPrune, STORYBOARD_PRUNE_EVERY_MS).unref();
 }
 
 // Recover conversions that a previous session left unfinished. The durable queue

@@ -212,6 +212,50 @@
 }
 
 /* --------------------------------------------------------------------------
+   "Most replayed" heat map (the mountain above the rail)
+   -------------------------------------------------------------------------- */
+.mwp-tl__heat {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 50%;
+  display: block;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+
+.mwp-tl.has-heat .mwp-tl__heat {
+  opacity: 1;
+}
+
+.mwp-tl__heat-tag {
+  position: absolute;
+  bottom: calc(50% + 6px);
+  transform: translateX(-50%);
+  z-index: 4;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(243, 166, 211, 0.55);
+  background: rgba(22, 15, 25, 0.9);
+  color: var(--mwp-tl-focus);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  text-shadow: none;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.mwp-tl__heat-tag.is-visible {
+  opacity: 1;
+}
+
+/* --------------------------------------------------------------------------
    Chapter markers (real buttons, above the input)
    -------------------------------------------------------------------------- */
 .mwp-tl__chapters {

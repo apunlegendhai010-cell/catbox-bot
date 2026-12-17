@@ -372,6 +372,7 @@ function register(app) {
       counts,
       journal,
       discord,
+      storyboard: require('./storyboard').metrics(),
     });
   }));
 

@@ -167,6 +167,9 @@ function register(app) {
           }
           // The version (and therefore every URL) changed: warm the new ones.
           edgeWarm.warmByName(name, () => db.getFile(name)).catch(() => {});
+          // Pre-render the seek-bar storyboard while the file is fresh, so the
+          // first hover never waits on a cold render.
+          try { require('./storyboard').warm(name).catch(() => {}); } catch { /* optional */ }
         } catch (err) {
           console.error('derivative save failed:', err);
         }
@@ -177,6 +180,9 @@ function register(app) {
         try {
           await db.setFilePreview(name, { status: 'skipped' });
           await mediaCache.invalidate(name);
+          // An already-streamable video skips conversion, but still wants a
+          // pre-rendered seek-bar storyboard before the first hover.
+          try { require('./storyboard').warm(name).catch(() => {}); } catch { /* optional */ }
         } catch { /* best-effort */ }
       },
       onFail: async () => {

@@ -312,6 +312,116 @@
     }).catch(() => {});
   }
 
+  // ---------------------------------------------------------------------
+  // Storyboard sheet image cache (shared by every player on the page)
+  // ---------------------------------------------------------------------
+  // A sheet URL carries the storyboard version (`?i=..&v=..`) and is served
+  // immutable, so one decoded image can be reused across players, across
+  // hovers, and across repeat visits (the browser HTTP cache answers the
+  // second visit with no network at all). `img.decode()` is awaited so the
+  // first drawImage never stalls the hover frame on decoding.
+  const SHEET_CACHE_MAX = 16;
+  const sheetImageCache = new Map();
+
+  function loadSheetImage(url, options) {
+    if (!url) return null;
+    const existing = sheetImageCache.get(url);
+    if (existing) {
+      // Refresh LRU position.
+      sheetImageCache.delete(url);
+      sheetImageCache.set(url, existing);
+      return existing;
+    }
+    const high = Boolean(options && options.high);
+    const image = new Image();
+    image.decoding = 'async';
+    try { image.fetchPriority = high ? 'high' : 'low'; } catch { /* older engines */ }
+    const entry = { image, ready: null };
+    entry.ready = new Promise(resolve => {
+      image.onload = () => resolve(true);
+      image.onerror = () => resolve(false);
+    }).then(ok => {
+      if (!ok) {
+        if (sheetImageCache.get(url) === entry) sheetImageCache.delete(url);
+        return false;
+      }
+      if (typeof image.decode === 'function') {
+        return image.decode().then(() => true, () => true);
+      }
+      return true;
+    });
+    sheetImageCache.set(url, entry);
+    while (sheetImageCache.size > SHEET_CACHE_MAX) {
+      const oldest = sheetImageCache.keys().next().value;
+      sheetImageCache.delete(oldest);
+    }
+    image.src = url;
+    return entry;
+  }
+
+  function prefetchSheetUrl(url) {
+    const entry = loadSheetImage(url, { high: false });
+    return entry ? entry.ready : null;
+  }
+
+  // Remembered storyboard metadata (localStorage, a few hundred bytes per
+  // video): a repeat visit adopts the immutable sheet URLs immediately
+  // instead of waiting for a meta round trip, then revalidates in the
+  // background.
+  const SB_META_PREFIX = 'mwp.sbmeta.v1:';
+  const SB_META_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+  const SB_META_MAX_ENTRIES = 40;
+
+  function readCachedStoryboardMeta(name) {
+    try {
+      const raw = window.localStorage.getItem(SB_META_PREFIX + name);
+      if (!raw) return null;
+      const doc = JSON.parse(raw);
+      if (!doc || !doc.meta || !doc.meta.version || !doc.meta.name) return null;
+      if (!Array.isArray(doc.meta.sheets) || !doc.meta.sheets.length) return null;
+      if (!(Date.now() - (Number(doc.at) || 0) <= SB_META_MAX_AGE_MS)) {
+        window.localStorage.removeItem(SB_META_PREFIX + name);
+        return null;
+      }
+      return doc.meta;
+    } catch { return null; }
+  }
+
+  // Keep the store tiny: drop expired entries (walking backwards so removing a
+  // key never skips the next one) and the oldest when there are too many.
+  function pruneCachedStoryboardMeta() {
+    try {
+      const storage = window.localStorage;
+      const entries = [];
+      for (let i = storage.length - 1; i >= 0; i--) {
+        const key = storage.key(i);
+        if (!key || key.indexOf(SB_META_PREFIX) !== 0) continue;
+        let at = 0;
+        try { at = Number(JSON.parse(storage.getItem(key) || '{}').at) || 0; } catch { at = 0; }
+        if (!at || Date.now() - at > SB_META_MAX_AGE_MS) { storage.removeItem(key); continue; }
+        entries.push({ key, at });
+      }
+      if (entries.length > SB_META_MAX_ENTRIES) {
+        entries.sort((a, b) => a.at - b.at);
+        entries.slice(0, entries.length - SB_META_MAX_ENTRIES)
+          .forEach(item => storage.removeItem(item.key));
+      }
+    } catch { /* storage unavailable */ }
+  }
+
+  function writeCachedStoryboardMeta(name, meta) {
+    if (!name || !meta || !meta.version) return;
+    try {
+      window.localStorage.setItem(SB_META_PREFIX + name, JSON.stringify({ at: Date.now(), meta }));
+    } catch { /* storage full or unavailable */ }
+    pruneCachedStoryboardMeta();
+  }
+
+  function clearCachedStoryboardMeta(name) {
+    if (!name) return;
+    try { window.localStorage.removeItem(SB_META_PREFIX + name); } catch { /* ignore */ }
+  }
+
   function make(tag, className) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -605,6 +715,16 @@
     rail.append(bufferLayer, watchedLayer, played, loopFill);
     const hoverMarker = make('div', 'mwp-tl__hover');
     surface.append(rail, hoverMarker);
+
+    // ---- DOM: "Most replayed" heat map (the mountain above the rail) ----
+    const heatCanvas = make('canvas', 'mwp-tl__heat');
+    heatCanvas.setAttribute('aria-hidden', 'true');
+    const heatTag = make('span', 'mwp-tl__heat-tag');
+    heatTag.setAttribute('aria-hidden', 'true');
+    heatTag.hidden = true;
+    heatTag.textContent = 'Most replayed';
+    surface.insertBefore(heatCanvas, rail);
+    surface.appendChild(heatTag);
     progress.insertBefore(surface, progress.firstChild);
 
     // ---- DOM: hover / scrub preview card ----
@@ -877,13 +997,24 @@
     // hidden-<video> frame capture as the primary hover preview. The probe is
     // kept as fallback for clips with no sheet (audio, tiny files, first hover
     // before the sheet finishes rendering).
-    const STORYBOARD_POLL_MS = 1200;
-    const STORYBOARD_MAX_ATTEMPTS = 14;
-    const STORYBOARD_SLOW_MS = 1400;
+    // While the pointer is on the seek bar the meta endpoint is polled often
+    // (it is a tiny JSON reply) so a sheet that finishes rendering a moment
+    // after the first hover appears almost at once; away from the bar the
+    // polling backs off to one request a second. The probe fallback waits
+    // much longer now: a cold sheet renders in seconds, and the hidden-video
+    // capture it would fall back to is far slower than that.
+    const STORYBOARD_POLL_FAST_MS = 180;
+    const STORYBOARD_POLL_SLOW_MS = 1200;
+    const STORYBOARD_POLL_FAST_ATTEMPTS = 25;
+    const STORYBOARD_MAX_ATTEMPTS = 60;
+    const STORYBOARD_SLOW_MS = 5000;
     let storyboard = {
-      key: '', state: 'idle', meta: null, image: null, attempts: 0,
-      timer: 0, slowTimer: 0, slow: false,
+      key: '', state: 'idle', meta: null, attempts: 0,
+      timer: 0, slowTimer: 0, slow: false, slowPoll: false,
     };
+    // URL of the sheet currently being awaited by a hover; avoids stacking one
+    // redraw handler per pointermove while that image is still arriving.
+    let sheetWaitUrl = '';
 
     // Overlay / status / autoplay state
     let shortcutsOpen = false;
@@ -973,6 +1104,7 @@
       renderFills();
       renderChapters();
       renderLoop();
+      scheduleHeatRender();
       if (hoverVisible) setHover(hoverRatio);
     }
 
@@ -1247,13 +1379,17 @@
     }
 
     function storyboardReady() {
-      return storyboard.state === 'ready' && Boolean(pvCtx && storyboard.meta && storyboard.image);
+      return storyboard.state === 'ready' && Boolean(pvCtx && storyboard.meta);
     }
 
     function resetStoryboard() {
       if (storyboard.timer) { clearTimeout(storyboard.timer); storyboard.timer = 0; }
       if (storyboard.slowTimer) { clearTimeout(storyboard.slowTimer); storyboard.slowTimer = 0; }
-      storyboard = { key: '', state: 'idle', meta: null, image: null, attempts: 0, timer: 0, slowTimer: 0, slow: false };
+      storyboard = {
+        key: '', state: 'idle', meta: null, attempts: 0,
+        timer: 0, slowTimer: 0, slow: false, slowPoll: false,
+      };
+      sheetWaitUrl = '';
       setStoryboardState('idle');
     }
 
@@ -1264,32 +1400,78 @@
     function failStoryboard() {
       if (storyboard.timer) { clearTimeout(storyboard.timer); storyboard.timer = 0; }
       if (storyboard.slowTimer) { clearTimeout(storyboard.slowTimer); storyboard.slowTimer = 0; }
+      clearCachedStoryboardMeta(storyboard.key);
       storyboard.state = 'failed';
       setStoryboardState('failed');
       if (hoverVisible && desired) refreshPreview();
     }
 
-    function loadStoryboardImage(data) {
-      const image = new Image();
-      image.decoding = 'async';
-      image.onload = () => {
-        if (destroyed || storyboard.key !== data.name) return;
-        if (storyboard.timer) { clearTimeout(storyboard.timer); storyboard.timer = 0; }
-        if (storyboard.slowTimer) { clearTimeout(storyboard.slowTimer); storyboard.slowTimer = 0; }
-        storyboard.meta = data;
-        storyboard.image = image;
-        storyboard.state = 'ready';
-        setStoryboardState('ready');
-        if (hoverVisible && desired) refreshPreview();
+    function sheetUrlFor(meta, sheetIndex) {
+      const list = Array.isArray(meta && meta.sheets) && meta.sheets.length
+        ? meta.sheets
+        : (meta && meta.sheet ? [meta.sheet] : []);
+      if (!list.length) return '';
+      return list[clamp(Number(sheetIndex) || 0, 0, list.length - 1)];
+    }
+
+    // Which 5x5 sheet, and which tile inside it, a hover time lands on.
+    function storyboardTileAt(meta, time) {
+      const total = mediaDuration(video) || Number(meta.duration) || 0;
+      const cols = Math.max(1, Number(meta.cols) || 5);
+      const rows = Math.max(1, Number(meta.rows) || 5);
+      const perSheet = Math.max(1, cols * rows);
+      const count = Math.max(1, Number(meta.count) || perSheet);
+      const ratio = total > 0 ? clamp(time / total, 0, 0.999999) : 0;
+      const index = clamp(Math.floor(ratio * count), 0, count - 1);
+      const sheetIndex = Math.floor(index / perSheet);
+      const local = index % perSheet;
+      return {
+        cols,
+        sheetIndex,
+        col: local % cols,
+        row: Math.floor(local / cols),
+        url: sheetUrlFor(meta, sheetIndex),
       };
-      image.onerror = () => { if (!destroyed && storyboard.key === data.name) failStoryboard(); };
-      image.src = data.sheet;
+    }
+
+    function adoptStoryboardMeta(data, fromCache) {
+      if (destroyed || !data || storyboard.key !== data.name) return;
+      if (storyboard.timer) { clearTimeout(storyboard.timer); storyboard.timer = 0; }
+      if (storyboard.slowTimer) { clearTimeout(storyboard.slowTimer); storyboard.slowTimer = 0; }
+      storyboard.meta = data;
+      storyboard.state = 'ready';
+      setStoryboardState('ready');
+      // Warm the sheet under the playhead first (that is where the first hover
+      // usually lands), then sheet 0, all at high/low priority respectively.
+      const at = storyboardTileAt(data, Number(video.currentTime) || 0);
+      const entry = loadSheetImage(at.url, { high: true });
+      if (!entry) { failStoryboard(); return; }
+      const sheetList = Array.isArray(data.sheets) && data.sheets.length ? data.sheets : [data.sheet];
+      entry.ready.then(ok => {
+        if (destroyed || storyboard.meta !== data) return;
+        if (!ok) {
+          // A remembered URL pointed at a sheet that is gone (file deleted or
+          // regenerated). Drop the cached meta; the meta request in flight (or
+          // the next one) settles the state either way.
+          if (fromCache) { clearCachedStoryboardMeta(data.name); return; }
+          failStoryboard();
+          return;
+        }
+        writeCachedStoryboardMeta(data.name, data);
+        const firstUrl = sheetUrlFor(data, 0);
+        if (firstUrl && firstUrl !== at.url) prefetchSheetUrl(firstUrl);
+        if (sheetList.length === 2) {
+          const secondUrl = sheetUrlFor(data, 1);
+          if (secondUrl !== at.url && secondUrl !== firstUrl) prefetchSheetUrl(secondUrl);
+        }
+        if (hoverVisible && desired) refreshPreview();
+      });
     }
 
     function fetchStoryboard() {
       const name = storyboard.key;
       if (!name || destroyed) return;
-      fetch('/api/storyboard/' + encodeURIComponent(name), { credentials: 'same-origin', cache: 'no-store' })
+      fetch('/api/storyboard/' + encodeURIComponent(name), { credentials: 'same-origin' })
         .then(res => {
           if (res.status === 200) return res.json();
           if (res.status === 202) return { ready: false, status: 'pending' };
@@ -1297,10 +1479,16 @@
         })
         .then(data => {
           if (destroyed || storyboard.key !== name) return;
-          if (data && data.ready && data.sheet) { loadStoryboardImage(data); return; }
+          if (data && data.ready && (data.sheets || data.sheet)) {
+            if (!Array.isArray(data.sheets) || !data.sheets.length) data.sheets = [data.sheet];
+            adoptStoryboardMeta(data, false);
+            return;
+          }
           if (data && data.status === 'pending' && storyboard.attempts < STORYBOARD_MAX_ATTEMPTS) {
+            const fast = hoverVisible && storyboard.attempts < STORYBOARD_POLL_FAST_ATTEMPTS;
             storyboard.attempts += 1;
-            storyboard.timer = window.setTimeout(fetchStoryboard, STORYBOARD_POLL_MS);
+            storyboard.slowPoll = !fast;
+            storyboard.timer = window.setTimeout(fetchStoryboard, fast ? STORYBOARD_POLL_FAST_MS : STORYBOARD_POLL_SLOW_MS);
             return;
           }
           failStoryboard();
@@ -1320,11 +1508,17 @@
       if (destroyed) return;
       const name = storyNameFor(previewSource || activeSource(video));
       if (!name) return;
+      requestHeatmap(name);
       if (storyboard.key === name && storyboard.state !== 'idle') return;
       resetStoryboard();
       storyboard.key = name;
       storyboard.state = 'loading';
       setStoryboardState('loading');
+      // Repeat visit: the remembered meta carries immutable sheet URLs, so the
+      // preview can paint straight from the image cache while the server only
+      // confirms in the background (one tiny JSON reply).
+      const cached = readCachedStoryboardMeta(name);
+      if (cached) adoptStoryboardMeta(cached, true);
       fetchStoryboard();
     }
 
@@ -1332,27 +1526,278 @@
       if (!storyboardReady()) return false;
       try {
         const meta = storyboard.meta;
-        const total = mediaDuration(video) || Number(meta.duration) || 0;
-        if (!(total > 0) || !meta.count || !meta.cols || !meta.tileW) return false;
-        let index = Math.floor(clamp(time / total, 0, 0.999999) * meta.count);
-        index = clamp(index, 0, meta.count - 1);
-        const col = index % meta.cols;
-        const row = Math.floor(index / meta.cols);
+        if (!meta || !meta.count || !meta.cols || !meta.tileW) return false;
+        const tile = storyboardTileAt(meta, time);
+        const entry = loadSheetImage(tile.url, { high: true });
+        if (!entry) return false;
+        const image = entry.image;
+        if (!image.complete || !image.naturalWidth) {
+          // The 5x5 sheet for this part of the timeline is still downloading:
+          // keep the loading state, then redraw once it arrives.
+          if (sheetWaitUrl !== tile.url) {
+            sheetWaitUrl = tile.url;
+            entry.ready.then(ok => {
+              sheetWaitUrl = '';
+              if (!destroyed && ok && hoverVisible && desired) refreshPreview();
+            });
+          }
+          return false;
+        }
         pvCtx.clearRect(0, 0, PREVIEW_W, PREVIEW_H);
         pvCtx.drawImage(
-          storyboard.image,
-          col * meta.tileW,
-          row * meta.tileH,
+          image,
+          tile.col * meta.tileW,
+          tile.row * meta.tileH,
           meta.tileW,
           meta.tileH,
           0, 0, PREVIEW_W, PREVIEW_H
         );
         preview.classList.remove('is-loading');
         preview.classList.remove('is-bare');
+        // Warm the neighbouring 5x5 sheets while the pointer is already here.
+        const sheets = Array.isArray(meta.sheets) && meta.sheets.length ? meta.sheets : [];
+        if (tile.sheetIndex + 1 < sheets.length) prefetchSheetUrl(sheets[tile.sheetIndex + 1]);
+        if (tile.sheetIndex - 1 >= 0) prefetchSheetUrl(sheets[tile.sheetIndex - 1]);
         return true;
       } catch {
+        // A corrupted sheet must not wedge the preview in "loading" forever.
+        failStoryboard();
         return false;
       }
+    }
+
+    // ---- "Most replayed" heat map ----
+    // The mountain above the timeline, like YouTube's most-replayed graph. The
+    // server aggregates anonymous watch density (seconds watched per bucket,
+    // plus a rewind bonus) over every viewer; this viewer's own contribution
+    // shows up immediately and is reported back in small batches.
+    const HEAT_BUCKETS = 100;
+    const HEAT_FLUSH_WEIGHT = 20;   // flush after this much new watch weight
+    const HEAT_FLUSH_MS = 20000;    // ...or at least this often while watching
+    const HEAT_REWIND_BONUS = 4;    // seconds-equivalent for a backward seek
+    const HEAT_MIN_SHOW = 6;        // hide the curve until it has some weight
+    let heatAggregate = null;       // normalised 0..1 curve from the server
+    let heatAggregateTotal = 0;
+    let heatLocal = new Array(HEAT_BUCKETS).fill(0);
+    let heatDelta = new Array(HEAT_BUCKETS).fill(0);
+    let heatPending = 0;
+    let heatFlushTimer = 0;
+    let heatFetchName = '';
+    let heatOwnerName = '';
+    let heatOwnerDuration = 0;
+    let heatLastPlay = null;
+    let heatSeekFrom = null;
+    let heatPeakRatio = 0;
+    let heatPeakTime = -1;
+    let heatRenderQueued = false;
+    let heatShown = false;
+
+    function heatName() {
+      return storyNameFor(previewSource || activeSource(video));
+    }
+
+    function resetHeatState() {
+      heatAggregate = null;
+      heatAggregateTotal = 0;
+      heatLocal = new Array(HEAT_BUCKETS).fill(0);
+      heatDelta = new Array(HEAT_BUCKETS).fill(0);
+      heatPending = 0;
+      heatLastPlay = null;
+      heatSeekFrom = null;
+      heatPeakRatio = 0;
+      heatPeakTime = -1;
+      setHeatVisible(false);
+    }
+
+    function setHeatVisible(visible) {
+      if (heatShown === visible) return;
+      heatShown = visible;
+      progress.classList.toggle('has-heat', visible);
+      if (!visible) heatTag.classList.remove('is-visible');
+    }
+
+    function heatAdd(index, weight) {
+      if (destroyed || !(weight > 0)) return;
+      if (index < 0 || index >= HEAT_BUCKETS) return;
+      heatLocal[index] += weight;
+      heatDelta[index] += weight;
+      heatPending += weight;
+      if (!heatFlushTimer) {
+        heatFlushTimer = window.setTimeout(() => { heatFlushTimer = 0; flushHeat(false); }, HEAT_FLUSH_MS);
+      }
+      if (heatPending >= HEAT_FLUSH_WEIGHT) flushHeat(false);
+      scheduleHeatRender();
+    }
+
+    function flushHeat(useBeacon) {
+      if (heatFlushTimer) { clearTimeout(heatFlushTimer); heatFlushTimer = 0; }
+      const name = heatOwnerName || heatName();
+      const total = heatOwnerDuration || duration || mediaDuration(video);
+      if (!name || !(total > 0)) { heatPending = 0; return; }
+      const buckets = [];
+      for (let i = 0; i < HEAT_BUCKETS; i++) {
+        const value = heatDelta[i];
+        if (value >= 0.5) buckets.push([i, Math.round(Math.min(120, value) * 10) / 10]);
+      }
+      if (!buckets.length) { heatPending = 0; return; }
+      heatDelta = new Array(HEAT_BUCKETS).fill(0);
+      heatPending = 0;
+      const payload = JSON.stringify({ duration: Math.round(total * 100) / 100, buckets });
+      const url = '/api/heatmap/' + encodeURIComponent(name);
+      try {
+        if (useBeacon && typeof navigator.sendBeacon === 'function') {
+          const blob = new Blob([payload], { type: 'application/json' });
+          if (navigator.sendBeacon(url, blob)) return;
+        }
+      } catch { /* fall back to fetch */ }
+      try {
+        fetch(url, {
+          method: 'POST',
+          credentials: 'same-origin',
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        }).catch(() => {});
+      } catch { /* best effort */ }
+    }
+
+    function requestHeatmap(name) {
+      const key = name || heatName();
+      if (!key || destroyed || heatFetchName === key) return;
+      heatFetchName = key;
+      heatOwnerName = key;
+      fetch('/api/heatmap/' + encodeURIComponent(key), { credentials: 'same-origin' })
+        .then(res => (res.ok ? res.json() : null))
+        .then(data => {
+          if (destroyed || !data || !data.ok || heatFetchName !== key) return;
+          if (data.ready && Array.isArray(data.buckets)) {
+            heatAggregate = data.buckets.map(value => Math.max(0, Number(value) || 0));
+            heatAggregateTotal = Number(data.total) || 0;
+          }
+          scheduleHeatRender();
+        })
+        .catch(() => { /* the mountain stays local until a later visit */ });
+    }
+
+    function scheduleHeatRender() {
+      if (destroyed || heatRenderQueued) return;
+      heatRenderQueued = true;
+      const run = () => {
+        heatRenderQueued = false;
+        renderHeat();
+      };
+      if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(run);
+      else window.setTimeout(run, 32);
+    }
+
+    // Bucket weights for drawing: the aggregate curve plus this viewer's own
+    // contribution, scaled so a single viewer on a fresh file still gets a
+    // visible mountain.
+    function heatValues() {
+      let localMax = 0;
+      let localTotal = 0;
+      for (let i = 0; i < HEAT_BUCKETS; i++) {
+        if (heatLocal[i] > localMax) localMax = heatLocal[i];
+        localTotal += heatLocal[i];
+      }
+      const hasAggregate = Boolean(heatAggregate) && heatAggregateTotal > 0;
+      if (!hasAggregate && localTotal < HEAT_MIN_SHOW) return null;
+      const values = new Array(HEAT_BUCKETS);
+      let peak = 0;
+      let peakIndex = -1;
+      for (let i = 0; i < HEAT_BUCKETS; i++) {
+        const agg = hasAggregate ? Math.max(0, Number(heatAggregate[i]) || 0) : 0;
+        const own = localMax > 0 ? heatLocal[i] / localMax : 0;
+        const value = agg + own * (hasAggregate ? 0.65 : 1);
+        values[i] = value;
+        if (value > peak) { peak = value; peakIndex = i; }
+      }
+      if (!(peak > 0)) return null;
+      return { values, peak, peakIndex };
+    }
+
+    function heatSample(values, time, total) {
+      const pos = clamp(time / total, 0, 0.999999) * HEAT_BUCKETS - 0.5;
+      const lo = Math.floor(pos);
+      const frac = pos - lo;
+      const a = values[clamp(lo, 0, HEAT_BUCKETS - 1)] || 0;
+      const b = values[clamp(lo + 1, 0, HEAT_BUCKETS - 1)] || 0;
+      return a + (b - a) * frac;
+    }
+
+    function renderHeat() {
+      if (destroyed) return;
+      const total = duration || mediaDuration(video);
+      const width = heatCanvas.clientWidth;
+      if (!(total > 0) || !width) { setHeatVisible(false); return; }
+      const curve = heatValues();
+      if (!curve) { setHeatVisible(false); return; }
+      // Smooth the 100 buckets so the silhouette reads as a mountain rather
+      // than a bar chart, then normalise to the peak.
+      const smooth = new Array(HEAT_BUCKETS);
+      for (let i = 0; i < HEAT_BUCKETS; i++) {
+        const a = curve.values[Math.max(0, i - 1)] || 0;
+        const b = curve.values[i] || 0;
+        const c = curve.values[Math.min(HEAT_BUCKETS - 1, i + 1)] || 0;
+        smooth[i] = (a + 2 * b + c) / 4;
+      }
+      const height = Math.max(8, heatCanvas.clientHeight || 15);
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const pixelWidth = Math.round(width * dpr);
+      const pixelHeight = Math.round(height * dpr);
+      if (heatCanvas.width !== pixelWidth || heatCanvas.height !== pixelHeight) {
+        heatCanvas.width = pixelWidth;
+        heatCanvas.height = pixelHeight;
+      }
+      const ctx = heatCanvas.getContext('2d');
+      if (!ctx) { setHeatVisible(false); return; }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      const viewA = viewEnd > viewStart ? viewStart : 0;
+      const viewB = viewEnd > viewStart ? viewEnd : total;
+      const step = Math.max(2, Math.round(width / 180));
+      const points = [];
+      for (let x = 0; x <= width; x += step) {
+        const time = viewA + (x / width) * (viewB - viewA);
+        const ratio = clamp(heatSample(smooth, time, total) / curve.peak, 0, 1);
+        const y = height - 1 - Math.pow(ratio, 0.85) * (height - 3);
+        points.push([x, y]);
+      }
+      ctx.beginPath();
+      ctx.moveTo(0, height);
+      for (let i = 0; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
+      ctx.lineTo(width, height);
+      ctx.closePath();
+      const gradient = ctx.createLinearGradient(0, 0, 0, height);
+      gradient.addColorStop(0, 'rgba(243, 166, 211, 0.92)');
+      gradient.addColorStop(1, 'rgba(243, 166, 211, 0.16)');
+      ctx.fillStyle = gradient;
+      ctx.fill();
+      ctx.beginPath();
+      for (let i = 0; i < points.length; i++) {
+        if (i === 0) ctx.moveTo(points[i][0], points[i][1]);
+        else ctx.lineTo(points[i][0], points[i][1]);
+      }
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = 'rgba(255, 230, 245, 0.9)';
+      ctx.stroke();
+      heatPeakTime = ((curve.peakIndex + 0.5) / HEAT_BUCKETS) * total;
+      heatPeakRatio = timeToRatio(heatPeakTime);
+      heatTag.style.left = (clamp(heatPeakRatio, 0, 1) * 100).toFixed(2) + '%';
+      setHeatVisible(true);
+      updateHeatTag(hoverVisible ? hoverRatio : null);
+    }
+
+    function updateHeatTag(ratio) {
+      if (!heatShown || heatPeakTime < 0 || ratio === null || !Number.isFinite(ratio)) {
+        heatTag.classList.remove('is-visible');
+        return;
+      }
+      // Like YouTube, the "Most replayed" pill appears while the pointer is
+      // near the peak (timeline space, so a zoomed view works too).
+      const near = Math.abs(ratio - heatPeakRatio) <= 0.045;
+      if (near) heatTag.hidden = false;
+      heatTag.classList.toggle('is-visible', near);
     }
 
     // ---- Preview capture queue ----
@@ -1388,6 +1833,8 @@
     }
 
     function resetPreviewSource(source) {
+      // Report the outgoing video's watch heat before wiping its state.
+      flushHeat(true);
       previewSource = source || '';
       generation++;
       previewCache.clear();
@@ -1402,6 +1849,10 @@
       }
       preview.classList.remove('is-loading', 'is-bare');
       resetStoryboard();
+      resetHeatState();
+      heatFetchName = '';
+      heatOwnerName = '';
+      heatOwnerDuration = 0;
     }
 
     function syncPreviewSource() {
@@ -1576,7 +2027,7 @@
         preview.classList.add('is-bare');
         return;
       }
-      // Instant path: the pre-rendered storyboard sheet is already in memory.
+      // Instant path: the pre-rendered 5x5 sheet is already in memory.
       if (storyboardReady()) {
         if (captureTimer) { clearTimeout(captureTimer); captureTimer = 0; }
         if (activeRequest) {
@@ -1584,6 +2035,13 @@
           if (activeStage !== 'capture') { activeRequest = null; activeStage = ''; }
         }
         if (drawStoryboardFrame(hoverTime || desired.time)) return;
+        // Still readable while its 5x5 sheet image downloads: hold the shimmer
+        // rather than falling through to the slow probe capture.
+        if (storyboardReady()) {
+          preview.classList.add('is-loading');
+          preview.classList.remove('is-bare');
+          return;
+        }
       }
       const cached = previewCache.get(desired.key);
       if (cached) {
@@ -1598,6 +2056,14 @@
       if (storyboard.state === 'loading' && !storyboard.slow) {
         preview.classList.add('is-loading');
         preview.classList.remove('is-bare');
+        // Hovering is the moment the sheet matters: if the next poll is on the
+        // slow (not-hovering) backoff, pull it forward so a sheet that just
+        // finished rendering is picked up within ~200 ms.
+        if (storyboard.timer && storyboard.slowPoll) {
+          clearTimeout(storyboard.timer);
+          storyboard.slowPoll = false;
+          storyboard.timer = window.setTimeout(fetchStoryboard, STORYBOARD_POLL_FAST_MS);
+        }
         if (!storyboard.slowTimer) {
           storyboard.slowTimer = window.setTimeout(() => {
             storyboard.slowTimer = 0;
@@ -1715,6 +2181,7 @@
       }
       progress.classList.remove('is-hovering');
       preview.classList.remove('is-visible');
+      updateHeatTag(null);
     }
 
     function positionPreview(ratio) {
@@ -1778,6 +2245,7 @@
       }
       refreshPreview();
       positionPreview(ratio);
+      updateHeatTag(ratio);
     }
 
     function hoverFromClientX(clientX) {
@@ -2797,6 +3265,7 @@
       renderChapters();
       const sourceChanged = syncPreviewSource();
       if (sourceChanged && hoverVisible) setHover(hoverRatio);
+      requestHeatmap();
       applyView();
       scheduleFills();
     }
@@ -2828,6 +3297,23 @@
       }
       lastTime = time;
 
+      // Most-replayed heat: seconds actually watched, scaled back to 1x.
+      if (!video.paused && !document.hidden) {
+        if (heatLastPlay !== null) {
+          const step = time - heatLastPlay;
+          const playRate = Math.max(0.25, Math.min(4, Number(video.playbackRate) || 1));
+          if (step > 0 && step <= 1.5 * playRate + 0.4) {
+            const mid = heatLastPlay + step / 2;
+            const bucket = clamp(Math.floor(clamp(mid / duration, 0, 0.999999) * HEAT_BUCKETS), 0, HEAT_BUCKETS - 1);
+            heatOwnerDuration = duration;
+            heatAdd(bucket, step / playRate);
+          }
+        }
+        heatLastPlay = time;
+      } else {
+        heatLastPlay = null;
+      }
+
       if (resumeAt > 0 && time > resumeAt + 5) {
         // The viewer simply kept watching from the start and passed the mark.
         resumeAt = 0;
@@ -2855,9 +3341,21 @@
       clearStatus();
       scheduleFills();
     }
-    function onSeeking() { lastTime = null; scheduleFills(); }
+    function onSeeking() {
+      heatSeekFrom = heatLastPlay !== null ? heatLastPlay : lastTime;
+      heatLastPlay = null;
+      lastTime = null;
+      scheduleFills();
+    }
     function onSeeked() {
       const time = Number(video.currentTime) || 0;
+      // A backward jump is the rewatch signal YouTube's "Most replayed" tracks.
+      if (heatSeekFrom !== null && duration > 0 && time < heatSeekFrom - 1.5) {
+        const bucket = clamp(Math.floor(clamp(time / duration, 0, 0.999999) * HEAT_BUCKETS), 0, HEAT_BUCKETS - 1);
+        heatOwnerDuration = duration;
+        heatAdd(bucket, Math.min(HEAT_REWIND_BONUS, 1 + (heatSeekFrom - time) * 0.25));
+      }
+      heatSeekFrom = null;
       lastTime = time;
       if (loop && (time < loop.start - 0.2 || time > loop.end + 0.2)) {
         // An explicit jump outside the region leaves the loop.
@@ -2870,10 +3368,17 @@
     function onPause() {
       stopLoopTicker();
       clearStatus();
+      heatLastPlay = null;
+      flushHeat(true);
       queueSave(true);
       scheduleFills();
     }
     function onEmptied() {
+      flushHeat(true);
+      resetHeatState();
+      heatFetchName = '';
+      heatOwnerName = '';
+      heatOwnerDuration = 0;
       duration = 0;
       lastTime = null;
       clearLoop(true, false);
@@ -2900,6 +3405,8 @@
       resumeAt = 0;
       hideResumePill();
       lastTime = null;
+      heatLastPlay = null;
+      flushHeat(true);
       const total = mediaDuration(video);
       if (!total) return;
       watched = [[0, total]];
@@ -3369,6 +3876,35 @@
       }
     });
 
+    // Entering the player (not just the rail) is lead time for a compact
+    // card, where the sheet is requested on demand rather than at page load.
+    listen(container, 'pointerenter', () => {
+      if (!destroyed && !storyboard.key) requestStoryboard();
+    }, passive);
+    // Prefetch the storyboard for players that are actually on screen (album
+    // cards otherwise only ask on pointerenter), after a short idle delay so
+    // the sheet request never competes with the video metadata/thumbnail.
+    if (typeof window.IntersectionObserver === 'function') {
+      let prefetchTimer = 0;
+      const prefetchObserver = new window.IntersectionObserver(entries => {
+        let visible = false;
+        for (let i = 0; i < entries.length; i++) {
+          if (entries[i].isIntersecting) { visible = true; break; }
+        }
+        if (!visible) return;
+        if (prefetchTimer || destroyed || storyboard.key || hoverVisible) return;
+        prefetchTimer = window.setTimeout(() => {
+          prefetchTimer = 0;
+          if (destroyed || storyboard.key || hoverVisible) return;
+          if (container.isConnected) requestStoryboard();
+        }, 350);
+      }, { rootMargin: '200px' });
+      try { prefetchObserver.observe(container); } catch { /* observer optional */ }
+      cleanups.push(() => {
+        if (prefetchTimer) { clearTimeout(prefetchTimer); prefetchTimer = 0; }
+        try { prefetchObserver.disconnect(); } catch { /* ignore */ }
+      });
+    }
     listen(progress, 'pointerenter', onPointerEnter, passive);
     listen(progress, 'pointermove', onPointerMove, passive);
     listen(progress, 'pointerdown', onPointerDown, passive);
@@ -3390,9 +3926,17 @@
       hideHover();
     });
     listen(container, 'keydown', onKeyDown, true);
-    listen(window, 'pagehide', persistNow);
+    listen(window, 'resize', scheduleHeatRender, passive);
+    listen(window, 'pagehide', () => {
+      flushHeat(true);
+      persistNow();
+    });
     listen(document, 'visibilitychange', () => {
-      if (document.visibilityState === 'hidden') persistNow();
+      if (document.visibilityState === 'hidden') {
+        heatLastPlay = null;
+        flushHeat(true);
+        persistNow();
+      }
     });
 
     // Hydrate before the first paint so a saved watched band and resume pill
@@ -3404,6 +3948,8 @@
     // ---- Teardown ----
     function teardown() {
       if (destroyed) return;
+      flushHeat(true);
+      if (heatFlushTimer) { clearTimeout(heatFlushTimer); heatFlushTimer = 0; }
       persistNow();
       destroyed = true;
       if (rafFill) { window.cancelAnimationFrame(rafFill); rafFill = 0; }
@@ -3443,7 +3989,7 @@
         speedButton].forEach(node => {
         if (node && node.parentNode) node.parentNode.removeChild(node);
       });
-      progress.classList.remove('mwp-tl', 'is-hovering', 'is-scrubbing', 'has-loop',
+      progress.classList.remove('mwp-tl', 'is-hovering', 'is-scrubbing', 'has-loop', 'has-heat',
         'is-loop-dragging', 'is-band-dragging', 'is-close', 'is-pinching');
       container.classList.remove('mwp-tl-shortcuts-open');
       delete progress.dataset.mwpTimeline;
@@ -3607,6 +4153,7 @@
   }
 
   function start() {
+    pruneCachedStoryboardMeta();
     startObserver();
     scan(document);
   }

@@ -257,6 +257,41 @@ async function setFilePreview(name, { previewKey, previewMime, previewUrl, previ
   await patch('files', { name: `eq.${name}` }, row);
 }
 
+// Newest live files, any kind. Contract matches src/db.js: background sweeps
+// filter the rows themselves.
+async function recentFiles(limit = 20) {
+  const bounded = Math.max(1, Math.min(100, Number(limit) || 20));
+  return rawSelect('files', `${aliveFilter()}&order=uploaded_at.desc&limit=${bounded}`);
+}
+
+// Aggregate playback heat (the "most replayed" mountain) per video: 100
+// watch-weight buckets over the duration. Same contract as src/db.js.
+async function getHeatmap(name) {
+  const row = await first('video_heatmap', { name: `eq.${encodeURIComponent(name)}`, limit: 1 });
+  if (!row) return null;
+  let buckets = row.buckets;
+  if (typeof buckets === 'string') {
+    try { buckets = JSON.parse(buckets); } catch { buckets = []; }
+  }
+  if (!Array.isArray(buckets)) buckets = [];
+  return {
+    name: row.name,
+    duration: Number(row.duration) || 0,
+    buckets: buckets.map(v => (Number(v) > 0 ? Number(v) : 0)),
+    updatedAt: Number(row.updated_at) || 0,
+  };
+}
+
+async function saveHeatmap(name, { duration = 0, buckets = [], updatedAt = Date.now() } = {}) {
+  const list = (Array.isArray(buckets) ? buckets : []).map(v => Math.max(0, Number(v) || 0));
+  await upsert('video_heatmap', {
+    name,
+    duration: Number(duration) || 0,
+    buckets: list,
+    updated_at: Number(updatedAt) || Date.now(),
+  });
+}
+
 async function findFilesByPreviewStatus(status, limit = 20) {
   const bounded = Math.max(1, Math.min(100, Number(limit) || 20));
   return rawSelect(
@@ -406,6 +441,7 @@ async function deleteFilesOwnedBy(names, ownerHash) {
     if (rows.length) {
       removed += rows.length;
       await remove('album_files', { file_name: `eq.${name}` });
+      await remove('video_heatmap', { name: `eq.${name}` });
     }
   }
   return removed;
@@ -421,6 +457,7 @@ async function deleteFileRows(names) {
   const values = `(${names.map(n => `"${String(n).replace(/"/g, '')}"`).join(',')})`;
   const rows = await remove('files', { name: `in.${values}` });
   await remove('album_files', { file_name: `in.${values}` });
+  await remove('video_heatmap', { name: `in.${values}` });
   return rows.length;
 }
 
@@ -775,8 +812,9 @@ module.exports = {
   closeDb: async () => {},
   createUser, findUserByName, findUserByEmail, findUserByHash, findUserById, setUserRole, setPassword,
   createSession, getSession, destroySession,
-  recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
+  recordFile, getFile, filesByOwner, deleteFilesOwnedBy, recentFiles,
   findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
+  getHeatmap, saveHeatmap,
   findReclaimable, markReclaimChecked,
   enqueueConversion, claimConversion, heartbeatConversion, setConversionState,
   saveConversionCheckpoint, getConversion, dueConversions, deleteConversion,

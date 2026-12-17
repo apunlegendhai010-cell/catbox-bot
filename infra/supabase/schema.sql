@@ -232,6 +232,16 @@ create table if not exists conversion_jobs (
 );
 create index if not exists idx_conversion_state on conversion_jobs (state, lease_until);
 
+-- "Most replayed" heat map: one aggregate row per video, 100 watch-weight
+-- buckets over the duration as a jsonb array. No per-viewer data is stored.
+create table if not exists video_heatmap (
+  name       text primary key,
+  duration   double precision not null default 0,
+  buckets    jsonb not null default '[]'::jsonb,
+  updated_at bigint not null
+);
+
+alter table video_heatmap   enable row level security;
 alter table users          enable row level security;
 alter table sessions       enable row level security;
 alter table files          enable row level security;

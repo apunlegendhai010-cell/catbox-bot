@@ -672,6 +672,7 @@
         const cards = Object.entries(data.counts || {}).map(([name, count]) =>
           `<div class="card"><div class="label">${esc(name)}</div><div class="value">${count === null ? '—' : esc(count)}</div></div>`).join('');
         const pause = data.runtime && data.runtime.uploadsPaused;
+        const sb = data.storyboard || {};
         $('view-overview').innerHTML = `
           <div class="cards">
             <div class="card"><div class="label">Backend</div><div class="value" style="font-size:18px">${esc(data.backend)}</div></div>
@@ -679,6 +680,13 @@
             <div class="card"><div class="label">Uploads</div><div class="value" style="font-size:18px">${pause ? 'PAUSED' : 'Open'}</div></div>
             <div class="card"><div class="label">429 rate</div><div class="value">${data.discord ? esc((data.discord.rateLimitPct || 0) + '%') : '—'}</div></div>
             <div class="card"><div class="label">Journal backlog</div><div class="value">${data.journal ? esc(data.journal.unresolved) : '—'}</div></div>
+          </div>
+          <div class="cards">
+            <div class="card"><div class="label">Storyboards rendered</div><div class="value">${esc(sb.generated || 0)}</div><div class="label">${esc(sb.failed || 0)} failed</div></div>
+            <div class="card"><div class="label">Storyboard queue</div><div class="value">${esc((sb.active || 0) + (sb.queued || 0))}</div><div class="label">${esc(sb.active || 0)} active</div></div>
+            <div class="card"><div class="label">Last warm sweep</div><div class="value" style="font-size:16px">${date(sb.warmLastRunAt)}</div><div class="label">${esc(sb.warmLastScheduled || 0)} scheduled</div></div>
+            <div class="card"><div class="label">Last prune sweep</div><div class="value" style="font-size:16px">${date(sb.pruneLastRunAt)}</div><div class="label">${esc(sb.pruneLastPruned || 0)} orphan(s) removed</div></div>
+            <div class="card"><div class="label">Cached sheets</div><div class="value">${esc(sb.cachedSheets || 0)}</div><div class="label">${esc(sb.cachedMeta || 0)} metas</div></div>
           </div>
           <div class="cards">${cards}</div>
           <div class="panel">

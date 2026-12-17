@@ -101,9 +101,10 @@ test('deleteFileRows uses a parenthesised PostgREST in filter', async () => {
   };
   const removed = await db.deleteFileRows(['a.txt', 'b.txt']);
   assert.equal(removed, 1);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
   assert.match(calls[0].url, /\/files\?name=in\.\("a\.txt","b\.txt"\)/);
   assert.match(calls[1].url, /\/album_files\?file_name=in\.\("a\.txt","b\.txt"\)/);
+  assert.match(calls[2].url, /\/video_heatmap\?name=in\.\("a\.txt","b\.txt"\)/);
   assert.ok(calls.every(c => c.method === 'DELETE'));
 });
 

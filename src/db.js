@@ -124,6 +124,15 @@ function getDb() {
       last_heartbeat INTEGER
     );
 
+    -- Aggregate watch/rewind density per video: the "most replayed" mountain.
+    -- 100 buckets over the duration, stored as a small JSON array of weights.
+    CREATE TABLE IF NOT EXISTS video_heatmap (
+      name       TEXT PRIMARY KEY,
+      duration   REAL NOT NULL DEFAULT 0,
+      buckets    TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS upload_journal (
       id         INTEGER PRIMARY KEY AUTOINCREMENT,
       job_id     TEXT NOT NULL,
@@ -351,6 +360,45 @@ function setFilePreview(name, { previewKey, previewMime, previewUrl, previewSize
   getDb().prepare(`UPDATE files SET ${sets.join(', ')} WHERE name = ?`).run(...values);
 }
 
+// Aggregate playback heat (the "most replayed" mountain) per video: 100
+// watch-weight buckets over the duration, stored as a small JSON array.
+function getHeatmap(name) {
+  const row = getDb().prepare(
+    'SELECT name, duration, buckets, updated_at FROM video_heatmap WHERE name = ?'
+  ).get(name);
+  if (!row) return null;
+  let buckets = [];
+  try { buckets = JSON.parse(row.buckets); } catch { buckets = []; }
+  if (!Array.isArray(buckets)) buckets = [];
+  return {
+    name: row.name,
+    duration: Number(row.duration) || 0,
+    buckets: buckets.map(v => (Number(v) > 0 ? Number(v) : 0)),
+    updatedAt: Number(row.updated_at) || 0,
+  };
+}
+
+function saveHeatmap(name, { duration = 0, buckets = [], updatedAt = Date.now() } = {}) {
+  const list = (Array.isArray(buckets) ? buckets : []).map(v => Math.max(0, Number(v) || 0));
+  getDb().prepare(
+    `INSERT INTO video_heatmap (name, duration, buckets, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(name) DO UPDATE SET
+       duration = excluded.duration,
+       buckets = excluded.buckets,
+       updated_at = excluded.updated_at`
+  ).run(name, Number(duration) || 0, JSON.stringify(list), Number(updatedAt) || Date.now());
+}
+
+// Newest live files, any kind. Background sweeps (storyboard warming) filter
+// the rows themselves; newest-first so recent uploads are covered first.
+function recentFiles(limit = 20) {
+  const bounded = Math.max(1, Math.min(100, Number(limit) || 20));
+  return getDb().prepare(
+    'SELECT * FROM files WHERE expires_at IS NULL OR expires_at > ? ORDER BY uploaded_at DESC LIMIT ?'
+  ).all(Date.now(), bounded);
+}
+
 // Rows whose derivative was planned but never finished (e.g. the session
 // restarted mid-job). Re-queued on startup by the HF upload module.
 function findFilesByPreviewStatus(status, limit = 20) {
@@ -394,10 +442,11 @@ function deleteFilesOwnedBy(names, ownerHash) {
   const d = getDb();
   const stmt = d.prepare('DELETE FROM files WHERE name = ? AND owner_hash = ?');
   const albumLink = d.prepare('DELETE FROM album_files WHERE file_name = ?');
+  const delHeat = d.prepare('DELETE FROM video_heatmap WHERE name = ?');
   let removed = 0;
   for (const name of names) {
     const r = stmt.run(name, ownerHash);
-    if (r.changes > 0) { removed += r.changes; albumLink.run(name); }
+    if (r.changes > 0) { removed += r.changes; albumLink.run(name); delHeat.run(name); }
   }
   return removed;
 }
@@ -415,10 +464,12 @@ function deleteFileRows(names) {
   const d = getDb();
   const delFile = d.prepare('DELETE FROM files WHERE name = ?');
   const delAlbum = d.prepare('DELETE FROM album_files WHERE file_name = ?');
+  const delHeat = d.prepare('DELETE FROM video_heatmap WHERE name = ?');
   let removed = 0;
   for (const name of names) {
     removed += delFile.run(name).changes;
     delAlbum.run(name);
+    delHeat.run(name);
   }
   return removed;
 }
@@ -920,8 +971,9 @@ module.exports = {
   createUser, findUserByName, findUserByEmail, findUserByHash, findUserById, setUserRole, setPassword,
   createSession, getSession, destroySession,
   recordFile, getFile, filesByOwner, deleteFilesOwnedBy,
-  expiredFiles, deleteFileRows, purgeExpiredFiles,
+  expiredFiles, deleteFileRows, purgeExpiredFiles, recentFiles,
   findFileByObjectKey, storageUsage, hfBytesForOwner, setFilePreview, findFilesByPreviewStatus,
+  getHeatmap, saveHeatmap,
   findReclaimable, markReclaimChecked,
   enqueueConversion, claimConversion, heartbeatConversion, setConversionState,
   saveConversionCheckpoint, getConversion, dueConversions, deleteConversion,

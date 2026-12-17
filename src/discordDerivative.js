@@ -139,6 +139,8 @@ function queueForFile(row) {
         // The serving cache holds the pre-derivative row: drop it so the player
         // picks up the new bytes on the next request.
         await mediaCache.invalidate(name);
+        // Pre-render the seek-bar storyboard so the first hover is instant.
+        try { require('./storyboard').warm(name).catch(() => {}); } catch { /* optional */ }
       } catch (err) {
         console.error('derivative save failed:', err);
       }
@@ -147,6 +149,8 @@ function queueForFile(row) {
       try {
         await db.setFilePreview(name, { status: 'skipped' });
         await mediaCache.invalidate(name);
+        // No conversion needed, but the storyboard still gets pre-rendered.
+        try { require('./storyboard').warm(name).catch(() => {}); } catch { /* optional */ }
       } catch { /* best-effort */ }
     },
     onFail: async () => {
