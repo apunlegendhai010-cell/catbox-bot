@@ -48,17 +48,36 @@ function fakeCaches() {
 
 // Minimal origin: serves `bytes` for a path, honouring Range like the Express
 // media route does (206 + Content-Range, or 200 when the whole object fits).
-function originServer(files, { ignoreRange = false } = {}) {
+function originServer(files, { ignoreRange = false, forceHtml = false } = {}) {
   const calls = [];
   const fetchImpl = async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.url);
     const headers = init.headers instanceof Headers ? init.headers : new Headers(init.headers || {});
-    calls.push({ url: url.toString(), range: headers.get('range'), cookie: headers.get('cookie') });
+    calls.push({
+      url: url.toString(),
+      range: headers.get('range'),
+      cookie: headers.get('cookie'),
+      accept: headers.get('accept'),
+      cacheEverything: Boolean(init.cf && init.cf.cacheEverything),
+    });
     const entry = files[url.pathname];
     if (!entry) return new Response('not found', { status: 404 });
+    const range = ignoreRange ? null : /^bytes=(\d+)-(\d*)$/.exec(headers.get('range') || '');
+    // The Express origin answers HTML-accepting document requests with the
+    // watch page, with private/no-store headers, and only watches bytes otherwise.
+    const wantsHtml = String(headers.get('accept') || '').includes('text/html') && !range;
+    if (entry.html && (forceHtml || wantsHtml)) {
+      return new Response(entry.html, {
+        status: 200,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'private, no-store',
+          'x-content-type-options': 'nosniff',
+        },
+      });
+    }
     const file = entry.bytes;
     const total = file.length;
-    const range = ignoreRange ? null : /^bytes=(\d+)-(\d*)$/.exec(headers.get('range') || '');
     if (!range) {
       return new Response(file, { status: 200, headers: { 'content-type': entry.type, 'accept-ranges': 'bytes', 'cache-control': 'public, max-age=31536000, immutable' } });
     }
@@ -214,6 +233,45 @@ test('an origin that ignores Range never splices the wrong bytes', async () => {
   } else {
     assert.deepEqual(Buffer.from(body), file.bytes);
   }
+});
+
+test('a browser navigation to a share link reaches the watch page, not the media cache', async () => {
+  const file = makeFile(2 * MIB);
+  const watchPage = '<!doctype html><title>Watch</title><script src="/timeline.js?v=8"></script>';
+  for (const headers of [
+    { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'sec-fetch-dest': 'document' },
+    { accept: 'text/html' },
+  ]) {
+    const { response, body, calls, cache } = await exercise({
+      files: { '/files/clip.mp4': { bytes: file.bytes, type: file.type, html: watchPage } },
+      request: new Request('https://mew-pocket.de5.net/files/clip.mp4', { headers: { ...headers, cookie: 'sid=1' } }),
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type') || '', /text\/html/);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store', 'origin page headers must survive');
+    assert.equal(Buffer.from(body).toString(), watchPage);
+    assert.equal(cache.store.size, 0, 'an HTML page must never be stored in the media cache');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].cacheEverything, false, 'document subrequests must not force zone caching');
+    assert.ok(String(calls[0].accept).includes('text/html'));
+    assert.equal(calls[0].cookie, 'sid=1', 'non-media proxy keeps cookies like the normal proxy path');
+  }
+});
+
+test('an HTML response to the media path is passed through, never cached as media', async () => {
+  const file = makeFile(1 * MIB);
+  const watchPage = '<!doctype html><title>Watch</title>';
+  const { response, body, cache } = await exercise({
+    files: { '/files/page.mp4': { bytes: file.bytes, type: file.type, html: watchPage } },
+    originOptions: { forceHtml: true },
+    request: new Request('https://mew-pocket.de5.net/files/page.mp4'),
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type') || '', /text\/html/);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.equal(response.headers.get('x-mewpocket-media'), null);
+  assert.equal(Buffer.from(body).toString(), watchPage);
+  assert.equal(cache.store.size, 0);
 });
 
 test('MEDIA_EDGE_CACHE=off restores the plain proxy path', async () => {
