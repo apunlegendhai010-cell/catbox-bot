@@ -899,8 +899,8 @@ figcaption nav a:first-child:hover{background:#f9a8d4}
 .processing-track{height:6px;border-radius:999px;background:rgba(255,255,255,.14);overflow:hidden}
 .processing-track i{display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,#f472b6,#f9a8d4);transition:width .4s ease}
 </style>
-<link rel="stylesheet" href="/timeline.css?v=mewpocket-6">
-<link rel="stylesheet" href="/player.css?v=mewpocket-3">
+<link rel="stylesheet" href="/timeline.css?v=mewpocket-7">
+<link rel="stylesheet" href="/player.css?v=mewpocket-4">
 </head>
 <body class="watch-page">
 <main>
@@ -911,7 +911,7 @@ ${media}
 </figure>
 </main>
 <script src="/vendor/plyr.min.js?v=3.7.8" defer></script>
-<script src="/timeline.js?v=mewpocket-7" defer></script>
+<script src="/timeline.js?v=mewpocket-8" defer></script>
 ${pending ? `<script>
 // Poll the conversion until the playable version exists, then reload onto it.
 (function(){

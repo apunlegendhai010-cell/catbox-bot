@@ -379,8 +379,7 @@
    Custom timeline controls sit in the same icon rhythm
    -------------------------------------------------------------------------- */
 .plyr .mwp-tl-loopbtn,
-.plyr .mwp-tl-speedbtn,
-.plyr .mwp-tl-linkbtn {
+.plyr .mwp-tl-speedbtn {
   width: auto;
   min-width: 38px;
   padding: 0 9px;
@@ -388,8 +387,7 @@
   border-radius: 999px;
 }
 
-.plyr .mwp-tl-loopbtn svg,
-.plyr .mwp-tl-linkbtn svg {
+.plyr .mwp-tl-loopbtn svg {
   width: 18px;
   height: 18px;
 }
@@ -398,10 +396,6 @@
 .plyr .mwp-tl-loopbtn[data-state="active"]:hover {
   background: #f9a8d4 !important;
   color: #1a1020 !important;
-}
-
-.plyr .mwp-tl-linkbtn.is-copied {
-  color: #f9a8d4;
 }
 
 /* --------------------------------------------------------------------------
@@ -581,7 +575,6 @@
 }
 
 .album-file .plyr .mwp-tl-loopbtn,
-.album-file .plyr .mwp-tl-linkbtn,
 .album-file .plyr .mwp-tl-speedbtn {
   min-width: 28px;
   padding: 0 5px;
@@ -613,7 +606,6 @@
     padding-right: 4px;
   }
   .plyr .mwp-tl-loopbtn,
-  .plyr .mwp-tl-linkbtn,
   .plyr .mwp-tl-speedbtn {
     min-width: 36px;
     padding: 0 7px;
@@ -621,9 +613,6 @@
 }
 
 @media (max-width: 420px) {
-  .plyr .mwp-tl-linkbtn {
-    display: none;
-  }
   .plyr__controls .plyr__controls__item[data-plyr="fast-forward"],
   .plyr__controls .plyr__controls__item[data-plyr="rewind"] {
     display: none;

@@ -242,6 +242,15 @@ create table if not exists video_heatmap (
 );
 
 alter table video_heatmap   enable row level security;
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+    grant all on table video_heatmap to anon, authenticated, service_role;
+  else
+    grant all on table video_heatmap to anon, service_role;
+  end if;
+end
+$$;
 alter table users          enable row level security;
 alter table sessions       enable row level security;
 alter table files          enable row level security;

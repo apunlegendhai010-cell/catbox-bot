@@ -84,11 +84,6 @@
     return (Math.round(rate * 100) / 100) + '×';
   }
 
-  function formatParamSeconds(value) {
-    const rounded = Math.round(Math.max(0, Number(value) || 0) * 10) / 10;
-    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-  }
-
   // Deep-link time values: "83", "83.5", "1:23", "1:02:03", "1h2m3s", "1m23s".
   function parseTimeParam(raw) {
     if (raw == null) return null;
@@ -793,8 +788,7 @@
     const zoomText = zoomPill.querySelector('.mwp-tl__zoom-text');
     progress.appendChild(zoomPill);
 
-    // ---- DOM: custom control-bar buttons (copy link, loop, loop speed) ----
-    let linkButton = null;
+    // ---- DOM: custom control-bar buttons (loop, loop speed) ----
     let loopButton = null;
     let speedButton = null;
     const controls = container.querySelector('.plyr__controls');
@@ -808,17 +802,6 @@
         if (settingsButton) controls.insertBefore(button, settingsButton);
         else controls.appendChild(button);
       };
-      if (canPersist) {
-        linkButton = make('button', 'plyr__control plyr__controls__item mwp-tl-linkbtn');
-        linkButton.type = 'button';
-        linkButton.setAttribute('aria-label', 'Copy link at current time');
-        linkButton.title = 'Copy link at current time';
-        linkButton.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
-          + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
-          + '<path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.9 5.03"/>'
-          + '<path d="M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07l1.22-1.22"/></svg>';
-        placeControl(linkButton);
-      }
       loopButton = make('button', 'plyr__control plyr__controls__item mwp-tl-loopbtn');
       loopButton.type = 'button';
       loopButton.setAttribute('aria-pressed', 'false');
@@ -927,13 +910,11 @@
       + shortcutRow(['Esc'], 'Close this sheet / exit fullscreen')
       + '</div>'
       + '<div class="mwp-tl-shortcuts__foot">'
-      + '<button type="button" class="mwp-tl-shortcuts__copy">Copy link at 0:00</button>'
       + '<button type="button" class="mwp-tl-shortcuts__done">Done</button>'
       + '</div></div>';
     container.appendChild(shortcutsOverlay);
     const shortcutsCloseButton = shortcutsOverlay.querySelector('.mwp-tl-shortcuts__close');
     const shortcutsDoneButton = shortcutsOverlay.querySelector('.mwp-tl-shortcuts__done');
-    const shortcutsCopyButton = shortcutsOverlay.querySelector('.mwp-tl-shortcuts__copy');
 
     // ---- State ----
     let destroyed = false;
@@ -1019,7 +1000,6 @@
     // Overlay / status / autoplay state
     let shortcutsOpen = false;
     let shortcutsPrevFocus = null;
-    let copyFeedbackTimer = 0;
     let bufferingTimer = 0;
     let originalPlay = null;
     let wrappedPlay = null;
@@ -3320,7 +3300,6 @@
         hideResumePill();
       }
       ensureTimeInView(time);
-      if (shortcutsOpen) updateShortcutsCopyLabel();
       scheduleFills();
       queueSave(false);
     }
@@ -3441,14 +3420,6 @@
       }
     }
 
-    function updateShortcutsCopyLabel() {
-      if (!shortcutsCopyButton) return;
-      const time = clamp(Number(video.currentTime) || 0, 0, duration || 0);
-      let text = 'Copy link at ' + formatTime(time);
-      if (loop) text += ' · loop ' + formatTime(loop.start) + '–' + formatTime(loop.end);
-      shortcutsCopyButton.textContent = text;
-    }
-
     function setShortcutsOpen(open) {
       if (destroyed) return;
       open = Boolean(open);
@@ -3459,7 +3430,6 @@
       if (open) {
         shortcutsPrevFocus = document.activeElement && typeof document.activeElement.focus === 'function'
           ? document.activeElement : null;
-        updateShortcutsCopyLabel();
         window.requestAnimationFrame(() => {
           if (!shortcutsOpen || destroyed) return;
           try { shortcutsCloseButton.focus({ preventScroll: true }); } catch { try { shortcutsCloseButton.focus(); } catch { /* ignore */ } }
@@ -3478,105 +3448,10 @@
       }
     }
 
-    function shareUrl() {
-      try {
-        const current = new URL(window.location.href);
-        const source = activeSource(video);
-        let url = null;
-        if (source) {
-          const src = new URL(source, current.href);
-          // Watch pages share their own URL; players opened over the library
-          // (modal) point at the file's watch page so the link still works.
-          if (src.origin === current.origin && src.pathname === current.pathname) {
-            url = current;
-          } else if (src.origin === current.origin && src.pathname.indexOf('/files/') === 0) {
-            url = new URL(src.origin + src.pathname);
-          }
-        }
-        if (!url) url = current;
-        url.searchParams.delete('t');
-        url.searchParams.delete('loop');
-        url.hash = '';
-        const total = duration || mediaDuration(video);
-        let time = clamp(Number(video.currentTime) || 0, 0, total || 0);
-        if (loop) time = clamp(time, loop.start, Math.max(loop.start, loop.end - 0.01));
-        url.searchParams.set('t', formatParamSeconds(time));
-        if (loop) url.searchParams.set('loop', formatParamSeconds(loop.start) + ',' + formatParamSeconds(loop.end));
-        return url.toString().replace(/%2C/gi, ',');
-      } catch { return ''; }
-    }
-
-    function legacyCopy(text) {
-      try {
-        const area = document.createElement('textarea');
-        area.value = text;
-        area.setAttribute('readonly', '');
-        area.style.position = 'fixed';
-        area.style.left = '-9999px';
-        area.style.top = '0';
-        area.style.opacity = '0';
-        (document.body || document.documentElement).appendChild(area);
-        area.focus();
-        area.select();
-        const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
-        if (area.parentNode) area.parentNode.removeChild(area);
-        return Boolean(ok);
-      } catch { return false; }
-    }
-
-    function copyText(text) {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        try {
-          return navigator.clipboard.writeText(text)
-            .then(() => true, () => legacyCopy(text))
-            .catch(() => legacyCopy(text));
-        } catch { return Promise.resolve(legacyCopy(text)); }
-      }
-      return Promise.resolve(legacyCopy(text));
-    }
-
-    function copyShareLink(button) {
-      const url = shareUrl();
-      if (!url) { announce('Could not build a share link'); return; }
-      const stamp = formatTime(video.currentTime)
-        + (loop ? ' · loop ' + formatTime(loop.start) + '–' + formatTime(loop.end) : '');
-      copyText(url).then(ok => {
-        if (destroyed) return;
-        announce(ok ? 'Link copied at ' + stamp : 'Copy failed — ' + url, ok ? 3200 : 5000);
-        if (!button) return;
-        if (copyFeedbackTimer) { clearTimeout(copyFeedbackTimer); copyFeedbackTimer = 0; }
-        if (button === shortcutsCopyButton) {
-          shortcutsCopyButton.textContent = ok ? 'Copied!' : 'Copy failed';
-          copyFeedbackTimer = window.setTimeout(() => {
-            copyFeedbackTimer = 0;
-            if (!destroyed) updateShortcutsCopyLabel();
-          }, 1700);
-        } else {
-          button.classList.toggle('is-copied', Boolean(ok));
-          copyFeedbackTimer = window.setTimeout(() => {
-            copyFeedbackTimer = 0;
-            button.classList.remove('is-copied');
-          }, 1700);
-        }
-      }).catch(() => {
-        if (!destroyed) announce('Copy failed — ' + url, 5000);
-      });
-    }
-
     if (shortcutsCloseButton) listen(shortcutsCloseButton, 'click', () => setShortcutsOpen(false));
     if (shortcutsDoneButton) listen(shortcutsDoneButton, 'click', () => setShortcutsOpen(false));
-    if (shortcutsCopyButton) listen(shortcutsCopyButton, 'click', event => {
-      event.preventDefault();
-      event.stopPropagation();
-      copyShareLink(shortcutsCopyButton);
-    });
     listen(shortcutsOverlay, 'click', event => {
       if (event.target === shortcutsOverlay) setShortcutsOpen(false);
-    });
-    if (linkButton) listen(linkButton, 'click', event => {
-      event.preventDefault();
-      event.stopPropagation();
-      copyShareLink(linkButton);
     });
 
     function togglePlayback() {
@@ -3955,7 +3830,6 @@
       if (rafFill) { window.cancelAnimationFrame(rafFill); rafFill = 0; }
       if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
       if (toastTimer) { clearTimeout(toastTimer); toastTimer = 0; }
-      if (copyFeedbackTimer) { clearTimeout(copyFeedbackTimer); copyFeedbackTimer = 0; }
       if (captureTimer) { clearTimeout(captureTimer); captureTimer = 0; }
       if (bufferingTimer) { clearTimeout(bufferingTimer); bufferingTimer = 0; }
       stopLoopTicker();
@@ -3985,7 +3859,7 @@
         probe = null;
       }
       [surface, preview, loopBand, chaptersBox, loopLayer, loopTip, zoomPill, loopToast,
-        resumePill, statusChip, autoplayPrompt, shortcutsOverlay, linkButton, loopButton,
+        resumePill, statusChip, autoplayPrompt, shortcutsOverlay, loopButton,
         speedButton].forEach(node => {
         if (node && node.parentNode) node.parentNode.removeChild(node);
       });

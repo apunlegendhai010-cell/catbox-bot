@@ -842,8 +842,7 @@
 }
 
 .plyr .mwp-tl-loopbtn,
-.plyr .mwp-tl-speedbtn,
-.plyr .mwp-tl-linkbtn {
+.plyr .mwp-tl-speedbtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -855,8 +854,7 @@
   white-space: nowrap;
 }
 
-.plyr .mwp-tl-loopbtn svg,
-.plyr .mwp-tl-linkbtn svg {
+.plyr .mwp-tl-loopbtn svg {
   flex: none;
 }
 
@@ -892,10 +890,6 @@
 
 .plyr .mwp-tl-speedbtn[data-rate="0.5"],
 .plyr .mwp-tl-speedbtn[data-rate="0.75"] {
-  color: #f3a6d3;
-}
-
-.plyr .mwp-tl-linkbtn.is-copied {
   color: #f3a6d3;
 }
 
@@ -1242,7 +1236,6 @@
   padding-top: 2px;
 }
 
-.plyr .mwp-tl-shortcuts__copy,
 .plyr .mwp-tl-shortcuts__done {
   display: inline-flex;
   align-items: center;
@@ -1259,21 +1252,8 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-.plyr .mwp-tl-shortcuts__copy {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.06);
-  color: #fff;
-}
-
-.plyr .mwp-tl-shortcuts__copy:hover {
-  background: rgba(255, 255, 255, 0.12);
-}
-
 .plyr .mwp-tl-shortcuts__done {
+  flex: 1;
   border: 0;
   background: #f3a6d3;
   color: #160f19;
@@ -1284,7 +1264,6 @@
   background: #ffd3ee;
 }
 
-.plyr .mwp-tl-shortcuts__copy:focus-visible,
 .plyr .mwp-tl-shortcuts__done:focus-visible,
 .plyr .mwp-tl-shortcuts__close:focus-visible {
   outline: 2px solid #ffe6f5;
@@ -1444,7 +1423,6 @@
     color: CanvasText;
   }
   .mwp-tl-shortcuts__title,
-  .mwp-tl-shortcuts__copy,
   .mwp-tl-shortcuts__close,
   .mwp-tl-shortcuts__keys kbd {
     color: CanvasText;
@@ -1506,8 +1484,7 @@
     margin: -8.5px 0 0 -1.5px;
   }
   .plyr .mwp-tl-loopbtn,
-  .plyr .mwp-tl-speedbtn,
-  .plyr .mwp-tl-linkbtn {
+  .plyr .mwp-tl-speedbtn {
     min-height: 42px;
     padding-left: 9px;
     padding-right: 9px;
