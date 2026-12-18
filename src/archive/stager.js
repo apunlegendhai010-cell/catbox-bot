@@ -125,7 +125,11 @@ function createStager(options = {}) {
 
     if (storage.startsWith('discord')) {
       if (!discord) throw new Error('stage: discord storage is not configured');
-      const bot = ref && ref.botId ? discord.botById(ref.botId) : discord.pickBot();
+      const bot = ref && ref.botId
+        ? discord.botById(ref.botId)
+        : (typeof discord.botForChannel === 'function'
+          ? discord.botForChannel(ref && ref.channelId)
+          : discord.pickBot());
       resolved = await resolveDiscordUrl({ discord, bot, ref });
     } else if (storage.startsWith('hf')) {
       if (!hfPool) throw new Error('stage: huggingface storage is not configured');

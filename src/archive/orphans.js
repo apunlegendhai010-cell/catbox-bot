@@ -35,7 +35,7 @@ function isOrphanName(name) {
 
 // One message can carry several attachments (Discord allows up to 10), so the
 // crawler explodes them into one record each before anything is compared.
-function normaliseDiscordMessage(message, channelId) {
+function normaliseDiscordMessage(message, channelId, botId = '') {
   const id = message && (message.id || message.messageId);
   const attachments = (message && message.attachments) || [];
   if (!id || !Array.isArray(attachments)) return [];
@@ -49,6 +49,7 @@ function normaliseDiscordMessage(message, channelId) {
       size: Number(att.size) || 0,
       contentType: String(att.content_type || att.contentType || ''),
       url: att.url ? String(att.url) : '',
+      botId: String(botId || att.botId || ''),
     }));
 }
 
@@ -141,6 +142,9 @@ function reconcile({ rows = [], discord = [], hf = [], includeSmall = false } = 
         messageId: att.messageId,
         attachmentId: att.attachmentId,
         url: att.url || null,
+        // A token can only read its own channel, so persist which bot listed it.
+        // Omitted when unknown, so older refs keep their exact shape.
+        ...(att.botId ? { botId: att.botId } : {}),
       },
     });
   }

@@ -202,6 +202,16 @@ class DiscordStorage {
     return bot;
   }
 
+  // The token has to match the channel: fetching another bot's channel returns a
+  // bare 404, which looks exactly like a deleted message.
+  botForChannel(channelId) {
+    if (channelId !== undefined && channelId !== null && channelId !== '') {
+      const match = this.bots.find(b => String(b.channelId) === String(channelId));
+      if (match) return match;
+    }
+    return this.pickBot();
+  }
+
   botById(id) {
     const bot = this.bots.find(b => b.id === id);
     if (!bot) throw new Error(`Unknown Discord bot id: ${id}`);

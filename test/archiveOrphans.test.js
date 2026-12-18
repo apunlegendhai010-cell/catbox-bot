@@ -237,3 +237,16 @@ test('an hf object with no key is noise, not a nameless orphan', () => {
   assert.equal(result.orphans.length, 0);
   assert.equal(result.stats.orphanHf, 0);
 });
+
+test('a crawled attachment remembers which bot could read its channel', () => {
+  // Fetching another bot's channel returns a bare 404 that looks like a deleted
+  // message, so the bot id has to survive from the crawl into the source ref.
+  const attachments = normaliseDiscordMessage(
+    { id: '42', attachments: [{ id: '7', filename: 'a.png', size: 50 * 1024, url: 'https://cdn/a' }] },
+    '111',
+    9
+  );
+  const { orphans } = reconcile({ rows: [], discord: attachments, hf: [] });
+  assert.equal(orphans.length, 1);
+  assert.equal(orphans[0].sourceRef.botId, '9');
+});

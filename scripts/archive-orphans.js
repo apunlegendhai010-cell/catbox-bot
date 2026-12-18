@@ -77,6 +77,7 @@ async function main() {
           const result = await crawlDiscordChannel({
             fetchPage,
             channelId: target.channelId,
+            botId: target.botIds[0],
             maxPages: args.maxPages,
             onPage: args.quiet || args.json ? null : ({ page, seen }) => {
               if (page % 10 === 0) process.stdout.write(`\r  channel ${target.channelId}: ${page} page(s), ${seen} attachment(s)   `);

@@ -28,7 +28,7 @@ const DISCORD_PAGE = 100;
  * @param {number}   [input.maxPages]
  * @param {Function} [input.onPage]   async ({ page, oldest, seen, done })
  */
-async function crawlDiscordChannel({ fetchPage, channelId, before = null, limit = DISCORD_PAGE, maxPages = Infinity, onPage = null }) {
+async function crawlDiscordChannel({ fetchPage, channelId, botId = null, before = null, limit = DISCORD_PAGE, maxPages = Infinity, onPage = null }) {
   const attachments = [];
   const messages = [];
   let cursor = before ? String(before) : null;
@@ -51,7 +51,11 @@ async function crawlDiscordChannel({ fetchPage, channelId, before = null, limit 
       seenMessages.add(id);
       fresh += 1;
       messages.push({ id, attachmentCount: ((message && message.attachments) || []).length });
-      for (const att of normaliseDiscordMessage(message, channelId)) attachments.push(att);
+      for (const att of normaliseDiscordMessage(message, channelId)) {
+        // Remember which bot read this channel: a token may only fetch from a
+        // channel that bot is in, and only one of them usually is.
+        attachments.push({ ...att, botId: botId || null });
+        }
     }
     if (!fresh) break; // the page told us nothing new: stop rather than loop
     page += 1;
