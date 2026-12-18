@@ -41,7 +41,11 @@ on:
       chain:
         description: 'Chain another session when this one finishes (1/0)'
         required: false
-        default: '1'
+        default: '0'
+      chain_depth:
+        description: 'Sessions already chained in this run (guards against an endless loop)'
+        required: false
+        default: '0'
       repair:
         description: 'Re-upload blobs whose parts cannot be addressed (1/0)'
         required: false
@@ -233,9 +237,19 @@ jobs:
 
       - name: Chain the next session
         shell: pwsh
-        if: always() && inputs.chain != '0'
+        if: always() && inputs.chain == '1' && inputs.verify_only != '1'
+        # Bounded on purpose: this step re-dispatches the workflow, so an unbounded
+        # chain is an endless loop. An omitted `chain` input once defaulted to 1 and
+        # every verification run spawned a real archive session behind it.
         run: |
-          # Self-dispatch keeps the archive moving without the watchman; the
-          # concurrency group guarantees no overlap.
+          $depth = [int]"${{ inputs.chain_depth || '0' }}"
+          if ($depth -ge 5) { Write-Host "chain depth $depth reached; stopping here"; exit 0 }
+          $next = $depth + 1
+          Write-Host "chaining session $next of 5"
           Start-Sleep -Seconds 20
-          gh workflow run catbox-archive.yml --ref master -f max_items="${{ inputs.max_items || '40' }}" -f max_bytes="${{ inputs.max_bytes || '400gb' }}" -f ladder_items="${{ inputs.ladder_items || '2' }}" -f ladder_budget="${{ inputs.ladder_budget || '30' }}" -f chain=1 -f repair=0
+          gh workflow run catbox-archive.yml --ref master `
+            -f max_items="${{ inputs.max_items || '40' }}" `
+            -f max_bytes="${{ inputs.max_bytes || '400gb' }}" `
+            -f ladder_items="${{ inputs.ladder_items || '2' }}" `
+            -f ladder_budget="${{ inputs.ladder_budget || '30' }}" `
+            -f chain=1 -f chain_depth="$next" -f repair=0 -f verify_only=0
