@@ -111,6 +111,30 @@ async function checkInventory(db) {
 
 async function checkLinkage(db) {
   const blobs = await db.archiveVerifiedBlobs(200);
+
+  // Prove the write path itself, not just the rows that happen to be there: create a
+  // source that points at a real blob, read it back, delete it. If this fails, every
+  // link written after an upload is failing too and the count below is the symptom.
+  let writePath = 'not probed';
+  if (blobs.length) {
+    const probeName = `verify:probe:${Date.now()}`;
+    try {
+      await db.archiveUpsertSource({
+        name: probeName, blobId: blobs[0].blob_id, storage: 'probe',
+        sourceRef: { probe: true }, reachable: 1,
+      });
+      const rows = await db.archiveSourcesFor(blobs[0].blob_id);
+      const linked = rows.find(row => row.name === probeName);
+      writePath = linked && String(linked.blob_id) === String(blobs[0].blob_id)
+        ? 'link write verified'
+        : `link write LOST (probe row ${linked ? 'exists with blob_id=' + JSON.stringify(linked.blob_id) : 'missing'})`;
+    } catch (error) {
+      writePath = `link write ERROR: ${error.message.slice(0, 80)}`;
+    } finally {
+      await db.archiveDeleteSource(probeName).catch(() => {});
+    }
+  }
+
   const unlinked = [];
   const unstageable = [];
   for (const blob of blobs) {
@@ -124,10 +148,10 @@ async function checkLinkage(db) {
     return record(
       'linkage',
       false,
-      `${unlinked.length} verified blob(s) have no source, ${unstageable.length} have no usable one: ${sample}`
+      `${unlinked.length} verified blob(s) have no source, ${unstageable.length} have no usable one: ${sample}; ${writePath}`
     );
   }
-  return record('linkage', true, `${blobs.length} verified blob(s) all have a usable source`);
+  return record('linkage', true, `${blobs.length} verified blob(s) all have a usable source; ${writePath}`);
 }
 
 async function checkRestore(db, count) {
