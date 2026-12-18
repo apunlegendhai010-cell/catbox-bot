@@ -1,0 +1,226 @@
+'use strict';
+
+// End-to-end verification of the cold archive, as one repeatable command.
+//
+// Every layer is checked against the live services, in dependency order, so the
+// first FAIL names the layer that is actually broken instead of blaming whatever
+// runs after it:
+//
+//   1. configuration   secrets present and parseable
+//   2. schema          every archive table answers a query
+//   3. telegram        the session works, and reports the premium flag
+//   4. inventory       blob / part / source / rendition counts agree
+//   5. linkage         every verified blob still has a source that can be staged
+//   6. restore         real bytes come back out of Telegram and hash correctly
+//   7. ladder          which videos have renditions, which are still waiting
+//
+// Usage: node scripts/archive-verify.js [--restore 2] [--json] [--no-restore]
+// Exit code is 1 if any layer fails, so it works as a CI gate.
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const { formatBytes } = require('../src/archive/inventory');
+
+function parseArgs(argv) {
+  const args = { restore: 2, json: false, help: false, telegram: true };
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--restore') args.restore = Math.max(0, parseInt(argv[++i], 10) || 0);
+    else if (argv[i] === '--no-restore') args.restore = 0;
+    else if (argv[i] === '--no-telegram') args.telegram = false;
+    else if (argv[i] === '--json') args.json = true;
+    else if (argv[i] === '--help' || argv[i] === '-h') args.help = true;
+  }
+  return args;
+}
+
+const results = [];
+function record(layer, ok, detail) {
+  results.push({ layer, ok, detail });
+  const mark = ok ? 'PASS' : 'FAIL';
+  if (!process.argv.includes('--json')) console.log(`[${mark}] ${layer}: ${detail}`);
+  return ok;
+}
+
+async function checkConfig(db) {
+  const missing = [];
+  if (!process.env.SUPABASE_URL && !process.env.DATABASE_URL) missing.push('SUPABASE_URL');
+  if (!process.env.SUPABASE_SERVICE_ROLE_KEY && !process.env.DATABASE_URL) missing.push('SUPABASE_SERVICE_ROLE_KEY');
+  if (missing.length) return record('configuration', false, `missing ${missing.join(', ')}`);
+  const transport = db.rawSelect ? 'PostgREST' : 'SQLite';
+  return record('configuration', true, `${transport}, staging ${process.env.STAGING_DIR || os.tmpdir()}`);
+}
+
+async function checkSchema(db) {
+  const tables = ['archive_blobs', 'archive_parts', 'archive_sources', 'archive_renditions', 'archive_cursors'];
+  const broken = [];
+  for (const table of tables) {
+    try {
+      if (db.rawSelect) await db.rawSelect(table, 'select=*&limit=1');
+      else db.getDb().prepare(`SELECT 1 FROM ${table} LIMIT 1`).get();
+    } catch (error) {
+      broken.push(`${table} (${error.message.slice(0, 60)})`);
+    }
+  }
+  return broken.length
+    ? record('schema', false, `unusable: ${broken.join('; ')}`)
+    : record('schema', true, `${tables.length} table(s) answering`);
+}
+
+async function checkTelegram() {
+  const apiId = process.env.TG_API_ID;
+  const apiHash = process.env.TG_API_HASH;
+  const session = process.env.TG_SESSION
+    || (fs.existsSync('.tg-session') ? fs.readFileSync('.tg-session', 'utf8').trim() : '');
+  if (!apiId || !apiHash || !session) return record('telegram', false, 'TG_API_ID / TG_API_HASH / TG_SESSION not all set');
+
+  const { createMtcuteDriver } = require('../src/archive/tg');
+  const { limitsFor } = require('../src/archive/partPlan');
+  const driver = await createMtcuteDriver({ apiId, apiHash, session });
+  try {
+    const me = await driver.self();
+    const partSize = limitsFor({ premium: Boolean(me.premium) }).partSize;
+    return record(
+      'telegram',
+      true,
+      `${me.displayName || me.id} (id ${me.id}) premium=${Boolean(me.premium)}, ${formatBytes(partSize)} parts`
+    );
+  } finally {
+    await driver.close().catch(() => {});
+  }
+}
+
+async function checkInventory(db) {
+  const stats = await db.archiveStats();
+  const byState = new Map(stats.byState.map(row => [row.state, row]));
+  const verified = byState.get('verified') || { files: 0, bytes: 0 };
+  const pending = byState.get('pending') || { files: 0, bytes: 0 };
+  const failed = byState.get('failed') || { files: 0, bytes: 0 };
+  const detail =
+    `${verified.files} verified (${formatBytes(verified.bytes)}), ` +
+    `${pending.files} pending (${formatBytes(pending.bytes)}), ` +
+    `${stats.parts.parts} part(s) (${formatBytes(stats.parts.bytes)}), ` +
+    `${stats.sources.total || 0} source(s)` +
+    (failed.files ? `, ${failed.files} failed` : '');
+  // A verified blob with no part recorded can never be restored, so it is a failure
+  // of this layer, not a cosmetic statistic.
+  const orphaned = verified.files > 0 && stats.parts.parts === 0;
+  return record('inventory', !orphaned, orphaned ? `${detail} — verified blobs but no parts` : detail);
+}
+
+async function checkLinkage(db) {
+  const blobs = await db.archiveVerifiedBlobs(200);
+  const unlinked = [];
+  const unstageable = [];
+  for (const blob of blobs) {
+    const sources = await db.archiveSourcesFor(blob.blob_id);
+    if (!sources.length) { unlinked.push(blob); continue; }
+    if (!sources.some(row => row.storage)) unstageable.push(blob);
+  }
+  if (unlinked.length || unstageable.length) {
+    const sample = [...unlinked, ...unstageable].slice(0, 3)
+      .map(blob => `${String(blob.blob_id).slice(0, 12)}… (${formatBytes(blob.size)})`).join(', ');
+    return record(
+      'linkage',
+      false,
+      `${unlinked.length} verified blob(s) have no source, ${unstageable.length} have no usable one: ${sample}`
+    );
+  }
+  return record('linkage', true, `${blobs.length} verified blob(s) all have a usable source`);
+}
+
+async function checkRestore(db, count) {
+  if (count <= 0) return record('restore', true, 'skipped');
+  const verified = await db.archiveVerifiedBlobs(count);
+  if (!verified.length) return record('restore', true, 'nothing verified yet');
+
+  const apiId = process.env.TG_API_ID;
+  const apiHash = process.env.TG_API_HASH;
+  const session = process.env.TG_SESSION
+    || (fs.existsSync('.tg-session') ? fs.readFileSync('.tg-session', 'utf8').trim() : '');
+  if (!apiId || !apiHash || !session) return record('restore', false, 'no Telegram credentials');
+
+  const { createMtcuteDriver, createArchiveClient } = require('../src/archive/tg');
+  const { audit } = require('../src/archive/audit');
+  const driver = await createMtcuteDriver({ apiId, apiHash, session });
+  try {
+    const client = createArchiveClient({ driver, premium: true, concurrency: 1, logger: console });
+    const outcome = await audit({
+      db, client, count,
+      onResult: row => console.log(`  ${row.ok ? 'ok  ' : 'FAIL'} ${String(row.blobId).slice(0, 12)}…  ${row.bytes ? formatBytes(row.bytes) : row.error || ''}`),
+    });
+    const failures = outcome.results.filter(row => !row.ok)
+      .map(row => `${String(row.blobId).slice(0, 12)}… ${row.error || 'hash mismatch'}`);
+    const detail = `${outcome.passed}/${outcome.checked} restored and hash-matched (${formatBytes(outcome.bytes)})`
+      + (failures.length ? `; failures: ${failures.join(', ')}` : '');
+    return record('restore', failures.length === 0 && outcome.checked > 0, detail);
+  } finally {
+    await driver.close().catch(() => {});
+  }
+}
+
+async function checkLadder(db) {
+  const blobs = await db.archiveVerifiedBlobs(200);
+  const videos = blobs.filter(blob => String(blob.mime || '').startsWith('video/'));
+  let withRenditions = 0;
+  const perBlob = [];
+  for (const blob of videos) {
+    const renditions = await db.archiveRenditionsFor(blob.blob_id);
+    if (renditions.length) withRenditions += 1;
+    perBlob.push(`${String(blob.blob_id).slice(0, 12)}… ${renditions.length} rung(s)`);
+  }
+  if (!videos.length) return record('ladder', true, 'no verified videos to ladder yet');
+  const detail = `${withRenditions}/${videos.length} video(s) have renditions` + (perBlob.length ? ` — ${perBlob.slice(0, 4).join(', ')}` : '');
+  // Renditions are optional work, so this layer only fails when a ladder was
+  // attempted and recorded nothing.
+  const attempted = videos.filter(blob => blob.ladder_state && blob.ladder_state !== 'pending');
+  const broken = attempted.filter(blob => !perBlob.find(line => line.startsWith(String(blob.blob_id).slice(0, 12)))?.includes('0 rung'));
+  return record('ladder', broken.length === 0, detail);
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    console.log('Usage: node scripts/archive-verify.js [--restore 2] [--no-restore] [--json]');
+    return;
+  }
+
+  const db = require('../src/dbAdapter');
+  const started = Date.now();
+
+  if (!args.json) console.log('cold archive — end-to-end verification\n');
+
+  await checkConfig(db);
+  if (results.some(row => !row.ok)) return finish(args, started);
+  await checkSchema(db);
+  if (results.some(row => !row.ok)) return finish(args, started);
+  if (args.telegram) await checkTelegram();
+  await checkInventory(db);
+  await checkLinkage(db);
+  await checkRestore(db, args.restore);
+  await checkLadder(db);
+  finish(args, started);
+}
+
+function finish(args, started) {
+  const failed = results.filter(row => !row.ok);
+  const seconds = Math.round((Date.now() - started) / 100) / 10;
+  if (args.json) {
+    console.log(JSON.stringify({ ok: failed.length === 0, seconds, checks: results }, null, 2));
+  } else {
+    console.log(`\n${results.length - failed.length}/${results.length} layer(s) passed in ${seconds}s`);
+    if (failed.length) {
+      console.log('FAILED: ' + failed.map(row => row.layer).join(', '));
+      process.exitCode = 1;
+    } else {
+      console.log('every layer verified against the live services');
+    }
+  }
+  if (failed.length) process.exitCode = 1;
+}
+
+main().catch(error => {
+  console.error(`verification could not run: ${error.message}`);
+  process.exitCode = 1;
+});

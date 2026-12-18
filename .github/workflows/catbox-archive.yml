@@ -50,6 +50,10 @@ on:
         description: 'How many archived blobs to restore and verify'
         required: false
         default: '2'
+      verify_only:
+        description: 'Run only the end-to-end verification, skip the copy steps (1/0)'
+        required: false
+        default: '0'
       ladder_blob:
         description: 'Encode the ladder for one specific blob id (empty = pending videos)'
         required: false
@@ -139,6 +143,7 @@ jobs:
 
       - name: Preflight the archive schema
         shell: pwsh
+        if: inputs.verify_only != '1'
         # The Supabase host applies schema.sql at boot, so the archive tables can be
         # missing if this session started before that change shipped. Fail here with
         # the fix rather than a raw PGRST205 four steps later.
@@ -146,6 +151,7 @@ jobs:
 
       - name: Scan metadata into the manifest
         shell: pwsh
+        if: inputs.verify_only != '1'
         run: node scripts/archive-scan.js --apply
 
       - name: Build the Discord bot fleet
@@ -172,6 +178,7 @@ jobs:
 
       - name: Reconcile orphans (Discord + HuggingFace)
         shell: pwsh
+        if: inputs.verify_only != '1'
         # Read-only against both providers; findings become archive sources.
         run: node scripts/archive-orphans.js --apply --max-pages 40
 
@@ -184,12 +191,13 @@ jobs:
 
       - name: Upload batch to Telegram
         shell: pwsh
+        if: inputs.verify_only != '1'
         run: |
           node scripts/archive-backfill.js --max-items "${{ inputs.max_items || '40' }}" --max-bytes "${{ inputs.max_bytes || '400gb' }}"
 
       - name: Video ladders
         shell: pwsh
-        if: always()
+        if: always() && inputs.verify_only != '1'
         # Runs even if the upload step failed: the bytes already archived deserve
         # their renditions, and a failure above must not starve them.
         run: |
@@ -205,6 +213,13 @@ jobs:
         shell: pwsh
         if: always()
         run: node scripts/archive-restore.js --audit "${{ inputs.audit_items || '2' }}"
+
+      - name: End-to-end verification
+        shell: pwsh
+        if: always()
+        # Runs last and always: a red step above still gets a layer-by-layer verdict
+        # of what is actually wrong, instead of a stack trace nobody can place.
+        run: node scripts/archive-verify.js --restore "${{ inputs.audit_items || '2' }}"
 
       - name: Reclaim staging
         shell: pwsh
