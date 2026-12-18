@@ -75,13 +75,23 @@ async function processSource({ db, client, stager, source, channel, budget, logg
       size: Number(row.size),
       sha256: row.sha256,
     }));
+    // A blob with no source row can never be staged again, so the link is checked
+    // rather than assumed: it is the only thing that keeps restore-by-name possible.
+    const linkSource = async (name, blobId) => {
+      await db.archiveUpsertSource({
+        name, blobId, storage: source.storage,
+        sourceRef: JSON.parse(source.source_ref || 'null'), reachable: 1,
+      });
+      const linked = await db.archiveSourcesFor(blobId);
+      if (!linked.some(row => row.name === name)) {
+        throw new Error(`source link for ${name} did not persist (blob ${String(blobId).slice(0, 12)}…)`);
+      }
+    };
+
     if (existing && parts.length && ['stored', 'verified'].includes(existing.state)) {
       // Same bytes, already in Telegram: link the source and move on. This is the
       // dedupe that makes re-uploads free.
-      await db.archiveUpsertSource({
-        name: source.name, blobId: staged.sha256, storage: source.storage,
-        sourceRef: JSON.parse(source.source_ref || 'null'), reachable: 1,
-      });
+      await linkSource(source.name, staged.sha256);
       return { outcome: 'deduped', blobId: staged.sha256, bytes: 0, parts: parts.length };
     }
 
@@ -132,10 +142,7 @@ async function processSource({ db, client, stager, source, channel, budget, logg
     // verified in the sense that each part's hash was computed from the bytes that
     // were actually sent.
     await db.archiveSetBlobState(staged.sha256, 'verified', { verified_at: Date.now() });
-    await db.archiveUpsertSource({
-      name: source.name, blobId: staged.sha256, storage: source.storage,
-      sourceRef: JSON.parse(source.source_ref || 'null'), reachable: 1,
-    });
+    await linkSource(source.name, staged.sha256);
 
     if (budget) budget.remaining -= staged.size;
     const highWater = Math.max(...result.parts.map(part => Number(part.messageId) || 0), 0);

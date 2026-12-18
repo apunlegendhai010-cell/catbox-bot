@@ -262,3 +262,25 @@ test('an empty queue is a normal, silent run', async () => {
   assert.equal(driver.calls.send.length, 0);
   await cleanup(db, dir);
 });
+
+test('an upload whose source link does not persist is reported, not silently verified', async () => {
+  // Regression: blobs reached state=verified with no source row, so nothing could
+  // ever stage them again and restore-by-name was impossible for them. The link is
+  // now read back; a database that drops it must fail loudly.
+  const { db, dir } = freshDb();
+  try {
+    const dropLink = await db.archiveUpsertSource;
+    db.archiveUpsertSource = async () => { throw new Error('link write rejected'); };
+    const driver = fakeDriver();
+    const client = createArchiveClient({ driver, premium: false, logger: silence });
+    const result = await processSource({
+      db, client, stager: fakeStager(crypto.randomBytes(4096)),
+      source: source('dropped-link'), channel: null, budget: null, logger: silence,
+    });
+    assert.equal(result.outcome, 'failed');
+    assert.match(result.error, /link/i);
+    db.archiveUpsertSource = dropLink;
+  } finally {
+    await cleanup(db, dir);
+  }
+});
