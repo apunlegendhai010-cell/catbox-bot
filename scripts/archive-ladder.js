@@ -142,6 +142,7 @@ async function main() {
         }
 
         const plan = planLadder({
+          width: probe.width,
           height: probe.height,
           durationSeconds: probe.duration || 0,
           size: staged.size,

@@ -151,3 +151,53 @@ test('a real 4K source produces a real playable rung', { skip, timeout: 300_000 
 
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+/* ------------------------- orientation handling ------------------------- */
+
+test('a portrait phone clip is judged by its short side, not its height', () => {
+  // 1080x1920 is a 1080p video, NOT a 1920p one: without this a common phone
+  // recording would be planned as if it were taller than 1440p.
+  const portrait = planLadder({ width: 1080, height: 1920, durationSeconds: 30, size: 500 * MB, budgetMinutes: 999 });
+  const landscape = planLadder({ width: 1920, height: 1080, durationSeconds: 30, size: 500 * MB, budgetMinutes: 999 });
+  assert.deepEqual(portrait.heights, landscape.heights);
+  assert.deepEqual(portrait.heights, [1080, 720, 480, 360]);
+  assert.equal(portrait.portrait, true);
+  assert.equal(landscape.portrait, false);
+});
+
+test('portrait rungs scale the width, so the short side is what shrinks', () => {
+  const args = ffmpegLadderArgs({
+    inputFile: 'in.mp4', outDir: 'out', outputs: [{ height: 720 }], portrait: true,
+  });
+  assert.match(args.join(' '), /scale=720:-2/, 'portrait fixes the width');
+  const landscape = ffmpegLadderArgs({ inputFile: 'in.mp4', outDir: 'out', outputs: [{ height: 720 }] });
+  assert.match(landscape.join(' '), /scale=-2:720/, 'landscape fixes the height');
+});
+
+test('a real portrait 4K clip produces a portrait 1080 rung, not an upscale', { skip, timeout: 300_000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mparch-portrait-'));
+  const source = path.join(dir, 'portrait.mp4');
+  const made = spawnSync(ffmpeg, [
+    '-y', '-f', 'lavfi', '-i', 'testsrc2=size=2160x3840:rate=24:duration=1',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '32', '-pix_fmt', 'yuv420p', source,
+  ], { encoding: 'utf8' });
+  assert.equal(made.status, 0, `could not synthesise a portrait source: ${made.stderr}`);
+
+  const plan = planLadder({ width: 2160, height: 3840, durationSeconds: 1, size: 16 * MB, budgetMinutes: 30, maxRungs: 1 });
+  assert.equal(plan.heights[0], 2160);
+  assert.equal(plan.portrait, true);
+
+  const result = await runLadder({
+    inputFile: source, outDir: path.join(dir, 'out'), plan, ffmpegPath: ffmpeg,
+    logger: { log() {}, warn() {} },
+  });
+  const rung = result.renditions.find(r => r.height === 2160);
+  assert.ok(rung, 'the rung exists');
+
+  const probe = spawnSync(ffmpeg.replace(/ffmpeg(\.exe)?$/i, m => (m.includes('.exe') ? 'ffprobe.exe' : 'ffprobe')), [
+    '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', rung.filePath,
+  ], { encoding: 'utf8' });
+  // Portrait: the SHORT side is 2160, so width 2160 and height 3840.
+  assert.match(String(probe.stdout).trim(), /^2160,3840$/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -60,12 +60,19 @@ function topRungFor(sourceHeight) {
  * @param {number} [input.maxRungs]
  */
 function planLadder({
-  height, durationSeconds = 0, size = 0, encoder = 'libx264', budgetMinutes = 60, maxRungs = 4,
+  width = 0, height, durationSeconds = 0, size = 0, encoder = 'libx264', budgetMinutes = 60, maxRungs = 4,
 } = {}) {
-  const sourceHeight = Number(height) || 0;
+  // A rung is described by its SHORT side (720p means 720 rows in landscape and
+  // 720 columns in portrait). Using the raw height would label a 1080x1920 phone
+  // clip as "1920p" and plan rungs that do not exist.
+  const longSide = Number(height) || 0;
+  const shortSide = width && longSide ? Math.min(Number(width), longSide) : longSide;
+  // Taller than wide: the short side is the width, so rungs scale it.
+  const portrait = Boolean(width && longSide && Number(width) < longSide);
+  const sourceHeight = shortSide;
   const seconds = Number(durationSeconds) || 0;
   const bytes = Number(size) || 0;
-  const result = { heights: [], estimatedMinutes: 0, skipped: [], reason: null, sourceHeight };
+  const result = { heights: [], estimatedMinutes: 0, skipped: [], reason: null, sourceHeight, portrait };
 
   if (!sourceHeight) {
     result.reason = 'unknown source height';
@@ -129,11 +136,16 @@ function encoderArgs(height, encoder) {
  * @param {string} input.outDir
  * @param {Array<{height:number}>} input.outputs
  */
-function ffmpegLadderArgs({ inputFile, outDir, outputs, encoder = 'libx264', audioBitrateKbps = 128, fps = null }) {
+function ffmpegLadderArgs({ inputFile, outDir, outputs, encoder = 'libx264', audioBitrateKbps = 128, fps = null, portrait = false }) {
   const args = ['-y', '-i', inputFile];
   const split = outputs.map((_, i) => `[f${i}]`).join('');
   const filters = outputs
-    .map((out, i) => `[f${i}]scale=-2:${out.height}:flags=lanczos,setsar=1[v${i}]`)
+    .map((out, i) => {
+      // Landscape: fix the height (scale=-2:H). Portrait: fix the width, or the
+      // short side would be ignored and the rung would be enormous.
+      const scale = portrait ? `scale=${out.height}:-2` : `scale=-2:${out.height}`;
+      return `[f${i}]${scale}:flags=lanczos,setsar=1[v${i}]`;
+    })
     .join(';');
   args.push('-filter_complex', `[0:v]split=${outputs.length}${split};${filters}`);
 
@@ -183,7 +195,7 @@ async function runLadder({
   }
   await fsp.mkdir(outDir, { recursive: true });
   const outputs = plan.heights.map(height => ({ height }));
-  const args = ffmpegLadderArgs({ inputFile, outDir, outputs, encoder, audioBitrateKbps, fps });
+  const args = ffmpegLadderArgs({ inputFile, outDir, outputs, encoder, audioBitrateKbps, fps, portrait: Boolean(plan.portrait) });
 
   const started = Date.now();
   try {
