@@ -865,15 +865,19 @@ async function archiveUpsertBlob({ blobId, size, mime = 'application/octet-strea
 const archiveGetBlob = blobId => first('archive_blobs', { blob_id: `eq.${blobId}`, limit: 1 });
 
 async function archiveUpsertSource({ name, blobId, storage, sourceRef = null, reachable = 1 }) {
-  await upsert('archive_sources', {
+  // PostgREST cannot express COALESCE in a merge, so a crawl that has no blob id
+  // simply omits the column: merge-duplicates leaves an existing link intact and a
+  // new row still defaults to null.
+  const row = {
     name,
-    blob_id: blobId || null,
     storage,
     source_ref: sourceRef ? JSON.stringify(sourceRef) : null,
     // Postgres column is boolean; callers pass 0/1 for SQLite parity.
     reachable: Boolean(reachable),
     scanned_at: Date.now(),
-  });
+  };
+  if (blobId) row.blob_id = blobId;
+  await upsert('archive_sources', row);
   return archiveGetSource(name);
 }
 

@@ -134,10 +134,13 @@ async function checkLinkage(db) {
         // update for a while, so both are probed.
         await db.archiveUpsertSource({ name: probeName, blobId: null, storage: 'probe', sourceRef: { probe: 2 }, reachable: 1 });
         await db.archiveUpsertSource({ name: probeName, blobId: blobs[0].blob_id, storage: 'probe', sourceRef: { probe: 3 }, reachable: 1 });
+        // And the direction that actually broke it: the crawler re-writes the same
+        // source every session with no blob id, which must not detach the blob.
+        await db.archiveUpsertSource({ name: probeName, storage: 'probe', sourceRef: { probe: 4 }, reachable: 1 });
         const after = (await db.archiveSourcesFor(blobs[0].blob_id)).find(row => row.name === probeName);
         writePath = after
-          ? 'link insert + update verified'
-          : 'link UPDATE LOST (existing source kept blob_id null - orphan sources can never be linked)';
+          ? 'link insert + update + re-crawl verified'
+          : 'link LOST on re-crawl (a crawl with no blob id cleared the link - restore by name is impossible for those blobs)';
       }
     } catch (error) {
       writePath = `link write ERROR: ${error.message.slice(0, 80)}`;

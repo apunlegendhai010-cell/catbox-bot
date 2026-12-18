@@ -712,7 +712,10 @@ function archiveUpsertSource({ name, blobId, storage, sourceRef = null, reachabl
     `INSERT INTO archive_sources (name, blob_id, storage, source_ref, reachable, scanned_at)
      VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(name) DO UPDATE SET
-       blob_id = excluded.blob_id, storage = excluded.storage,
+       -- The crawler re-writes every source each session with no blob id. Letting
+       -- that overwrite the link the uploader wrote detaches a verified blob from
+       -- every source it has, which is unrecoverable by name.
+       blob_id = COALESCE(excluded.blob_id, archive_sources.blob_id), storage = excluded.storage,
        source_ref = excluded.source_ref, reachable = excluded.reachable,
        scanned_at = excluded.scanned_at`
   ).run(name, blobId || null, storage, sourceRef ? JSON.stringify(sourceRef) : null, reachable ? 1 : 0, Date.now());
