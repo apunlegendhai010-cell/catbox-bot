@@ -214,3 +214,26 @@ test('the formatted report states the decision it supports', () => {
   assert.match(text, /orphans\s+2/);
   assert.match(text, /missing\.bin/);
 });
+
+test('a huggingface listing key becomes the source name (not "undefined")', () => {
+  // Regression: the crawler emits `key`, the reconciler read `objectKey`, so every
+  // HF orphan was named "hf:<account>:undefined" and they all collided into one.
+  const result = reconcile({
+    rows: [],
+    hf: [
+      { accountId: 'acct-1', key: 'f/aa/one.mp4', size: 30 * MB },
+      { accountId: 'acct-1', key: 'f/bb/two.mp4', size: 40 * MB },
+    ],
+  });
+  assert.equal(result.orphans.length, 2);
+  const names = result.orphans.map(o => o.name).sort();
+  assert.deepEqual(names, ['hf:acct-1:f/aa/one.mp4', 'hf:acct-1:f/bb/two.mp4']);
+  assert.ok(!names.some(n => n.includes('undefined')));
+  assert.deepEqual(result.orphans[0].sourceRef.objectKey, 'f/aa/one.mp4');
+});
+
+test('an hf object with no key is noise, not a nameless orphan', () => {
+  const result = reconcile({ rows: [], hf: [{ accountId: 'acct-1', size: 30 * MB }] });
+  assert.equal(result.orphans.length, 0);
+  assert.equal(result.stats.orphanHf, 0);
+});

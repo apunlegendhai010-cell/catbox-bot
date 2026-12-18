@@ -30,6 +30,24 @@ async function main() {
   }
 
   const db = require('../src/dbAdapter');
+
+  // First: sources recorded with an unusable reference (an object key of
+  // "undefined" from the pre-fix crawler). They can never be staged, so leaving
+  // them makes the uploader fail the same blob every session.
+  let droppedSources = 0;
+  for (const source of await db.archiveUnresolvedSources(args.limit)) {
+    let ref = null;
+    try { ref = JSON.parse(source.source_ref || 'null'); } catch { ref = null; }
+    const brokenHf = String(source.storage || '').startsWith('hf')
+      && (!ref || !ref.objectKey || ref.objectKey === 'undefined');
+    const brokenDiscord = String(source.storage || '').startsWith('discord')
+      && (!ref || !ref.messageId);
+    if (!brokenHf && !brokenDiscord) continue;
+    console.log(`${args.dryRun ? 'would drop' : 'dropping'} source ${source.name} (unusable reference)`);
+    if (!args.dryRun) { await db.archiveDeleteSource(source.name); droppedSources += 1; }
+  }
+  if (droppedSources) console.log(`dropped ${droppedSources} unusable source(s)`);
+
   const blobs = await db.archiveVerifiedBlobs(args.limit);
   let repaired = 0;
   let bytes = 0;
@@ -43,6 +61,13 @@ async function main() {
       `${formatBytes(row.size)}  ${unaddressable.length}/${parts.length} part(s) without an access hash`
     );
     if (args.dryRun) continue;
+    const sources = await db.archiveSourcesFor(row.blob_id);
+    if (!sources.length) {
+      // Nothing can stage it any more: it is a test artifact, not an archive copy.
+      await db.archiveDeleteBlob(row.blob_id);
+      console.log(`  deleted blob row (no sources left)`);
+      continue;
+    }
     // Order matters: drop the parts first, then the state. A crash in between
     // leaves a "pending" blob with no parts, which the uploader handles; the
     // reverse would leave a "verified" blob with unusable parts.

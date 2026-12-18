@@ -380,9 +380,19 @@ async function createMtcuteDriver(options = {}) {
     return {
       _: 'inputPeerChannel',
       channelId: Number(bareChannelId(channel.id)),
-      accessHash: String(channel.accessHash),
+      accessHash: String(channel.accessHash || ''),
     };
   };
+
+  // A stored channel without an access hash cannot be addressed at all. Resolving
+  // it once per process is far better than creating yet another channel.
+  async function durablePeer(channel) {
+    const existing = peerCache.get(String(channel.id));
+    if (existing) return existing;
+    if (channel.accessHash) return peer(channel);
+    const recovered = await this.resolveChannel(channel).catch(() => null);
+    return recovered || peer(channel);
+  }
 
   // Exported for the smoke test below: the media shape is the one place where a
   // library upgrade can silently change behaviour (a "video" that arrives as an
@@ -406,7 +416,7 @@ async function createMtcuteDriver(options = {}) {
     return mtcute.InputMedia.document(`file:${filePath}`, { caption, fileName, fileMime: mime });
   }
 
-  return {
+  const driver = {
     async self() {
       const me = await tg.getMe();
       return { id: me.id, displayName: me.displayName || String(me.username || me.id), premium: Boolean(me.isPremium) };
@@ -424,7 +434,7 @@ async function createMtcuteDriver(options = {}) {
       return { id, accessHash, title: channel.title || title };
     },
     async sendDocument({ channel, filePath, fileName, caption, mime, forceFile, video }) {
-      const message = await tg.sendMedia(peer(channel), documentMedia({
+      const message = await tg.sendMedia(await driver.durablePeer(channel), documentMedia({
         filePath, fileName, caption, mime, forceFile, video,
       }));
       return {
@@ -434,14 +444,31 @@ async function createMtcuteDriver(options = {}) {
       };
     },
     async downloadDocument({ channel, messageId, toPath }) {
-      const [message] = await tg.getMessages(peer(channel), [messageId]);
+      const [message] = await tg.getMessages(await driver.durablePeer(channel), [messageId]);
       if (!message || !message.media) throw new Error(`downloadDocument: message ${messageId} has no media`);
       await tg.downloadToFile(toPath, message.media);
       const stat = await fsp.stat(toPath);
       return { bytes: stat.size };
     },
+    // Recover an inputPeer for a channel we know the id of but not the hash of
+    // (for example a channel record written by an older build). Dialogs carry the
+    // access hash, so walking them is enough and needs no new API surface.
+    async resolveChannel(channel) {
+      const id = String(channel.id);
+      if (peerCache.has(id)) return peerCache.get(id);
+      for await (const dialog of tg.iterDialogs({ limit: 300 })) {
+        const chat = dialog && (dialog.chat || dialog.peer);
+        const chatId = chat && (chat.id !== undefined ? String(chat.id) : null);
+        if (!chatId) continue;
+        if (chatId === id || chatId.replace(/^-100/, '') === id.replace(/^-100/, '')) {
+          const inputPeer = chat.inputPeer || null;
+          if (inputPeer) { peerCache.set(id, inputPeer); return inputPeer; }
+        }
+      }
+      return null;
+    },
     async deleteMessages({ channel, ids }) {
-      await tg.deleteMessagesById(peer(channel), ids);
+      await tg.deleteMessagesById(await driver.durablePeer(channel), ids);
     },
     async exportSession() { return tg.exportSession(); },
     // mtcute exposes destroy(), not close().
@@ -450,6 +477,7 @@ async function createMtcuteDriver(options = {}) {
       else if (typeof tg.close === 'function') await tg.close();
     },
   };
+  return driver;
 }
 
 module.exports = {

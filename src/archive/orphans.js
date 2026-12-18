@@ -147,6 +147,11 @@ function reconcile({ rows = [], discord = [], hf = [], includeSmall = false } = 
 
   for (const object of hf) {
     stats.seenHf += 1;
+    // The crawler produces `key`; tolerate `objectKey` so a hand-built fixture and
+    // a real listing both work. Reading only `objectKey` made every HF orphan share
+    // the name "hf:<account>:undefined" and collide with the next one.
+    const objectKey = object.objectKey || object.key;
+    object.objectKey = objectKey;
     if (classifyHfObject(object, object.accountId, index) === 'known') {
       stats.knownHf += 1;
       continue;
@@ -155,6 +160,7 @@ function reconcile({ rows = [], discord = [], hf = [], includeSmall = false } = 
       noise.push({ ...object, why: 'below 4 KiB' });
       continue;
     }
+    if (!objectKey) { stats.noise += 1; noise.push({ ...object, why: 'no object key' }); continue; }
     stats.orphanHf += 1;
     stats.orphanBytes += Number(object.size) || 0;
     orphans.push({
@@ -162,8 +168,8 @@ function reconcile({ rows = [], discord = [], hf = [], includeSmall = false } = 
       name: hfSourceName(object),
       size: Number(object.size) || 0,
       mime: 'application/octet-stream',
-      filename: object.key,
-      sourceRef: { accountId: object.accountId, objectKey: object.key },
+      filename: objectKey,
+      sourceRef: { accountId: object.accountId, objectKey },
     });
   }
 

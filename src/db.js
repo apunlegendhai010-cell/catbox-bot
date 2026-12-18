@@ -764,6 +764,18 @@ function archiveDeleteParts(blobId) {
   return Number(info.changes) || 0;
 }
 
+function archiveDeleteSource(name) {
+  const info = getDb().prepare('DELETE FROM archive_sources WHERE name = ?').run(name);
+  return Number(info.changes) || 0;
+}
+
+function archiveDeleteBlob(blobId) {
+  getDb().prepare('DELETE FROM archive_parts WHERE blob_id = ?').run(blobId);
+  getDb().prepare('DELETE FROM archive_renditions WHERE blob_id = ?').run(blobId);
+  const info = getDb().prepare('DELETE FROM archive_blobs WHERE blob_id = ?').run(blobId);
+  return Number(info.changes) || 0;
+}
+
 function archivePartsFor(blobId) {
   return getDb().prepare('SELECT * FROM archive_parts WHERE blob_id = ? ORDER BY part_no').all(blobId);
 }
@@ -1236,7 +1248,7 @@ module.exports = {
   createJob, getJob, claimJob, finishJob, failJob, staleJobs, requeueJob, activeStagedPaths,
   findFileBySha256, jobsByBatch, jobStats,
   archiveUpsertBlob, archiveGetBlob, archiveUpsertSource, archiveGetSource, archiveSourcesFor,
-  archiveSetBlobState, archiveRecordPart, archivePartsFor, archiveDeleteParts, archivePendingBlobs, archiveStats,
+  archiveSetBlobState, archiveRecordPart, archivePartsFor, archiveDeleteParts, archiveDeleteSource, archiveDeleteBlob, archivePendingBlobs, archiveStats,
   archiveUnresolvedSources, archiveUpsertRendition, archiveRenditionsFor, archiveVerifiedBlobs,
   upsertArchiveCursor, archiveGetCursor,
   upsertNode, getNode, listNodes,
