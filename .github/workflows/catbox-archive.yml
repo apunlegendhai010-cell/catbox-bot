@@ -116,6 +116,13 @@ jobs:
           })().catch(e => { console.error('SESSION FAILED: ' + e.message); process.exit(1); });
           "@
 
+      - name: Preflight the archive schema
+        shell: pwsh
+        # The Supabase host applies schema.sql at boot, so the archive tables can be
+        # missing if this session started before that change shipped. Fail here with
+        # the fix rather than a raw PGRST205 four steps later.
+        run: node scripts/archive-preflight.js
+
       - name: Scan metadata into the manifest
         shell: pwsh
         run: node scripts/archive-scan.js --apply
