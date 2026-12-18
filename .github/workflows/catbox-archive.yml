@@ -50,6 +50,10 @@ on:
         description: 'How many archived blobs to restore and verify'
         required: false
         default: '2'
+      ladder_blob:
+        description: 'Encode the ladder for one specific blob id (empty = pending videos)'
+        required: false
+        default: ''
 
 concurrency:
   # Only one archive session may exist at a time. The session string is bound to a
@@ -190,6 +194,11 @@ jobs:
         # their renditions, and a failure above must not starve them.
         run: |
           if ("${{ inputs.ladder_items || '2' }}" -eq "0") { Write-Host "ladder disabled"; exit 0 }
+          $blob = "${{ inputs.ladder_blob }}"
+          if ($blob) {
+            node scripts/archive-ladder.js --blob "$blob" --budget-minutes "${{ inputs.ladder_budget || '30' }}"
+            exit $LASTEXITCODE
+          }
           node scripts/archive-ladder.js --pending "${{ inputs.ladder_items || '2' }}" --budget-minutes "${{ inputs.ladder_budget || '30' }}"
 
       - name: Integrity audit (sample)
