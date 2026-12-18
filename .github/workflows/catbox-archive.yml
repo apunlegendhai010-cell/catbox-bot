@@ -46,6 +46,10 @@ on:
         description: 'Re-upload blobs whose parts cannot be addressed (1/0)'
         required: false
         default: '0'
+      audit_items:
+        description: 'How many archived blobs to restore and verify'
+        required: false
+        default: '2'
 
 concurrency:
   # Only one archive session may exist at a time. The session string is bound to a
@@ -71,6 +75,15 @@ jobs:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+      DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+      DISCORD_BOT_2_TOKEN: ${{ secrets.DISCORD_BOT_2_TOKEN }}
+      DISCORD_BOT_3_TOKEN: ${{ secrets.DISCORD_BOT_3_TOKEN }}
+      DISCORD_BOT_4_TOKEN: ${{ secrets.DISCORD_BOT_4_TOKEN }}
+      DISCORD_BOT_5_TOKEN: ${{ secrets.DISCORD_BOT_5_TOKEN }}
+      CATBOX_CHANNEL_2: ${{ vars.CATBOX_CHANNEL_2 }}
+      CATBOX_CHANNEL_3: ${{ vars.CATBOX_CHANNEL_3 }}
+      CATBOX_CHANNEL_4: ${{ vars.CATBOX_CHANNEL_4 }}
+      CATBOX_CHANNEL_5: ${{ vars.CATBOX_CHANNEL_5 }}
       HF_ACCOUNTS: ${{ secrets.HF_ACCOUNTS }}
       STAGING_DIR: D:\archive_staging
       # A video ladder is worth doing only inside this session's lifetime.
@@ -131,6 +144,28 @@ jobs:
         shell: pwsh
         run: node scripts/archive-scan.js --apply
 
+      - name: Build the Discord bot fleet
+        shell: pwsh
+        # config.parseBots() reads DISCORD_BOTS. Without this step the crawl finds
+        # no bots and silently reports "skipping discord crawl", which is how the
+        # Discord half of the orphan crawl went untested for the first six runs.
+        run: |
+          $channel = $env:DISCORD_CHANNEL_ID
+          if (-not $env:CATBOX_CHANNEL_2) { $env:CATBOX_CHANNEL_2 = $channel }
+          if (-not $env:CATBOX_CHANNEL_3) { $env:CATBOX_CHANNEL_3 = $channel }
+          if (-not $env:CATBOX_CHANNEL_4) { $env:CATBOX_CHANNEL_4 = $channel }
+          if (-not $env:CATBOX_CHANNEL_5) { $env:CATBOX_CHANNEL_5 = $channel }
+          $fleet = @(
+            @{ id = 'primary'; token = $env:DISCORD_BOT_TOKEN; channelId = $channel },
+            @{ id = 'bot2'; token = $env:DISCORD_BOT_2_TOKEN; channelId = $env:CATBOX_CHANNEL_2 },
+            @{ id = 'bot3'; token = $env:DISCORD_BOT_3_TOKEN; channelId = $env:CATBOX_CHANNEL_3 },
+            @{ id = 'bot4'; token = $env:DISCORD_BOT_4_TOKEN; channelId = $env:CATBOX_CHANNEL_4 },
+            @{ id = 'bot5'; token = $env:DISCORD_BOT_5_TOKEN; channelId = $env:CATBOX_CHANNEL_5 }
+          ) | Where-Object { $_.token }
+          "DISCORD_BOTS=$($fleet | ConvertTo-Json -Compress -Depth 5)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Discord fleet: $($fleet.Count) bot(s) with a token"
+
       - name: Reconcile orphans (Discord + HuggingFace)
         shell: pwsh
         # Read-only against both providers; findings become archive sources.
@@ -160,7 +195,7 @@ jobs:
       - name: Integrity audit (sample)
         shell: pwsh
         if: always()
-        run: node scripts/archive-restore.js --audit 2
+        run: node scripts/archive-restore.js --audit "${{ inputs.audit_items || '2' }}"
 
       - name: Reclaim staging
         shell: pwsh
