@@ -130,7 +130,12 @@ async function main() {
       const sources = await db.archiveSourcesFor(blob.blob_id);
       const usable = sources.find(source => source.storage);
       if (!usable) {
-        console.log('  no reachable source; skipping');
+        // Say what was actually found: an empty list and a list of unusable rows
+        // are different problems and the first only looks like a missing source.
+        const described = sources.length
+          ? sources.map(row => `${row.storage || '(no storage)'}${row.reachable ? '' : ' unreachable'}`).join(', ')
+          : 'none recorded';
+        console.log(`  no reachable source; skipping (sources: ${described})`);
         await db.archiveSetBlobState(blob.blob_id, null, { ladder_state: 'unknown-source' });
         continue;
       }
