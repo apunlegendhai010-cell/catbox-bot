@@ -42,6 +42,10 @@ on:
         description: 'Chain another session when this one finishes (1/0)'
         required: false
         default: '1'
+      repair:
+        description: 'Re-upload blobs whose parts cannot be addressed (1/0)'
+        required: false
+        default: '0'
 
 concurrency:
   # Only one archive session may exist at a time. The session string is bound to a
@@ -132,6 +136,13 @@ jobs:
         # Read-only against both providers; findings become archive sources.
         run: node scripts/archive-orphans.js --apply --max-pages 40
 
+      - name: Repair unaddressable parts
+        shell: pwsh
+        if: inputs.repair == '1'
+        # A part recorded without an access hash can never be downloaded again, so
+        # the blob is re-uploaded rather than left looking verified.
+        run: node scripts/archive-repair.js
+
       - name: Upload batch to Telegram
         shell: pwsh
         run: |
@@ -168,4 +179,4 @@ jobs:
           # Self-dispatch keeps the archive moving without the watchman; the
           # concurrency group guarantees no overlap.
           Start-Sleep -Seconds 20
-          gh workflow run catbox-archive.yml --ref master -f max_items="${{ inputs.max_items || '40' }}" -f max_bytes="${{ inputs.max_bytes || '400gb' }}" -f ladder_items="${{ inputs.ladder_items || '2' }}" -f ladder_budget="${{ inputs.ladder_budget || '30' }}" -f chain=1
+          gh workflow run catbox-archive.yml --ref master -f max_items="${{ inputs.max_items || '40' }}" -f max_bytes="${{ inputs.max_bytes || '400gb' }}" -f ladder_items="${{ inputs.ladder_items || '2' }}" -f ladder_budget="${{ inputs.ladder_budget || '30' }}" -f chain=1 -f repair=0

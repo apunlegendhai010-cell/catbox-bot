@@ -415,8 +415,13 @@ async function createMtcuteDriver(options = {}) {
       // mtcute calls the channel description `description`.
       const channel = await tg.createChannel({ title, description: about });
       const id = String(channel.id);
-      if (channel.inputPeer) peerCache.set(id, channel.inputPeer);
-      return { id, accessHash: String(channel.accessHash || ''), title: channel.title || title };
+      const inputPeer = channel.inputPeer || null;
+      if (inputPeer) peerCache.set(id, inputPeer);
+      // The access hash lives on inputPeer, NOT on the Chat itself. Reading
+      // channel.accessHash yields '' and every later download then fails with
+      // CHANNEL_INVALID — uploads still work, which is what made this so quiet.
+      const accessHash = String(channel.accessHash || (inputPeer && inputPeer.accessHash) || '');
+      return { id, accessHash, title: channel.title || title };
     },
     async sendDocument({ channel, filePath, fileName, caption, mime, forceFile, video }) {
       const message = await tg.sendMedia(peer(channel), documentMedia({

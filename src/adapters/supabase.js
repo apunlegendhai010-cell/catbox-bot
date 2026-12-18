@@ -907,6 +907,11 @@ async function archiveRecordPart({ blobId, partNo, channelId, messageId, accessH
   return archivePartsFor(blobId);
 }
 
+async function archiveDeleteParts(blobId) {
+  const rows = await remove('archive_parts', { blob_id: `eq.${blobId}` });
+  return Array.isArray(rows) ? rows.length : 0;
+}
+
 const archivePartsFor = blobId => select('archive_parts', { blob_id: `eq.${blobId}`, order: 'part_no.asc' });
 
 function archivePendingBlobs(limit = 10) {
@@ -976,7 +981,7 @@ module.exports = {
   getDb: () => null,
   closeDb: async () => {},
   archiveUpsertBlob, archiveGetBlob, archiveUpsertSource, archiveGetSource, archiveSourcesFor,
-  archiveSetBlobState, archiveRecordPart, archivePartsFor, archivePendingBlobs, archiveStats,
+  archiveSetBlobState, archiveRecordPart, archivePartsFor, archiveDeleteParts, archivePendingBlobs, archiveStats,
   archiveUnresolvedSources, archiveUpsertRendition, archiveRenditionsFor, archiveVerifiedBlobs,
   // Generic read used by the archive preflight and stats: PostgREST only, so it
   // has no SQLite counterpart and shipped without an export the first time.
