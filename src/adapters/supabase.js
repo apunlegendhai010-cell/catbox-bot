@@ -978,6 +978,9 @@ module.exports = {
   archiveUpsertBlob, archiveGetBlob, archiveUpsertSource, archiveGetSource, archiveSourcesFor,
   archiveSetBlobState, archiveRecordPart, archivePartsFor, archivePendingBlobs, archiveStats,
   archiveUnresolvedSources, archiveUpsertRendition, archiveRenditionsFor, archiveVerifiedBlobs,
+  // Generic read used by the archive preflight and stats: PostgREST only, so it
+  // has no SQLite counterpart and shipped without an export the first time.
+  rawSelect,
   upsertArchiveCursor, archiveGetCursor,
   createUser, findUserByName, findUserByEmail, findUserByHash, findUserById, setUserRole, setPassword,
   createSession, getSession, destroySession,
