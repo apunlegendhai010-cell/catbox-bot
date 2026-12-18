@@ -55,11 +55,12 @@
       globalThis.__mwpLimits = () => ({ MAX_FILE_BYTES, MAX_UPLOAD_BYTES, LARGE_UPLOADS, HF_PART_CONCURRENCY });
       // The shell is rendered before this resolves, so the visible limits were
       // the built-in defaults. Correct them instead of leaving the page lying.
-      const hint = document.querySelector('.classic-support-bar span');
-      if (hint) {
-        hint.textContent = LARGE_UPLOADS
-          ? `Up to ${formatBytes(MAX_UPLOAD_BYTES)} · ≤ ${formatBytes(MAX_FILE_BYTES)} → Discord · larger → ${DEFAULT_VISIBILITY === 'private' ? 'private' : 'public'} bucket · account required above ${formatBytes(MAX_FILE_BYTES)}`
-          : `Up to ${formatBytes(MAX_UPLOAD_BYTES)} · No account required`;
+      const supportBar = document.querySelector('.classic-support-bar');
+      if (supportBar) {
+        const isSignedIn = /(?:^|;\s*)userhash=[^;]+/.test(document.cookie);
+        supportBar.innerHTML = LARGE_UPLOADS
+          ? `<span>Up to ${formatBytes(MAX_UPLOAD_BYTES)}</span><span>≤ ${formatBytes(MAX_FILE_BYTES)} → Discord</span><span>Larger → ${DEFAULT_VISIBILITY === 'private' ? 'private' : 'public'} bucket</span><span>${isSignedIn ? 'Signed in: large uploads unlocked' : `Account required above ${formatBytes(MAX_FILE_BYTES)}`}</span>`
+          : `<span>Up to ${formatBytes(MAX_UPLOAD_BYTES)}</span><span>No account required</span>`;
       }
       // Parallel bucket parts: the server knows what its buckets tolerate.
       try {

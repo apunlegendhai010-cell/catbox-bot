@@ -3727,8 +3727,8 @@ html[data-theme="light"] {
 .header-account-links a:hover { background: rgba(63,134,148,.2); }
 :root[data-theme="dark"] .header-account-links a { color: #eaf3f4; background: rgba(255,255,255,.1); }
 :root[data-theme="dark"] .header-account-links a:hover { background: rgba(255,255,255,.18); }
-.classic-support-bar { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 10px; }
-.classic-support-bar span { white-space: nowrap; }
+.classic-support-bar { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 10px; max-width: 100%; }
+.classic-support-bar span { max-width: 100%; overflow-wrap: anywhere; }
 
 /* Hide decorative corner artwork when the viewport is too narrow for side
    margins, preventing illustrations from overlapping headings or text. */
