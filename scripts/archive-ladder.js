@@ -23,7 +23,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const { planLadder, runLadder } = require('../src/archive/ladder');
+const { planLadder, runLadder, isVideoBlob } = require('../src/archive/ladder');
 const { createStager } = require('../src/archive/stager');
 const { createArchiveClient, createMtcuteDriver } = require('../src/archive/tg');
 const { loadChannel, saveChannel } = require('../src/archive/backfill');
@@ -53,8 +53,8 @@ async function ladderCandidates(db, limit) {
     const blob = await db.archiveGetBlob(row.blob_id);
     if (!blob) continue;
     if (blob.ladder_state && blob.ladder_state !== 'partial') continue;
-    const mime = String(blob.mime || '');
-    if (!mime.startsWith('video/')) continue;
+    const sources = await db.archiveSourcesFor(blob.blob_id);
+    if (!isVideoBlob(blob, sources)) continue;
     out.push(blob);
     if (out.length >= limit) break;
   }

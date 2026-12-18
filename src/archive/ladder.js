@@ -40,6 +40,22 @@ const CRF_FOR_HEIGHT = { 360: 23, 480: 22, 720: 21, 1080: 21, 1440: 22, 2160: 23
 const LADDER_MIN_BYTES = 8 * MiB;
 const LADDER_MIN_RUNGS = 1;
 
+const VIDEO_EXTENSIONS = /\.(mp4|mkv|mov|webm|m4v|avi|wmv|flv|ts|m2ts|mpg|mpeg)$/i;
+
+/**
+ * Is this blob a video worth laddering?
+ *
+ * A blob recovered by the orphan crawl often has no mime type - the crawler only
+ * knows a filename - so trusting the mime alone excludes the largest real videos
+ * in the archive. A recognised video extension on any of its sources counts.
+ */
+function isVideoBlob(blob, sources = []) {
+  if (String((blob && blob.mime) || '').startsWith('video/')) return true;
+  return (sources || []).some(source =>
+    VIDEO_EXTENSIONS.test(String((source && source.filename) || ''))
+    || VIDEO_EXTENSIONS.test(String((source && source.name) || '')));
+}
+
 function topRungFor(sourceHeight) {
   const height = Number(sourceHeight) || 0;
   if (height <= 0) return null;
@@ -221,6 +237,6 @@ async function runLadder({
 }
 
 module.exports = {
-  planLadder, runLadder, ffmpegLadderArgs, encoderArgs, topRungFor, spawnFfmpeg,
+  planLadder, runLadder, ffmpegLadderArgs, encoderArgs, topRungFor, spawnFfmpeg, isVideoBlob,
   RUNGS, RUNG_MAX_KBPS, CRF_FOR_HEIGHT, LADDER_MIN_BYTES, X264_MINUTES_PER_MINUTE, NVENC_MINUTES_PER_MINUTE,
 };

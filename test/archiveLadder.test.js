@@ -201,3 +201,14 @@ test('a real portrait 4K clip produces a portrait 1080 rung, not an upscale', { 
   assert.match(String(probe.stdout).trim(), /^2160,3840$/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('an mp4 recovered without a mime type still counts as video', () => {
+  // Orphan-crawled blobs carry application/octet-stream, so a mime-only filter hid
+  // the largest real videos in the archive from the ladder.
+  const { isVideoBlob } = require('../src/archive/ladder');
+  assert.equal(isVideoBlob({ mime: 'video/mp4' }, []), true);
+  assert.equal(isVideoBlob({ mime: 'application/octet-stream' }, [{ filename: 'clip.mp4', name: 'discord:1:2:3' }]), true);
+  assert.equal(isVideoBlob({ mime: 'application/octet-stream' }, [{ filename: '', name: 'hf:acct:f/12/5e/125e21b6c52b897370026f21.mp4' }]), true);
+  assert.equal(isVideoBlob({ mime: 'image/png' }, [{ filename: 'shot.png', name: 'x' }]), false);
+  assert.equal(isVideoBlob({ mime: 'application/octet-stream' }, []), false);
+});
