@@ -125,9 +125,20 @@ async function checkLinkage(db) {
       });
       const rows = await db.archiveSourcesFor(blobs[0].blob_id);
       const linked = rows.find(row => row.name === probeName);
-      writePath = linked && String(linked.blob_id) === String(blobs[0].blob_id)
-        ? 'link write verified'
-        : `link write LOST (probe row ${linked ? 'exists with blob_id=' + JSON.stringify(linked.blob_id) : 'missing'})`;
+      if (!linked || String(linked.blob_id) !== String(blobs[0].blob_id)) {
+        writePath = `link write LOST (probe row ${linked ? 'exists with blob_id=' + JSON.stringify(linked.blob_id) : 'missing'})`;
+      } else {
+        // The insert path working says nothing about the update path, and the real
+        // case is always an update: the crawler records a source with a null blob_id
+        // and the uploader later fills it in. Upserting over a fresh row hid a lost
+        // update for a while, so both are probed.
+        await db.archiveUpsertSource({ name: probeName, blobId: null, storage: 'probe', sourceRef: { probe: 2 }, reachable: 1 });
+        await db.archiveUpsertSource({ name: probeName, blobId: blobs[0].blob_id, storage: 'probe', sourceRef: { probe: 3 }, reachable: 1 });
+        const after = (await db.archiveSourcesFor(blobs[0].blob_id)).find(row => row.name === probeName);
+        writePath = after
+          ? 'link insert + update verified'
+          : 'link UPDATE LOST (existing source kept blob_id null - orphan sources can never be linked)';
+      }
     } catch (error) {
       writePath = `link write ERROR: ${error.message.slice(0, 80)}`;
     } finally {
