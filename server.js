@@ -571,7 +571,7 @@ app.get('/api/dashboard', asyncRoute(async (req, res) => {
     return res.status(503).json({ error: 'Metadata store unavailable.' });
   }
   res.json({
-    user: { username: req.user.username, role: req.user.role || 'user' },
+    user: { username: req.user.username, role: req.user.role || 'user', userhash: req.user.userhash },
     files: files.map(file => ({
       name: file.name,
       originalName: file.original_name,
@@ -1341,7 +1341,7 @@ if (config.discord.transport === 'mock') {
 
 /* ----------------------------- browser pages --------------------------- */
 
-const browserPages = ['/', '/nofun.php', '/faq.php', '/tools.php', '/legal.php', '/contact.php', '/credits.php', '/litterbox.php', '/a/:short', '/user/login.php', '/user/register.php', '/user/forgotpassword.php', '/user/index.php', '/user/albums.php'];
+const browserPages = ['/', '/nofun.php', '/faq.php', '/tools.php', '/legal.php', '/contact.php', '/credits.php', '/litterbox.php', '/a/:short', '/user/login.php', '/user/register.php', '/user/forgotpassword.php', '/user/index.php', '/user/albums.php', '/user/settings.php'];
 app.get(browserPages, (req, res) => {
   // Same reason as the static handler: keep the CDN from rewriting the shell.
   res.setHeader('Cache-Control', 'no-cache, no-transform');

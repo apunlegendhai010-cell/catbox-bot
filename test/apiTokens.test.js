@@ -182,6 +182,46 @@ test('token management refuses cross-site writes', async () => {
     body: JSON.stringify({ label: 'csrf' }),
   });
   assert.equal(res.status, 403);
+
+  const spoofed = await fetch(`${BASE}/api/tokens`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      cookie: sessionCookie,
+      Origin: 'https://evil.example',
+      'X-Forwarded-Host': 'mew-pocket.pages.dev',
+      'Sec-Fetch-Site': 'same-origin',
+    },
+    body: JSON.stringify({ label: 'csrf' }),
+  });
+  assert.equal(spoofed.status, 403);
+});
+
+test('token management allows proxied same-origin writes via X-Forwarded-Host', async () => {
+  const res = await fetch(`${BASE}/api/tokens`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      cookie: sessionCookie,
+      Origin: 'https://mew-pocket.pages.dev',
+      'X-Forwarded-Host': 'mew-pocket.pages.dev',
+      'Sec-Fetch-Site': 'same-origin',
+    },
+    body: JSON.stringify({ label: 'Proxied ShareX' }),
+  });
+  const body = await res.json();
+  assert.equal(res.status, 201, JSON.stringify(body));
+  assert.match(body.token, /^mwp_[A-Za-z0-9_-]{32}$/);
+  const cleanup = await fetch(`${BASE}/api/tokens/${body.id}`, {
+    method: 'DELETE',
+    headers: {
+      cookie: sessionCookie,
+      Origin: 'https://mew-pocket.pages.dev',
+      'X-Forwarded-Host': 'mew-pocket.pages.dev',
+      'Sec-Fetch-Site': 'same-origin',
+    },
+  });
+  assert.equal(cleanup.status, 200);
 });
 
 test('revoking a token stops it immediately', async () => {

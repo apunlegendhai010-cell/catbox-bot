@@ -9,7 +9,8 @@
 const crypto = require('crypto');
 const express = require('express');
 const db = require('./dbAdapter');
-const { publicUrl } = require('./config');
+const { config, publicUrl } = require('./config');
+const { originAllowed } = require('./adminSecurity');
 
 const TOKEN_PREFIX = 'mwp_';
 const TOKEN_BYTES = 24; // 32 base64url characters
@@ -147,8 +148,14 @@ function register(app) {
     const origin = String(req.get('origin') || '').trim();
     if (origin) {
       let host = '';
-      try { host = new URL(origin).host; } catch { host = ''; }
-      if (!host || host !== String(req.get('host') || '').toLowerCase()) {
+      try { host = new URL(origin).host.toLowerCase(); } catch { host = ''; }
+      const allowedHosts = new Set([String(req.get('host') || '').toLowerCase()]);
+      const forwardedHost = String(req.get('x-forwarded-host') || '').split(',')[0].trim().toLowerCase();
+      if (forwardedHost) allowedHosts.add(forwardedHost);
+      if (config.baseUrl) {
+        try { allowedHosts.add(new URL(config.baseUrl).host.toLowerCase()); } catch { /* ignore invalid baseUrl */ }
+      }
+      if (!host || (!allowedHosts.has(host) && !originAllowed(origin))) {
         return res.status(403).json({ error: 'Cross-site requests are not allowed.' });
       }
     }

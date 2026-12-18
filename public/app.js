@@ -991,11 +991,12 @@
     : path === '/user/forgotpassword.php' ? 'forgot'
     : path === '/user/index.php' ? 'library'
     : path === '/user/albums.php' ? 'albums'
+    : path === '/user/settings.php' ? 'settings'
     : path.startsWith('/a/') ? 'album'
     : 'notfound';
   const header = () => `<header class="legacy-page-header"><a class="home-button" href="/">Home</a></header>`;
   const footer = () => `<footer class="legacy-footer"><a href="/faq.php">FAQ</a><a href="/legal.php">Terms & privacy</a><a href="/contact.php">Contact</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Dark theme</button></footer>`;
-  const shell = (active, content) => `<div class="classic-dashboard">${header()}<main id="main" class="legacy-content account-layout"><nav class="account-nav" aria-label="Account navigation"><span class="account-identity"><span class="account-avatar" data-avatar aria-hidden="true"></span><span>Signed in as <strong data-username></strong></span></span><a href="/user/index.php" ${active === 'library' ? 'aria-current="page"' : ''}>My files</a><a href="/user/albums.php" ${active === 'albums' ? 'aria-current="page"' : ''}>Albums</a><a href="/user/index.php#library-upload-panel" class="account-upload">Upload</a><button type="button" class="account-logout" data-logout>Sign out</button></nav><section class="legacy-user-panel">${content}</section></main>${footer()}</div>`;
+  const shell = (active, content) => `<div class="classic-dashboard">${header()}<main id="main" class="legacy-content account-layout"><nav class="account-nav" aria-label="Account navigation"><span class="account-identity"><span class="account-avatar" data-avatar aria-hidden="true"></span><span>Signed in as <strong data-username></strong></span></span><a href="/user/index.php" ${active === 'library' ? 'aria-current="page"' : ''}>My files</a><a href="/user/albums.php" ${active === 'albums' ? 'aria-current="page"' : ''}>Albums</a><a href="/user/settings.php" ${active === 'settings' ? 'aria-current="page"' : ''}>Settings</a><a href="/user/index.php#library-upload-panel" class="account-upload">Upload</a><button type="button" class="account-logout" data-logout>Sign out</button></nav><section class="legacy-user-panel">${content}</section></main>${footer()}</div>`;
 
 
   function homeMarkup(temporary = false) {
@@ -1003,7 +1004,7 @@
     // upload page can show member links instead of sign-in links once logged in.
     const signedIn = /(?:^|;\s*)userhash=[^;]+/.test(document.cookie);
     const accountLinks = signedIn
-      ? '<a href="/user/index.php">My files</a><a href="/user/albums.php">Albums</a>'
+      ? '<a href="/user/index.php">My files</a><a href="/user/albums.php">Albums</a><a href="/user/settings.php">Settings</a>'
       : '<a href="/user/login.php">Sign in</a><a href="/user/register.php">Create account</a>';
     const links = `${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Legal / Privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Dark theme</button>`;
     return `<div class="classic-home ${temporary ? 'is-temporary' : ''}"><main id="main" class="classic-main"><section class="classic-uploader" aria-label="Upload a file"><div class="upload-panel" id="panel-file"><label class="dropzone" id="dropzone" for="file-input"><input class="file-picker" id="file-input" type="file" multiple aria-label="Select one or more files to upload"><span class="dropzone-title">Select or drop a file</span><span class="dropzone-hint">or tap to choose from your device · ${uploadLimitHint()}</span><span class="upload-file-name" id="file-name"></span></label></div><div class="urlUploads"><p><button class="classic-link" id="tab-url" type="button" aria-expanded="false" aria-controls="url-form">Upload via URL</button></p><form class="url-form" id="url-form" hidden><label class="field-label" for="file-url">Paste a direct file link</label><div class="url-input-row"><input class="field" id="file-url" name="url" type="url" placeholder="https://example.com/file.png" required><button class="classic-go" type="submit">Upload</button></div><button class="classic-link" id="tab-file-return" type="button" aria-expanded="false">Choose a file instead</button></form></div>${temporary ? '<div class="classic-expiry"><label for="expiry">Remove after</label><select id="expiry" class="select-small"><option value="1h">1 hour</option><option value="12h">12 hours</option><option value="24h" selected>24 hours</option><option value="72h">72 hours</option></select><small class="field-hint">The link works until this time, then the file is removed.</small></div>' : ''}${visibilitySelectMarkup()}<div class="upload-status" id="upload-status" role="status" aria-live="polite"></div><div class="progress-track" id="progress-track" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span id="progress-bar"></span></div><div id="upload-result"></div></section><nav class="classic-nav" aria-label="Main navigation">${accountLinks}<a href="/faq.php">FAQ</a><a href="/tools.php">Tools</a><a href="/legal.php">Terms &amp; privacy</a><a href="/contact.php">Contact</a><a href="/litterbox.php">Temporary uploads</a><button class="theme-toggle" data-theme-toggle type="button" aria-pressed="false">Go Dark?</button></nav><details class="mobile-nav"><summary>Menu</summary><nav aria-label="Mobile navigation">${links}</nav></details><section class="classic-support"><p><strong>Simple file sharing, with clear limits.</strong></p><div class="classic-support-links"><a href="/faq.php">How uploads work</a><a href="/tools.php">Upload options</a><a href="/user/register.php">Create an account</a></div><div class="classic-support-bar"><span>Up to ${formatBytes(MAX_UPLOAD_BYTES)} · ${LARGE_UPLOADS ? `≤ ${formatBytes(MAX_FILE_BYTES)} → Discord · larger → ${DEFAULT_VISIBILITY === 'private' ? 'private' : 'public'} bucket · account required above ${formatBytes(MAX_FILE_BYTES)}` : 'No account required'}</span></div></section><section class="classic-notice"><b>Need a temporary link?</b><br><a href="/litterbox.php">Use temporary uploads</a> to choose when the file expires.</section><p class="classic-privacy-note">${temporary ? 'Anyone with a temporary link can open the file until it expires.' : 'Anyone with a file link can open it. Sign in before uploading if you want to manage the file later.'}</p><footer class="legacy-footer"><a href="/contact.php">Contact</a></footer></main></div>`;
@@ -1200,6 +1201,69 @@
       ['shield', 'Stay in control', 'Search, copy, or remove your own uploads.'],
     ].map(([symbol, title, description]) => `<li><span class="auth-benefit-icon">${icon(symbol, true)}</span><span><strong>${title}</strong><small>${description}</small></span></li>`).join('');
     return `<div class="legacy-page">${header()}<main id="main" class="legacy-content auth-layout"><section class="auth-copy"><span class="eyebrow">${isRegister ? 'A LITTLE MORE ORGANIZED' : 'WELCOME BACK'}</span><h1 class="legacy-page-title">${data.title}</h1><p class="legacy-page-subtitle">${data.intro}</p><ul class="auth-benefits">${benefits}</ul><p class="auth-privacy-note">${icon('lock', true)} Shared files are available to anyone with their link.</p></section><form class="auth-card classic-form-panel" id="auth-form" data-mode="${mode}"><div class="auth-form-heading"><span class="auth-form-icon">${icon(isRegister ? 'spark' : 'cat', true)}</span><span><strong>${data.formTitle}</strong><small>${data.formIntro}</small></span></div><div class="auth-fields">${data.fields}</div><div class="auth-error" id="auth-error" role="alert" aria-live="polite"></div><button class="classic-submit" type="submit">${data.submit} ${icon('arrow', true)}</button><p class="auth-switch">${data.footer}</p></form></main>${footer()}</div>`;
+  }
+
+  function renderSettings() {
+    const content = `<section class="page-intro"><div><span class="eyebrow">YOUR ACCOUNT</span><h1>Settings</h1><p>View your account userhash and manage personal API tokens for ShareX or scripts.</p></div></section>
+      <section class="library-card settings-card">
+        <div class="library-head"><div><h2>Account userhash</h2><p>Your userhash is generated automatically when you create an account. Use it with legacy Catbox-compatible tools that expect a <code>userhash</code> field.</p></div></div>
+        <div class="token-card" id="userhash-panel">
+          <div class="token-value-row">
+            <code id="userhash-value">Loading…</code>
+            <button class="button button-quiet" type="button" id="userhash-toggle" disabled>Show</button>
+            <button class="button button-dark" type="button" id="userhash-copy" disabled>Copy</button>
+          </div>
+          <small class="field-hint">Treat your userhash like a password: anyone with it can upload to or delete files in your account. For ShareX and scripts, prefer a revocable API token below.</small>
+        </div>
+      </section>
+      <section class="library-card settings-card" id="api-tools">
+        <div class="library-head"><div><h2>ShareX &amp; API tokens</h2><p>Create a revocable token and send it as <code>Authorization: Bearer …</code> (or <code>X-API-Key</code>) to <code>/user/api.php</code>.</p></div></div>
+        <div id="api-token-tools" class="token-tools" data-state="loading"><p class="muted">Loading API token options…</p></div>
+      </section>`;
+    return shell('settings', content);
+  }
+
+  async function initSettings() {
+    signOut($('[data-logout]'));
+    try {
+      const data = await getDashboard();
+      if (!data) return;
+      $('[data-username]').textContent = data.user.username;
+      $('[data-avatar]').textContent = data.user.username.slice(0, 1).toUpperCase();
+      const hashValue = $('#userhash-value');
+      const toggleBtn = $('#userhash-toggle');
+      const copyBtn = $('#userhash-copy');
+      const userhash = data.user.userhash || getCookie('userhash') || '';
+      let revealed = false;
+      const masked = hash => (hash ? `${hash.slice(0, 6)}${'•'.repeat(Math.max(8, hash.length - 10))}${hash.slice(-4)}` : 'Not available');
+      if (hashValue) {
+        hashValue.textContent = userhash ? masked(userhash) : 'Not available';
+        if (userhash && toggleBtn && copyBtn) {
+          toggleBtn.disabled = false;
+          copyBtn.disabled = false;
+          toggleBtn.addEventListener('click', () => {
+            revealed = !revealed;
+            hashValue.textContent = revealed ? userhash : masked(userhash);
+            toggleBtn.textContent = revealed ? 'Hide' : 'Show';
+          });
+          copyBtn.addEventListener('click', async () => {
+            try {
+              await navigator.clipboard.writeText(userhash);
+              toast('Userhash copied.');
+              const old = copyBtn.textContent;
+              copyBtn.textContent = 'Copied';
+              setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = old; }, 1400);
+            } catch {
+              toast('Could not copy automatically — click Show and copy it manually.', 'error');
+            }
+          });
+        }
+      }
+      initToolsPage();
+    } catch (error) {
+      const panel = $('#userhash-panel');
+      if (panel) panel.innerHTML = `<p class="muted">${esc(messageForError(error, 'Could not load account settings.'))}</p>`;
+    }
   }
 
   function renderLibrary() {
@@ -2730,7 +2794,7 @@
     });
   }
 
-  const pageTitles = { home: 'Simple file sharing', litterbox: 'Temporary uploads', faq: 'Frequently asked questions', tools: 'Upload and sharing tools', legal: 'Terms and privacy', contact: 'Contact', login: 'Sign in', register: 'Create an account', forgot: 'Can’t sign in?', library: 'My files', albums: 'Albums', album: 'Shared album', notfound: 'Page not found' };
+  const pageTitles = { home: 'Simple file sharing', litterbox: 'Temporary uploads', faq: 'Frequently asked questions', tools: 'Upload and sharing tools', legal: 'Terms and privacy', contact: 'Contact', login: 'Sign in', register: 'Create an account', forgot: 'Can’t sign in?', library: 'My files', albums: 'Albums', settings: 'Settings', album: 'Shared album', notfound: 'Page not found' };
   document.title = `${pageTitles[page] || 'File sharing'} · MewPocket`;
   const descriptions = { home: 'Upload and share files. Small files need no account; larger uploads need one.', litterbox: 'Upload a file and choose when its temporary sharing link expires.', faq: 'Answers about uploads, file links, account libraries, albums, and privacy.', tools: 'Upload files, create temporary links, and organize files into albums.', legal: 'Read how file links, storage, account data, and temporary file expiry work.', contact: 'Contact the site operator or report a file or broken link.' };
   const description = document.querySelector('meta[name="description"]');
@@ -2741,6 +2805,7 @@
   else if (page === 'login' || page === 'register' || page === 'forgot') { app.innerHTML = authMarkup(page); mountArtworks('page'); initAuth(); }
   else if (page === 'library') { app.innerHTML = renderLibrary(); mountArtworks('page'); initLibrary(); }
   else if (page === 'albums') { app.innerHTML = renderAlbums(); mountArtworks('page'); initAlbums(); }
+  else if (page === 'settings') { app.innerHTML = renderSettings(); mountArtworks('page'); initSettings(); }
   else if (page === 'album') { initAlbum().then(() => mountArtworks('page')).catch(() => mountArtworks('page')); }
   else { app.innerHTML = `${header()}<main id="main" class="wrap page-404"><span class="eyebrow">404 ? NOT FOUND</span><h1>Nothing here just yet.</h1><p class="muted">The page may have moved. Your files are safe.</p><a class="button button-primary" href="/">Back to the upload page ${icon('arrow', true)}</a></main>${footer()}`; mountArtworks('page'); }
 
