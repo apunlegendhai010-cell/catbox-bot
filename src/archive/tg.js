@@ -390,7 +390,8 @@ async function createMtcuteDriver(options = {}) {
     const existing = peerCache.get(String(channel.id));
     if (existing) return existing;
     if (channel.accessHash) return peer(channel);
-    const recovered = await this.resolveChannel(channel).catch(() => null);
+    // `driver` by name: durablePeer is a closure, so `this` is undefined here.
+    const recovered = await driver.resolveChannel(channel).catch(() => null);
     return recovered || peer(channel);
   }
 
