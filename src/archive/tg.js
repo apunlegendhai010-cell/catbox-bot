@@ -434,7 +434,7 @@ async function createMtcuteDriver(options = {}) {
       return { id, accessHash, title: channel.title || title };
     },
     async sendDocument({ channel, filePath, fileName, caption, mime, forceFile, video }) {
-      const message = await tg.sendMedia(await driver.durablePeer(channel), documentMedia({
+      const message = await tg.sendMedia(await durablePeer(channel), documentMedia({
         filePath, fileName, caption, mime, forceFile, video,
       }));
       return {
@@ -444,7 +444,7 @@ async function createMtcuteDriver(options = {}) {
       };
     },
     async downloadDocument({ channel, messageId, toPath }) {
-      const [message] = await tg.getMessages(await driver.durablePeer(channel), [messageId]);
+      const [message] = await tg.getMessages(await durablePeer(channel), [messageId]);
       if (!message || !message.media) throw new Error(`downloadDocument: message ${messageId} has no media`);
       await tg.downloadToFile(toPath, message.media);
       const stat = await fsp.stat(toPath);
@@ -468,7 +468,7 @@ async function createMtcuteDriver(options = {}) {
       return null;
     },
     async deleteMessages({ channel, ids }) {
-      await tg.deleteMessagesById(await driver.durablePeer(channel), ids);
+      await tg.deleteMessagesById(await durablePeer(channel), ids);
     },
     async exportSession() { return tg.exportSession(); },
     // mtcute exposes destroy(), not close().

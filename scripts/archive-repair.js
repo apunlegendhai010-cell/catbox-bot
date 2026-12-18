@@ -48,6 +48,24 @@ async function main() {
   }
   if (droppedSources) console.log(`dropped ${droppedSources} unusable source(s)`);
 
+  // Second: blobs already carrying a blob_id can still point at an unusable
+  // source (the pair was linked before the crawler fix). Those sources are dropped
+  // here too, otherwise the uploader retries them every session forever.
+  let droppedLinked = 0;
+  for (const blob of await db.archivePendingBlobs(args.limit)) {
+    for (const source of await db.archiveSourcesFor(blob.blob_id)) {
+      let ref = null;
+      try { ref = JSON.parse(source.source_ref || 'null'); } catch { ref = null; }
+      const unusable = String(source.storage || '').startsWith('hf')
+        ? (!ref || !ref.objectKey || ref.objectKey === 'undefined')
+        : (!ref || !ref.messageId);
+      if (!unusable) continue;
+      console.log(`${args.dryRun ? 'would drop' : 'dropping'} linked source ${source.name} (unusable reference)`);
+      if (!args.dryRun) { await db.archiveDeleteSource(source.name); droppedLinked += 1; }
+    }
+  }
+  if (droppedLinked) console.log(`dropped ${droppedLinked} unusable linked source(s)`);
+
   const blobs = await db.archiveVerifiedBlobs(args.limit);
   let repaired = 0;
   let bytes = 0;
