@@ -1,0 +1,454 @@
+'use strict';
+
+// The Telegram archive client.
+//
+// Design rule: this file knows about parts, hashes, captions and retries — it
+// does NOT know about mtcute. All Telegram I/O goes through a small `driver`
+// object (see DRIVER below), which the real mtcute adapter satisfies and which
+// tests replace with an in-memory fake. That is what makes the risky logic
+// testable without an account, an api_id, or a network.
+//
+// DRIVER interface (all async unless noted):
+//   self()                                   -> { id, displayName, premium }
+//   createChannel({ title, about })           -> { id, accessHash, title }
+//   sendDocument({ channel, filePath, fileName, caption, mime, forceFile, video })
+//                                            -> { messageId, accessHash, size }
+//   downloadDocument({ channel, messageId, toPath, offset })
+//                                            -> { bytes }
+//   deleteMessages({ channel, ids })          -> void
+//   exportSession()                           -> string  (login only)
+//   close()                                   -> void
+
+const fs = require('fs');
+const fsp = fs.promises;
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+
+const { planParts, captionFor, parseCaption, partFileName, limitsFor } = require('./partPlan');
+const { withFloodRetry } = require('./flood');
+
+// Channels hold messages, not bytes, and a single channel should stay small
+// enough to crawl quickly. Sealed at the high-water mark and never written again.
+const DEFAULT_CHANNEL_MESSAGE_LIMIT = 150_000;
+
+const DEFAULT_CONCURRENCY = 2;
+const DEFAULT_STAGING = path.join(os.tmpdir(), 'mparch');
+
+function sha256File(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', reject);
+    stream.on('data', chunk => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+// Copy one byte range of a file to its own file, hashing it on the way past.
+// The hash is what the caption carries, so a corrupt part can be proven corrupt
+// without re-downloading the original from Discord.
+function slicePart({ filePath, offset, length, toPath }) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const source = fs.createReadStream(filePath, { start: offset, end: offset + length - 1 });
+    const sink = fs.createWriteStream(toPath);
+    let written = 0;
+    source.on('error', reject);
+    sink.on('error', reject);
+    source.on('data', chunk => {
+      written += chunk.length;
+      hash.update(chunk);
+      sink.write(chunk);
+    });
+    source.on('end', () => sink.end());
+    sink.on('close', () => {
+      if (written !== length) {
+        reject(new Error(`slice short: wrote ${written} of ${length} bytes`));
+        return;
+      }
+      resolve({ bytes: written, sha256: hash.digest('hex') });
+    });
+  });
+}
+
+async function concatParts({ partPaths, toPath }) {
+  const hash = crypto.createHash('sha256');
+  let bytes = 0;
+  await fsp.mkdir(path.dirname(toPath), { recursive: true });
+  const sink = fs.createWriteStream(toPath);
+  try {
+    for (const partPath of partPaths) {
+      await new Promise((resolve, reject) => {
+        const source = fs.createReadStream(partPath);
+        source.on('error', reject);
+        source.on('data', chunk => { bytes += chunk.length; hash.update(chunk); sink.write(chunk); });
+        source.on('end', resolve);
+      });
+    }
+  } finally {
+    await new Promise(resolve => sink.end(resolve));
+  }
+  return { bytes, sha256: hash.digest('hex') };
+}
+
+function createArchiveClient(options = {}) {
+  const driver = options.driver;
+  if (!driver) throw new Error('createArchiveClient: a driver is required');
+
+  const logger = options.logger || console;
+  const sleep = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const random = options.random || Math.random;
+  const now = options.now || (() => Date.now());
+  const stagingDir = options.stagingDir || DEFAULT_STAGING;
+  const channelLimit = Number(options.channelMessageLimit) || DEFAULT_CHANNEL_MESSAGE_LIMIT;
+  const concurrency = Math.max(1, Number(options.concurrency) || DEFAULT_CONCURRENCY);
+  const premium = Boolean(options.premium);
+  // Shared across concurrent uploads: one 420 teaches every in-flight part.
+  const floodState = {};
+
+  const retry = (task, label) => withFloodRetry(task, {
+    attempts: options.attempts || 4, sleep, random, now, state: floodState, label, logger,
+  });
+
+  /* ------------------------------- channels ------------------------------ */
+
+  // Decide whether the current channel can take another message, or whether a
+  // new shard must be created. Pure decision, I/O only when a shard is needed.
+  function decideChannel(current) {
+    if (!current) return { action: 'create' };
+    const highWater = Number(current.msgHighWater) || 0;
+    if (highWater >= channelLimit) return { action: 'seal-and-create', sealed: current };
+    return { action: 'reuse', channel: current };
+  }
+
+  async function ensureChannel({ shard = 0, current = null, onChannel = () => {} } = {}) {
+    const decision = decideChannel(current);
+    if (decision.action === 'reuse') return decision.channel;
+    if (decision.action === 'seal-and-create') {
+      onChannel({ ...decision.sealed, state: 'sealed' });
+      shard = Number(decision.sealed.shard || shard) + 1;
+    }
+    const title = `mewpocket-archive-${String(shard).padStart(4, '0')}`;
+    const created = await retry(
+      () => driver.createChannel({ title, about: 'Catbox cold archive. Parts, not files. Do not delete.' }),
+      'createChannel'
+    );
+    const channel = {
+      id: String(created.id),
+      accessHash: String(created.accessHash || ''),
+      shard,
+      title: created.title || title,
+      msgHighWater: 0,
+      bytes: 0,
+      state: 'open',
+    };
+    onChannel(channel);
+    logger.log?.(`[archive] created channel ${channel.title} (shard ${shard})`);
+    return channel;
+  }
+
+  /* -------------------------------- upload ------------------------------- */
+
+  async function uploadOnePart({ part, channel, filePath, blobId, partCount, originalName, mime, video, onPart }) {
+    await fsp.mkdir(stagingDir, { recursive: true });
+    const slicePath = path.join(stagingDir, `part-${blobId.slice(0, 8)}-${part.partNo}.bin`);
+    const { sha256 } = await slicePart({ filePath, offset: part.offset, length: part.length, toPath: slicePath });
+    try {
+      const fileName = partFileName(blobId, part.partNo, partCount, originalName);
+      const caption = captionFor({
+        blobId, partNo: part.partNo, partCount, size: part.length,
+        partSize: part.partSize || part.length, partSha: sha256,
+      });
+      const sent = await retry(() => driver.sendDocument({
+        channel,
+        filePath: slicePath,
+        fileName,
+        caption,
+        mime: mime || 'application/octet-stream',
+        // A single-part video can be a real video (Telegram player + streaming).
+        // Multi-part pieces are always opaque files: a fragment is not a video.
+        forceFile: partCount > 1 || !video,
+        video: partCount === 1 && video ? video : null,
+      }), `upload p${part.partNo}`);
+
+      // A part that arrived short is worse than a failed upload: it would be
+      // recorded as archived and only discovered by a restore months later.
+      const reported = Number(sent && sent.size);
+      if (Number.isFinite(reported) && reported > 0 && reported !== part.length) {
+        const error = new Error(`part ${part.partNo} stored ${reported} bytes, expected ${part.length}`);
+        error.classified = { kind: 'fatal', permanent: false };
+        throw error;
+      }
+      const record = {
+        partNo: part.partNo,
+        channelId: String(channel.id),
+        messageId: Number(sent.messageId),
+        accessHash: String((sent && sent.accessHash) || channel.accessHash || ''),
+        size: part.length,
+        sha256,
+      };
+      onPart(record);
+      return record;
+    } finally {
+      await fsp.unlink(slicePath).catch(() => {});
+    }
+  }
+
+  /**
+   * Upload one blob as parts.
+   *
+   * `onPart` is called as each part lands, so a caller can persist progress and
+   * resume: a part already recorded is skipped, never re-sent (that is what
+   * keeps a killed 6-hour session cheap).
+   */
+  async function uploadBlob({
+    filePath, blobId, size, originalName, mime, video = null,
+    channel, onPart = () => {}, onChannel = () => {}, existing = [], onProgress = () => {},
+  }) {
+    const stat = await fsp.stat(filePath);
+    const declared = Number(size) || stat.size;
+    if (declared !== stat.size) {
+      throw new Error(`uploadBlob: declared size ${declared} does not match file ${stat.size}`);
+    }
+    const plan = planParts(declared, { premium, partSize: options.partSize });
+    const already = new Set((existing || []).filter(p => p && p.messageId).map(p => Number(p.partNo)));
+    const parts = plan.parts.filter(part => !already.has(part.partNo));
+    const results = (existing || []).filter(p => p && p.messageId).slice();
+
+    let cursor = 0;
+    let done = already.size;
+    const worker = async () => {
+      for (;;) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= parts.length) return;
+        const part = parts[index];
+        const record = await uploadOnePart({
+          part, channel, filePath, blobId, partCount: plan.count,
+          originalName, mime, video, onPart: (row) => { onPart(row, channel); },
+        });
+        results.push(record);
+        done += 1;
+        onProgress({ done, total: plan.count, partNo: part.partNo });
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, parts.length || 1) }, worker));
+    results.sort((a, b) => Number(a.partNo) - Number(b.partNo));
+    return { parts: results, partSize: plan.partSize, partCount: plan.count, premium: plan.premium };
+  }
+
+  /* -------------------------------- restore ------------------------------ */
+
+  // Rebuild a blob from its parts. Every step is verified: contiguous numbering,
+  // per-part size, and finally the full sha256 against the blob id.
+  async function restoreBlob({ parts, toPath, blobId = null, onProgress = () => {} }) {
+    const ordered = (parts || [])
+      .filter(part => part && part.messageId)
+      .slice()
+      .sort((a, b) => Number(a.partNo) - Number(b.partNo));
+    if (!ordered.length) throw new Error('restoreBlob: no parts to restore');
+    ordered.forEach((part, index) => {
+      if (Number(part.partNo) !== index + 1) {
+        throw new Error(`restoreBlob: part numbering is not contiguous (expected ${index + 1}, got ${part.partNo})`);
+      }
+    });
+
+    await fsp.mkdir(path.dirname(toPath), { recursive: true });
+    const tempPaths = [];
+    try {
+      for (const part of ordered) {
+        const partPath = `${toPath}.p${part.partNo}`;
+        // A part already on disk with the right size is reused: restores are
+        // long, and the same dead session often retries the same blob.
+        let reuse = false;
+        try {
+          const stat = await fsp.stat(partPath);
+          reuse = stat.size === Number(part.size);
+        } catch { reuse = false; }
+        if (!reuse) {
+          await retry(() => driver.downloadDocument({
+            channel: { id: part.channelId, accessHash: part.accessHash },
+            messageId: part.messageId,
+            toPath: partPath,
+          }), `download p${part.partNo}`);
+        }
+        if (part.sha256) {
+          const got = await sha256File(partPath);
+          if (got !== String(part.sha256).toLowerCase()) {
+            await fsp.unlink(partPath).catch(() => {});
+            throw new Error(`restoreBlob: part ${part.partNo} checksum mismatch (stored part is damaged)`);
+          }
+        }
+        tempPaths.push(partPath);
+        onProgress({ done: tempPaths.length, total: ordered.length, partNo: part.partNo });
+      }
+      const combined = await concatParts({ partPaths: tempPaths, toPath });
+      if (blobId && combined.sha256 !== String(blobId).toLowerCase()) {
+        throw new Error(`restoreBlob: blob checksum mismatch (${combined.sha256} != ${blobId})`);
+      }
+      return combined;
+    } finally {
+      for (const partPath of tempPaths) await fsp.unlink(partPath).catch(() => {});
+    }
+  }
+
+  /* ------------------------------- lifecycle ----------------------------- */
+
+  // Cheap authenticated call. Its only job is to stop Telegram deciding the
+  // account is inactive: an unused account is deleted after ~18 months.
+  async function keepalive() {
+    return retry(() => driver.self(), 'keepalive');
+  }
+
+  async function removeParts({ parts, channel }) {
+    const ids = (parts || []).map(part => Number(part && part.messageId)).filter(Boolean);
+    if (!ids.length) return { deleted: 0 };
+    await retry(() => driver.deleteMessages({ channel, ids }), 'delete');
+    return { deleted: ids.length };
+  }
+
+  return {
+    limits: () => limitsFor({ premium }),
+    uploadBlob,
+    restoreBlob,
+    ensureChannel,
+    decideChannel,
+    keepalive,
+    removeParts,
+    parsesCaption: parseCaption,
+    close: () => (typeof driver.close === 'function' ? driver.close() : undefined),
+  };
+}
+
+/* ------------------------- real mtcute driver ---------------------------- */
+
+// Loaded lazily so the whole module (and its tests) works without the package
+// installed: only a live run needs @mtcute/node. Note that @mtcute/node is the
+// only package that needs requiring — it re-exports InputMedia, the network
+// middlewares and tl. There is no "@mtcute/client" package.
+function loadMtcute() {
+  try {
+    const node = require('@mtcute/node');
+    return { node, client: node, tl: node.tl || require('@mtcute/tl') };
+  } catch (error) {
+    const hint = new Error(
+      'Telegram driver unavailable: install @mtcute/node and @mtcute/tl (npm i @mtcute/node @mtcute/tl)'
+    );
+    hint.cause = error;
+    throw hint;
+  }
+}
+
+/**
+ * Build the real driver. Kept in one function because the mtcute surface is the
+ * part that must be adjusted against the installed version on the first live
+ * run — nothing above this line depends on its shape.
+ */
+async function createMtcuteDriver(options = {}) {
+  const apiId = Number(options.apiId || process.env.TG_API_ID);
+  const apiHash = String(options.apiHash || process.env.TG_API_HASH || '');
+  const session = String(options.session || process.env.TG_SESSION || '');
+  if (!apiId || !apiHash) throw new Error('createMtcuteDriver: TG_API_ID and TG_API_HASH are required');
+
+  const { node, client: mtcute } = loadMtcute();
+  const tg = new node.TelegramClient({
+    apiId,
+    apiHash,
+    // mtcute parks short floods itself; we handle the long ones in flood.js.
+    network: {
+      middlewares: mtcute.networkMiddlewares.basic({
+        floodWaiter: { maxWait: 5_000, maxRetries: 5 },
+        internalErrors: { maxRetries: 5 },
+      }),
+    },
+  });
+  await tg.start({ session: session || undefined });
+
+  // Raw MTProto wants the *bare* channel id (5710977721), not the -100… form a
+  // client-facing chat id uses. Getting this wrong is CHANNEL_INVALID, and the
+  // real fix is to keep the inputPeer mtcute built instead of rebuilding it.
+  const peerCache = new Map();
+  function bareChannelId(id) {
+    const text = String(id);
+    return text.startsWith('-100') ? text.slice(4) : text.replace(/^-/, '');
+  }
+  const peer = channel => {
+    const cached = peerCache.get(String(channel.id));
+    if (cached) return cached;
+    return {
+      _: 'inputPeerChannel',
+      channelId: Number(bareChannelId(channel.id)),
+      accessHash: String(channel.accessHash),
+    };
+  };
+
+  // Exported for the smoke test below: the media shape is the one place where a
+  // library upgrade can silently change behaviour (a "video" that arrives as an
+  // opaque file does not stream; a "document" that arrives as a video gets
+  // transcoded attributes it cannot honour).
+  function documentMedia({ filePath, fileName, caption, mime, forceFile, video }) {
+    if (video && !forceFile) {
+      // A whole video: Telegram's own player can stream it quality-selectively
+      // when the client asks, and its thumbnail/duration come from these attrs.
+      return mtcute.InputMedia.video(`file:${filePath}`, {
+        width: Number(video.width) || 0,
+        height: Number(video.height) || 0,
+        duration: Number(video.duration) || 0,
+        caption,
+        fileName,
+        supportsStreaming: true,
+      });
+    }
+    // A part (or a non-video): force_file, because a fragment presented as a
+    // video would be "playable" in the UI and unplayable in fact.
+    return mtcute.InputMedia.document(`file:${filePath}`, { caption, fileName, fileMime: mime });
+  }
+
+  return {
+    async self() {
+      const me = await tg.getMe();
+      return { id: me.id, displayName: me.displayName || String(me.username || me.id), premium: Boolean(me.isPremium) };
+    },
+    async createChannel({ title, about }) {
+      // mtcute calls the channel description `description`.
+      const channel = await tg.createChannel({ title, description: about });
+      const id = String(channel.id);
+      if (channel.inputPeer) peerCache.set(id, channel.inputPeer);
+      return { id, accessHash: String(channel.accessHash || ''), title: channel.title || title };
+    },
+    async sendDocument({ channel, filePath, fileName, caption, mime, forceFile, video }) {
+      const message = await tg.sendMedia(peer(channel), documentMedia({
+        filePath, fileName, caption, mime, forceFile, video,
+      }));
+      return {
+        messageId: message.id,
+        accessHash: String(channel.accessHash || ''),
+        size: Number(message.media && message.media.document && message.media.document.size) || 0,
+      };
+    },
+    async downloadDocument({ channel, messageId, toPath }) {
+      const [message] = await tg.getMessages(peer(channel), [messageId]);
+      if (!message || !message.media) throw new Error(`downloadDocument: message ${messageId} has no media`);
+      await tg.downloadToFile(toPath, message.media);
+      const stat = await fsp.stat(toPath);
+      return { bytes: stat.size };
+    },
+    async deleteMessages({ channel, ids }) {
+      await tg.deleteMessagesById(peer(channel), ids);
+    },
+    async exportSession() { return tg.exportSession(); },
+    // mtcute exposes destroy(), not close().
+    async close() {
+      if (typeof tg.destroy === 'function') await tg.destroy();
+      else if (typeof tg.close === 'function') await tg.close();
+    },
+  };
+}
+
+module.exports = {
+  createArchiveClient, createMtcuteDriver, loadMtcute,
+  sha256File, slicePart, concatParts,
+  DEFAULT_CHANNEL_MESSAGE_LIMIT, DEFAULT_CONCURRENCY,
+};

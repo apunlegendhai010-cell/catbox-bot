@@ -14,3 +14,14 @@ data/
 
 # Local Cloudflare (wrangler) cache
 .wrangler/
+
+# Telegram archive: never commit the session, login state or the scratch browser profile
+.tg-session
+.tg-login.json
+.tg-code
+.tg-password
+.chrome-tg/
+.tg-qr.png
+.tg-qr-url.txt
+.tg-login.log
+.tg-canary-channel.json

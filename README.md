@@ -58,6 +58,8 @@ Optional environment variables:
 | `ADMIN_OTP_SECRET`   | unset                | Optional Base32 TOTP secret for operator step-up MFA       |
 | `ADMIN_MFA_REQUIRED` | `0`                  | Set to `1` to require TOTP for all admin writes            |
 | `NODE_REGISTRY`      | unset                | Worker-side JSON list of alive node tunnels               |
+| `TG_API_ID` / `TG_API_HASH` | unset        | Telegram app credentials for the cold archive (my.telegram.org); used only by `scripts/tg-login.js` and the archive worker |
+| `TG_SESSION`         | unset                | Telegram user session string exported by `scripts/tg-login.js`. Treat as a password: it is the archive account |
 
 Video playback and the three cache tiers (edge chunk cache, browser service
 worker, Redis metadata cache) are documented in

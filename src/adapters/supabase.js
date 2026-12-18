@@ -848,9 +848,137 @@ async function adminUpdate(table, key, value, patchData) {
   return Array.isArray(rows) && rows.length > 0;
 }
 
+/* ---------------------- Telegram cold archive ---------------------- */
+// Same contract as the SQLite adapter in src/db.js. The archive only ever moves
+// forward (upsert + patch), so no lock or transaction is needed: two concurrent
+// writers would write the same values.
+
+const ARCHIVE_BLOB_PATCHABLE = new Set(['state', 'attempts', 'last_error', 'parts', 'part_size', 'encrypted', 'ladder_state', 'verified_at']);
+
+async function archiveUpsertBlob({ blobId, size, mime = 'application/octet-stream', state = 'pending' }) {
+  await upsert('archive_blobs', {
+    blob_id: blobId, size: Number(size) || 0, mime, state, created_at: Date.now(),
+  });
+  return archiveGetBlob(blobId);
+}
+
+const archiveGetBlob = blobId => first('archive_blobs', { blob_id: `eq.${blobId}`, limit: 1 });
+
+async function archiveUpsertSource({ name, blobId, storage, sourceRef = null, reachable = 1 }) {
+  await upsert('archive_sources', {
+    name,
+    blob_id: blobId || null,
+    storage,
+    source_ref: sourceRef ? JSON.stringify(sourceRef) : null,
+    // Postgres column is boolean; callers pass 0/1 for SQLite parity.
+    reachable: Boolean(reachable),
+    scanned_at: Date.now(),
+  });
+  return archiveGetSource(name);
+}
+
+const archiveGetSource = name => first('archive_sources', { name: `eq.${name}`, limit: 1 });
+
+const archiveSourcesFor = blobId => select('archive_sources', { blob_id: `eq.${blobId}`, order: 'name.asc' });
+
+async function archiveSetBlobState(blobId, state, patchData = {}) {
+  const row = {};
+  for (const [key, value] of Object.entries(patchData || {})) {
+    if (!ARCHIVE_BLOB_PATCHABLE.has(key)) continue;
+    row[key] = key === 'encrypted' ? Boolean(value) : value;
+  }
+  if (state) row.state = state;
+  if (!Object.keys(row).length) return archiveGetBlob(blobId);
+  await patch('archive_blobs', { blob_id: `eq.${blobId}` }, row);
+  return archiveGetBlob(blobId);
+}
+
+async function archiveRecordPart({ blobId, partNo, channelId, messageId, accessHash = null, size = 0, sha256 = null }) {
+  await upsert('archive_parts', {
+    blob_id: blobId,
+    part_no: Number(partNo),
+    channel_id: String(channelId),
+    message_id: Number(messageId),
+    access_hash: accessHash ? String(accessHash) : null,
+    size: Number(size) || 0,
+    sha256,
+    created_at: Date.now(),
+  });
+  return archivePartsFor(blobId);
+}
+
+const archivePartsFor = blobId => select('archive_parts', { blob_id: `eq.${blobId}`, order: 'part_no.asc' });
+
+function archivePendingBlobs(limit = 10) {
+  const bounded = Math.max(1, Math.min(200, Number(limit) || 10));
+  return select('archive_blobs', {
+    state: 'in.(pending,failed)', order: 'size.asc', limit: bounded,
+  });
+}
+
+function archiveVerifiedBlobs(limit = 10) {
+  const bounded = Math.max(1, Math.min(200, Number(limit) || 10));
+  return select('archive_blobs', {
+    state: 'eq.verified', order: 'verified_at.desc', limit: bounded, select: 'blob_id,size,verified_at',
+  });
+}
+
+async function archiveUpsertRendition({ blobId, height, codec = 'h264', container = 'mp4', size = 0, partBlob = null, hls = 0 }) {
+  await upsert('archive_renditions', {
+    blob_id: blobId,
+    height: Number(height),
+    codec: String(codec),
+    container: String(container),
+    size: Number(size) || 0,
+    part_blob: partBlob || null,
+    hls: Boolean(hls),
+  });
+  return archiveRenditionsFor(blobId);
+}
+
+const archiveRenditionsFor = blobId => select('archive_renditions', { blob_id: `eq.${blobId}`, order: 'height.desc' });
+
+// Sources whose bytes have not been hashed yet (orphan crawl, pre-sha256 rows).
+function archiveUnresolvedSources(limit = 10) {
+  const bounded = Math.max(1, Math.min(200, Number(limit) || 10));
+  return select('archive_sources', {
+    blob_id: 'is.null', order: 'scanned_at.asc', limit: bounded,
+  });
+}
+
+async function archiveStats() {
+  // PostgREST cannot GROUP BY, so we count per state and sum client-side. The
+  // archive has few states and this runs rarely (status endpoint, reports).
+  const states = ['pending', 'staging', 'uploading', 'stored', 'verified', 'failed', 'quarantine'];
+  const byState = [];
+  for (const state of states) {
+    const rows = await rawSelect('archive_blobs', `select=size&state=eq.${encodeURIComponent(state)}`);
+    if (!rows.length) continue;
+    byState.push({ state, files: rows.length, bytes: rows.reduce((sum, row) => sum + (Number(row.size) || 0), 0) });
+  }
+  const parts = await rawSelect('archive_parts', 'select=size');
+  const sources = await rawSelect('archive_sources', 'select=reachable');
+  return {
+    byState,
+    parts: { parts: parts.length, bytes: parts.reduce((sum, row) => sum + (Number(row.size) || 0), 0) },
+    sources: { total: sources.length, reachable: sources.filter(row => row.reachable).length },
+  };
+}
+
+async function upsertArchiveCursor(scope, cursor) {
+  await upsert('archive_cursors', { scope, cursor: String(cursor), updated_at: Date.now() });
+  return archiveGetCursor(scope);
+}
+
+const archiveGetCursor = scope => first('archive_cursors', { scope: `eq.${scope}`, limit: 1 });
+
 module.exports = {
   getDb: () => null,
   closeDb: async () => {},
+  archiveUpsertBlob, archiveGetBlob, archiveUpsertSource, archiveGetSource, archiveSourcesFor,
+  archiveSetBlobState, archiveRecordPart, archivePartsFor, archivePendingBlobs, archiveStats,
+  archiveUnresolvedSources, archiveUpsertRendition, archiveRenditionsFor, archiveVerifiedBlobs,
+  upsertArchiveCursor, archiveGetCursor,
   createUser, findUserByName, findUserByEmail, findUserByHash, findUserById, setUserRole, setPassword,
   createSession, getSession, destroySession,
   createApiToken, apiTokensByUser, findApiTokenByHash, touchApiToken, deleteApiToken, deleteApiTokensForUser,

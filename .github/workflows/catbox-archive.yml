@@ -1,0 +1,164 @@
+name: Catbox archive (Telegram cold storage)
+
+# Keeps the Telegram cold archive moving: scan the metadata backend, reconcile
+# orphans, copy a batch into Telegram, then build video ladders for whatever is
+# already safe.
+#
+# Dispatch-only, exactly like the rest of the fleet: GitHub cron is suppressed for
+# this account (verified 2026-12-16), so sessions are started by mewpocket-watchman
+# and by the self-dispatch step at the end of this workflow.
+#
+# One session = one batch. Everything is resumable: an interrupted upload loses at
+# most one part, because parts are recorded as they land.
+#
+# Required secrets:
+#   TG_API_ID, TG_API_HASH, TG_SESSION      Telegram (user session, Premium for 4 GB)
+#   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY metadata backend
+#   DISCORD_BOT_TOKEN/DISCORD_BOTS, DISCORD_CHANNEL_ID, HF_ACCOUNTS  byte sources
+#   ARCHIVE_PAT                             optional PAT for self-dispatch
+#
+# Manual run: Actions -> "Catbox archive" -> Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_items:
+        description: 'Blobs to upload this session'
+        required: false
+        default: '40'
+      max_bytes:
+        description: 'Upload budget this session (e.g. 400gb)'
+        required: false
+        default: '400gb'
+      ladder_items:
+        description: 'Videos to build a ladder for this session'
+        required: false
+        default: '2'
+      ladder_budget:
+        description: 'Encode budget per video, minutes'
+        required: false
+        default: '30'
+      chain:
+        description: 'Chain another session when this one finishes (1/0)'
+        required: false
+        default: '1'
+
+concurrency:
+  # Only one archive session may exist at a time. The session string is bound to a
+  # single DC connection: two concurrent sessions from different IPs make Telegram
+  # revoke it, which would stop the archive dead.
+  group: catbox-archive
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  archive:
+    name: archive-session
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ secrets.ARCHIVE_PAT || secrets.GITHUB_TOKEN }}
+      TG_API_ID: ${{ secrets.TG_API_ID }}
+      TG_API_HASH: ${{ secrets.TG_API_HASH }}
+      TG_SESSION: ${{ secrets.TG_SESSION }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+      HF_ACCOUNTS: ${{ secrets.HF_ACCOUNTS }}
+      STAGING_DIR: D:\archive_staging
+      # A video ladder is worth doing only inside this session's lifetime.
+      DERIVATIVE_MAX_SOURCE_BYTES: '1610612736'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: "Prepare staging on D:"
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:STAGING_DIR | Out-Null
+          $free = (Get-PSDrive D).Free / 1GB
+          Write-Host ("staging free space: {0:N1} GiB" -f $free)
+          if ($free -lt 20) { throw "not enough staging space on D: ($free GiB)" }
+
+      - name: ffmpeg
+        shell: pwsh
+        run: |
+          # windows-latest ships no ffmpeg; the ladder needs one with libx264.
+          choco install ffmpeg --no-progress -y | Out-Host
+          $env:HF_FFMPEG_PATH = (Get-Command ffmpeg).Source
+          "HF_FFMPEG_PATH=$env:HF_FFMPEG_PATH" | Out-File -FilePath $env:GITHUB_ENV -Append
+          & $env:HF_FFMPEG_PATH -hide_banner -encoders 2>&1 | Select-String 'libx264' | Select-Object -First 1
+
+      - name: Verify the Telegram session (cheap, fails fast)
+        shell: pwsh
+        run: |
+          # One authenticated call: proves the session is alive before a 6-hour run.
+          node -e @"
+          const { createMtcuteDriver } = require('./src/archive/tg');
+          (async () => {
+            const d = await createMtcuteDriver({ apiId: process.env.TG_API_ID, apiHash: process.env.TG_API_HASH, session: process.env.TG_SESSION });
+            const me = await d.self();
+            console.log('session ok: ' + me.displayName + ' premium=' + me.premium);
+            await d.close();
+          })().catch(e => { console.error('SESSION FAILED: ' + e.message); process.exit(1); });
+          "@
+
+      - name: Scan metadata into the manifest
+        shell: pwsh
+        run: node scripts/archive-scan.js --apply
+
+      - name: Reconcile orphans (Discord + HuggingFace)
+        shell: pwsh
+        # Read-only against both providers; findings become archive sources.
+        run: node scripts/archive-orphans.js --apply --max-pages 40
+
+      - name: Upload batch to Telegram
+        shell: pwsh
+        run: |
+          node scripts/archive-backfill.js --max-items "${{ inputs.max_items || '40' }}" --max-bytes "${{ inputs.max_bytes || '400gb' }}"
+
+      - name: Video ladders
+        shell: pwsh
+        if: always()
+        # Runs even if the upload step failed: the bytes already archived deserve
+        # their renditions, and a failure above must not starve them.
+        run: |
+          if ("${{ inputs.ladder_items || '2' }}" -eq "0") { Write-Host "ladder disabled"; exit 0 }
+          node scripts/archive-ladder.js --pending "${{ inputs.ladder_items || '2' }}" --budget-minutes "${{ inputs.ladder_budget || '30' }}"
+
+      - name: Integrity audit (sample)
+        shell: pwsh
+        if: always()
+        run: node scripts/archive-restore.js --audit 2
+
+      - name: Reclaim staging
+        shell: pwsh
+        if: always()
+        run: |
+          # Interrupted runs leave slices behind; the archive never needs them.
+          Get-ChildItem $env:STAGING_DIR -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-1) } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+          "{0:N1} GiB free after reclaim" -f ((Get-PSDrive D).Free / 1GB) | Write-Host
+
+      - name: Chain the next session
+        shell: pwsh
+        if: always() && inputs.chain != '0'
+        run: |
+          # Self-dispatch keeps the archive moving without the watchman; the
+          # concurrency group guarantees no overlap.
+          Start-Sleep -Seconds 20
+          gh workflow run catbox-archive.yml --ref master -f max_items="${{ inputs.max_items || '40' }}" -f max_bytes="${{ inputs.max_bytes || '400gb' }}" -f ladder_items="${{ inputs.ladder_items || '2' }}" -f ladder_budget="${{ inputs.ladder_budget || '30' }}" -f chain=1
