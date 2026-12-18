@@ -69,9 +69,22 @@ async function main() {
   }
 
   const db = require('../src/dbAdapter');
-  const candidates = args.blob
-    ? [await db.archiveGetBlob(String(args.blob).toLowerCase())].filter(Boolean)
-    : await ladderCandidates(db, args.pending || 3);
+  let candidates;
+  if (args.blob) {
+    const wanted = String(args.blob).toLowerCase();
+    let blob = await db.archiveGetBlob(wanted);
+    if (!blob && wanted.length >= 8) {
+      // A sha256 is 64 characters and the logs print only the first 12, so let a
+      // unique prefix stand in for the whole id. Ambiguity is an error, not a guess.
+      const matches = (await db.archiveVerifiedBlobs(500)).filter(row => String(row.blob_id).startsWith(wanted));
+      if (matches.length > 1) throw new Error(`--blob ${wanted} matches ${matches.length} blobs; give more characters`);
+      blob = matches[0] || null;
+    }
+    candidates = [blob].filter(Boolean);
+    if (!candidates.length) throw new Error(`no archived blob matches ${wanted}`);
+  } else {
+    candidates = await ladderCandidates(db, args.pending || 3);
+  }
 
   if (!candidates.length) {
     console.log('no archived videos waiting for a ladder');
