@@ -52,7 +52,13 @@ async function ladderCandidates(db, limit) {
   for (const row of rows) {
     const blob = await db.archiveGetBlob(row.blob_id);
     if (!blob) continue;
-    if (blob.ladder_state && blob.ladder_state !== 'partial') continue;
+    // Terminal states are the ones where a retry cannot help: the bytes turned out
+    // not to be a video ('quarantine', 'unprobeable') or a rule said no ('skipped:*').
+    // Everything else - 'encoding' left by a killed session, 'unknown-source' from
+    // before the link fix, a failed encode - must be retryable, or one bad session
+    // would exclude a video from the ladder forever.
+    const LADDER_TERMINAL = /^(quarantine|unprobeable|skipped:|ready$)/;
+    if (blob.ladder_state && LADDER_TERMINAL.test(blob.ladder_state) && blob.ladder_state !== 'partial') continue;
     const sources = await db.archiveSourcesFor(blob.blob_id);
     if (!isVideoBlob(blob, sources)) continue;
     out.push(blob);
