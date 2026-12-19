@@ -358,6 +358,7 @@ async function createMtcuteDriver(options = {}) {
   if (!apiId || !apiHash) throw new Error('createMtcuteDriver: TG_API_ID and TG_API_HASH are required');
 
   const { node, client: mtcute } = loadMtcute();
+  const { Long } = require('@mtcute/core');
   const tg = new node.TelegramClient({
     apiId,
     apiHash,
@@ -382,10 +383,17 @@ async function createMtcuteDriver(options = {}) {
   const peer = channel => {
     const cached = peerCache.get(String(channel.id));
     if (cached) return cached;
+    // mtcute writes access hashes through its own Long type: a plain string or a
+    // BigInt is silently mis-encoded and the server answers CHANNEL_INVALID. This
+    // was proven against the live API (scripts/peer-probe.js) - only Long works.
+    const raw = channel.accessHash;
+    const hash = raw && typeof raw === 'object'
+      ? raw
+      : Long.fromString(String(raw || '0'));
     return {
       _: 'inputPeerChannel',
       channelId: Number(bareChannelId(channel.id)),
-      accessHash: String(channel.accessHash || ''),
+      accessHash: hash,
     };
   };
 
@@ -423,6 +431,9 @@ async function createMtcuteDriver(options = {}) {
   }
 
   const driver = {
+    // The raw mtcute client, for diagnostics and probes only. Everything the
+    // archive needs goes through the methods below.
+    raw: tg,
     async self() {
       const me = await tg.getMe();
       return { id: me.id, displayName: me.displayName || String(me.username || me.id), premium: Boolean(me.isPremium) };
