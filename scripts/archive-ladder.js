@@ -213,12 +213,15 @@ async function main() {
               messageId: part.messageId, accessHash: part.accessHash, size: part.size, sha256: part.sha256,
             });
           }
+          // The blob row must exist before anything references it: the source
+          // carries a foreign key into archive_blobs, and writing it first threw 23503
+          // after the encode had already finished - losing a real 15-minute encode.
+          await db.archiveUpsertBlob({ blobId: rungId, size: rendition.size, mime: 'video/mp4' });
+          await db.archiveSetBlobState(rungId, 'verified', { verified_at: Date.now(), parts: uploaded.partCount, part_size: uploaded.partSize });
           await db.archiveUpsertSource({
             name: `rung:${blob.blob_id.slice(0, 12)}:${rendition.height}`,
             blobId: rungId, storage: 'telegram', sourceRef: { height: rendition.height, parent: blob.blob_id },
           });
-          await db.archiveUpsertBlob({ blobId: rungId, size: rendition.size, mime: 'video/mp4' });
-          await db.archiveSetBlobState(rungId, 'verified', { verified_at: Date.now(), parts: uploaded.partCount, part_size: uploaded.partSize });
           await db.archiveUpsertRendition({
             blobId: blob.blob_id, height: rendition.height, size: rendition.size, partBlob: rungId, container: 'mp4',
           });
