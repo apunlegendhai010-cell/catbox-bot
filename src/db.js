@@ -817,9 +817,20 @@ function archiveRenditionsFor(blobId) {
 // that predate the sha256 column. The stager works through these in P4.
 function archiveUnresolvedSources(limit = 10) {
   const bounded = Math.max(1, Math.min(200, Number(limit) || 10));
+  // reachable = 0 means the provider said the bytes are gone (a deleted message, a
+  // removed object). Retrying those every session starves the real queue, so they
+  // are skipped here and only surface in stats.
   return getDb().prepare(
-    'SELECT * FROM archive_sources WHERE blob_id IS NULL ORDER BY scanned_at ASC LIMIT ?'
+    'SELECT * FROM archive_sources WHERE blob_id IS NULL AND reachable = 1 ORDER BY scanned_at ASC LIMIT ?'
   ).all(bounded);
+}
+
+// The provider already answered: these bytes no longer exist there. A crawl re-sets
+// reachable to 1 if it sees them again, so this is never permanent by accident.
+function archiveSetSourceReachable(name, reachable) {
+  const info = getDb().prepare('UPDATE archive_sources SET reachable = ? WHERE name = ?')
+    .run(reachable ? 1 : 0, name);
+  return Number(info.changes) || 0;
 }
 
 function archiveStats() {
@@ -1251,7 +1262,7 @@ module.exports = {
   createJob, getJob, claimJob, finishJob, failJob, staleJobs, requeueJob, activeStagedPaths,
   findFileBySha256, jobsByBatch, jobStats,
   archiveUpsertBlob, archiveGetBlob, archiveUpsertSource, archiveGetSource, archiveSourcesFor,
-  archiveSetBlobState, archiveRecordPart, archivePartsFor, archiveDeleteParts, archiveDeleteSource, archiveDeleteBlob, archivePendingBlobs, archiveStats,
+  archiveSetBlobState, archiveRecordPart, archivePartsFor, archiveDeleteParts, archiveDeleteSource, archiveDeleteBlob, archivePendingBlobs, archiveStats, archiveSetSourceReachable,
   archiveUnresolvedSources, archiveUpsertRendition, archiveRenditionsFor, archiveVerifiedBlobs,
   upsertArchiveCursor, archiveGetCursor,
   upsertNode, getNode, listNodes,

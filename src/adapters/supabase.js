@@ -883,6 +883,11 @@ async function archiveUpsertSource({ name, blobId, storage, sourceRef = null, re
 
 const archiveGetSource = name => first('archive_sources', { name: `eq.${name}`, limit: 1 });
 
+async function archiveSetSourceReachable(name, reachable) {
+  const rows = await patch('archive_sources', { name: `eq.${name}` }, { reachable: Boolean(reachable) });
+  return Array.isArray(rows) ? rows.length : 0;
+}
+
 const archiveSourcesFor = blobId => select('archive_sources', { blob_id: `eq.${blobId}`, order: 'name.asc' });
 
 async function archiveSetBlobState(blobId, state, patchData = {}) {
@@ -962,8 +967,10 @@ const archiveRenditionsFor = blobId => select('archive_renditions', { blob_id: `
 // Sources whose bytes have not been hashed yet (orphan crawl, pre-sha256 rows).
 function archiveUnresolvedSources(limit = 10) {
   const bounded = Math.max(1, Math.min(200, Number(limit) || 10));
+  // reachable=0 is a provider-confirmed miss (deleted message, removed object);
+  // retrying those every session starves the queue.
   return select('archive_sources', {
-    blob_id: 'is.null', order: 'scanned_at.asc', limit: bounded,
+    blob_id: 'is.null', reachable: 'eq.true', order: 'scanned_at.asc', limit: bounded,
   });
 }
 
@@ -998,7 +1005,7 @@ module.exports = {
   closeDb: async () => {},
   archiveUpsertBlob, archiveGetBlob, archiveUpsertSource, archiveGetSource, archiveSourcesFor,
   archiveSetBlobState, archiveRecordPart, archivePartsFor, archiveDeleteParts, archiveDeleteSource, archiveDeleteBlob, archivePendingBlobs, archiveStats,
-  archiveUnresolvedSources, archiveUpsertRendition, archiveRenditionsFor, archiveVerifiedBlobs,
+  archiveUnresolvedSources, archiveUpsertRendition, archiveRenditionsFor, archiveVerifiedBlobs, archiveSetSourceReachable,
   // Generic read used by the archive preflight and stats: PostgREST only, so it
   // has no SQLite counterpart and shipped without an export the first time.
   rawSelect,

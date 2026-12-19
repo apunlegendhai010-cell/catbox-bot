@@ -66,6 +66,32 @@ async function main() {
   }
   if (droppedLinked) console.log(`dropped ${droppedLinked} unusable linked source(s)`);
 
+  // Third: a verified blob whose parts are all present but whose sources are gone
+  // (deleted Discord messages, a crawler that once dropped the link). The bytes are
+  // in Telegram and restorable by hash, so the honest repair is a source that says
+  // exactly that rather than another download of things we already hold.
+  let synthesised = 0;
+  for (const blob of await db.archiveVerifiedBlobs(args.limit)) {
+    const parts = await db.archivePartsFor(blob.blob_id);
+    if (!parts.length || parts.some(part => !part.message_id)) continue;
+    const repairedAlready = (await db.archiveSourcesFor(blob.blob_id)).some(row => String(row.storage) === 'telegram');
+    if (repairedAlready) continue;
+    const unreachable = (await db.archiveSourcesFor(blob.blob_id)).filter(row => !row.reachable);
+    const reachable = (await db.archiveSourcesFor(blob.blob_id)).filter(row => row.reachable);
+    if (reachable.length) continue;
+    console.log(`${args.dryRun ? 'would add' : 'adding'} telegram source for ${String(blob.blob_id).slice(0, 12)}… (${parts.length} part(s), ${unreachable.length} dead source(s))`);
+    if (args.dryRun) continue;
+    await db.archiveUpsertSource({
+      name: `telegram:${blob.blob_id}`,
+      blobId: blob.blob_id,
+      storage: 'telegram',
+      sourceRef: { parts: parts.length, channelId: parts[0].channel_id },
+      reachable: 1,
+    });
+    synthesised += 1;
+  }
+  if (synthesised) console.log(`added ${synthesised} telegram source(s) for already-stored blobs`);
+
   const blobs = await db.archiveVerifiedBlobs(args.limit);
   let repaired = 0;
   let bytes = 0;

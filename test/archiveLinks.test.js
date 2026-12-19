@@ -59,3 +59,23 @@ test('an explicit link still replaces an old one', async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a source the provider says is gone stops starving the queue', async () => {
+  // Deleted Discord messages were retried first, every session, forever. The
+  // provider's 404 now records reachable=0 and selection skips it; a later crawl
+  // sets it back to 1, so nothing is lost by accident.
+  const { db, dir } = freshDb();
+  try {
+    await db.archiveUpsertSource({ name: 'discord:c:1:2', storage: 'discord-orphan', sourceRef: { channelId: 'c', messageId: '1', attachmentId: '2' } });
+    assert.equal((await db.archiveUnresolvedSources(10)).length, 1);
+    assert.equal(await db.archiveSetSourceReachable('discord:c:1:2', 0), 1);
+    assert.equal((await db.archiveUnresolvedSources(10)).length, 0, 'an unreachable source is not offered for staging');
+
+    // The crawl sees it again (it is back), and it is offered again.
+    await db.archiveUpsertSource({ name: 'discord:c:1:2', storage: 'discord-orphan', sourceRef: { channelId: 'c', messageId: '1', attachmentId: '2' } });
+    assert.equal((await db.archiveUnresolvedSources(10)).length, 1);
+  } finally {
+    try { await db.closeDb(); } catch { /* closed */ }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

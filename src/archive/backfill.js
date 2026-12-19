@@ -162,6 +162,14 @@ async function processSource({ db, client, stager, source, channel, budget, logg
     };
   } catch (error) {
     const blobId = source.blob_id ? String(source.blob_id) : null;
+    // A provider that says the bytes are gone is answering a question, not failing.
+    // Recording that keeps a deleted message from being retried ahead of real work
+    // every session; a crawl that sees it again sets reachable back to 1.
+    // 404 / not-found is a provider answer ('these bytes are gone'), not a failure.
+    const gone = new RegExp('(^|[^0-9])404([^0-9]|$)|not found|no such key', 'i').test(String(error.message || error));
+    if (gone && source.name) {
+      await Promise.resolve(db.archiveSetSourceReachable?.(source.name, 0)).catch(() => {});
+    }
     if (blobId) {
       // Promise.resolve() first: the SQLite adapter returns rows synchronously
       // while the Supabase adapter returns promises, and `.catch` only exists on
