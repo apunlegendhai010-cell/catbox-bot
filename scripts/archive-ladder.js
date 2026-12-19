@@ -23,7 +23,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const { planLadder, runLadder, isVideoBlob } = require('../src/archive/ladder');
+const { planLadder, runLadder, isVideoBlob, LADDER_MIN_BYTES } = require('../src/archive/ladder');
 const { createStager } = require('../src/archive/stager');
 const { createArchiveClient, createMtcuteDriver } = require('../src/archive/tg');
 const { loadChannel, saveChannel } = require('../src/archive/backfill');
@@ -61,6 +61,9 @@ async function ladderCandidates(db, limit) {
     if (blob.ladder_state && LADDER_TERMINAL.test(blob.ladder_state) && blob.ladder_state !== 'partial') continue;
     const sources = await db.archiveSourcesFor(blob.blob_id);
     if (!isVideoBlob(blob, sources)) continue;
+    // Below this size a rendition is larger than its source; without the floor the
+    // first candidate slot went to a 280-byte file with a video-looking name.
+    if ((Number(blob.size) || 0) < LADDER_MIN_BYTES) continue;
     out.push(blob);
     if (out.length >= limit) break;
   }
