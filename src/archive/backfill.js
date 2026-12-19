@@ -144,6 +144,16 @@ async function processSource({ db, client, stager, source, channel, budget, logg
     await db.archiveSetBlobState(staged.sha256, 'verified', { verified_at: Date.now() });
     await linkSource(source.name, staged.sha256);
 
+    // The parts just recorded carry the access hash the driver actually used; keep
+    // the channel record in step so the next session never needs to re-resolve it.
+    if (typeof client.resolveAccessHash === 'function') {
+      const freshHash = await client.resolveAccessHash(currentChannel).catch(() => null);
+      if (freshHash && freshHash !== currentChannel.accessHash) {
+        currentChannel = { ...currentChannel, accessHash: freshHash };
+        await saveChannel(db, currentChannel);
+      }
+    }
+
     if (budget) budget.remaining -= staged.size;
     const highWater = Math.max(...result.parts.map(part => Number(part.messageId) || 0), 0);
     const updatedChannel = {
@@ -180,7 +190,8 @@ async function processSource({ db, client, stager, source, channel, budget, logg
         last_error: String(error.message || error).slice(0, 500),
       })).catch(() => {});
     }
-    logger.warn?.(`[backfill] ${source.name}: ${error.message}`);
+    const ageMinutes = source.scanned_at ? Math.round((Date.now() - Number(source.scanned_at)) / 60000) : null;
+    logger.warn?.(`[backfill] ${source.name}: ${error.message}${ageMinutes !== null ? ` (source listed ${ageMinutes} min ago)` : ''}`);
     return { outcome: 'failed', blobId, bytes: 0, error: String(error.message || error) };
   } finally {
     if (staged && staged.filePath) {

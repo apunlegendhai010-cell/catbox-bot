@@ -319,6 +319,11 @@ function createArchiveClient(options = {}) {
     removeParts,
     parsesCaption: parseCaption,
     close: () => (typeof driver.close === 'function' ? driver.close() : undefined),
+    // Lets the caller refresh the stored channel record with the hash the driver
+    // actually used; drivers that cannot resolve one simply have no method.
+    resolveAccessHash: typeof driver.resolveAccessHash === 'function'
+      ? channel => driver.resolveAccessHash(channel)
+      : undefined,
   };
 }
 
@@ -435,14 +440,24 @@ async function createMtcuteDriver(options = {}) {
       return { id, accessHash, title: channel.title || title };
     },
     async sendDocument({ channel, filePath, fileName, caption, mime, forceFile, video }) {
-      const message = await tg.sendMedia(await durablePeer(channel), documentMedia({
+      // The peer actually used carries the real access hash; echoing the stored
+      // channel's hash (often '') stamps every part with a value no later process
+      // can download with, which is how unaddressable parts were born.
+      const usedPeer = await durablePeer(channel);
+      const message = await tg.sendMedia(usedPeer, documentMedia({
         filePath, fileName, caption, mime, forceFile, video,
       }));
       return {
         messageId: message.id,
-        accessHash: String(channel.accessHash || ''),
+        accessHash: String((usedPeer && usedPeer.accessHash) || ''),
         size: Number(message.media && message.media.document && message.media.document.size) || 0,
       };
+    },
+    // The access hash for a channel, resolved if the record does not have one. The
+    // uploader saves it back so later sessions never need the dialog walk again.
+    async resolveAccessHash(channel) {
+      const usedPeer = await durablePeer(channel);
+      return String((usedPeer && usedPeer.accessHash) || '');
     },
     async downloadDocument({ channel, messageId, toPath }) {
       const [message] = await tg.getMessages(await durablePeer(channel), [messageId]);
