@@ -212,3 +212,14 @@ test('an mp4 recovered without a mime type still counts as video', () => {
   assert.equal(isVideoBlob({ mime: 'image/png' }, [{ filename: 'shot.png', name: 'x' }]), false);
   assert.equal(isVideoBlob({ mime: 'application/octet-stream' }, []), false);
 });
+
+test('a listed-but-unusable GPU encoder is not picked', () => {
+  // h264_nvenc appears in every ffmpeg build's encoder list; on a GPU-less runner
+  // the first real encode dies at frame 0. Only an encoder that passed a real
+  // one-frame probe may be chosen.
+  const { pickEncoder } = require('../src/derivative');
+  assert.equal(pickEncoder(['h264_nvenc'], { h264_nvenc: true }), 'h264_nvenc');
+  assert.equal(pickEncoder(['h264_nvenc'], { h264_nvenc: false }), 'libx264');
+  assert.equal(pickEncoder(['h264_nvenc', 'h264_qsv'], { h264_nvenc: false, h264_qsv: true }), 'h264_qsv');
+  assert.equal(pickEncoder([], {}), 'libx264');
+});

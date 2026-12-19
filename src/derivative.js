@@ -245,6 +245,28 @@ function hasFfmpeg() {
   return ffmpegPromise;
 }
 
+// The decision is pure so it can be tested without a GPU or an ffmpeg binary:
+// pick the first hardware encoder that is both listed and proven to work.
+function pickEncoder(listed, usable) {
+  for (const encoder of HW_ENCODERS) {
+    if (listed.includes(encoder) && usable[encoder]) return encoder;
+  }
+  return 'libx264';
+}
+
+// Listing an encoder proves nothing: h264_nvenc appears in every ffmpeg build,
+// but without a GPU the first real encode dies instantly (frame= 0, Conversion
+// failed!). The probe is an actual one-frame encode.
+function probeEncoder(ffmpegPath, encoder) {
+  return new Promise(resolve => {
+    const args = ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
+      '-i', 'color=c=black:s=64x64:d=0.1', '-frames:v', '1', '-c:v', encoder, '-f', 'null', '-'];
+    const child = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    child.on('error', () => resolve(false));
+    child.on('close', code => resolve(code === 0));
+  });
+}
+
 let encoderPromise = null;
 function detectVideoEncoder() {
   if (!encoderPromise) {
@@ -253,11 +275,13 @@ function detectVideoEncoder() {
       let out = '';
       child.stdout.on('data', d => { out += d; });
       child.on('error', () => resolve('libx264'));
-      child.on('close', () => {
-        for (const encoder of HW_ENCODERS) {
-          if (new RegExp(`^\\s*V\\S*\\s+${encoder}\\b`, 'm').test(out)) { resolve(encoder); return; }
+      child.on('close', async () => {
+        const listed = HW_ENCODERS.filter(encoder => new RegExp(`^\\s*V\\S*\\s+${encoder}\\b`, 'm').test(out));
+        const usable = {};
+        for (const encoder of listed) {
+          usable[encoder] = await probeEncoder(config.large.ffmpegPath, encoder);
         }
-        resolve('libx264');
+        resolve(pickEncoder(listed, usable));
       });
     });
   }
@@ -1455,6 +1479,7 @@ module.exports = {
   existingObject,
   derivativePlan, previewKeyFor, buildFfmpegArgs, enqueueDerive, hasFfmpeg,
   probeMedia, detectVideoEncoder, ladderHeights, renditionKeyFor, buildLadderArgs,
+  pickEncoder,
   moovBeforeMdat, readSourceHead, MP4_PLAN_MIN_BYTES, FASTSTART_SKIP_BYTES,
   detectAv1Encoder, buildAv1Args,
   // Multipart upload with parallel lanes; reused by repair scripts.
